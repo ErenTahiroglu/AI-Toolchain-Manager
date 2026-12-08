@@ -1,0 +1,255 @@
+# ATM MCP #60 — S2-C1b / S2-C2 storage and trust contract
+
+Status: AUTHOR DESIGN, revision 2 (master order 2026-12-08, Phases 1 and 2). Revision 2 applies the findings of three native EGM
+Goldfish reviewers (design critic, implementation readiness, codebase details; see section 7). Not independently reviewed. Not an acceptance.
+
+## 0. Problem, goals, non-goals
+
+Problem: an AI host that uses ATM through MCP cannot see whether a checkpoint's CI evidence was assessed. `atm_checkpoint_summary_v1`
+always answers `NOT_ASSESSED`, and the MCP server must not call GitHub itself (ECE network access stays behind a human click).
+
+Goals: (G1) a person can hand ONE recent desktop ECE result to the local MCP server by an explicit action; (G2) the MCP host can read
+it as a labelled, unattested machine observation with its exact provenance and age; (G3) every failure is a closed non-success state.
+
+Non-goals: no attestation or signature; no human-decision record; no network access from MCP; no automatic or background export;
+no second ECE verifier; no history of results; no cleanup of other files; no real installation decision is based on it.
+
+Baseline: `review/mcp60-s1-windows-v3` at `9dbf1527` (C1a). C0 validator: `atm-mcp/src/snapshot.rs`. C1a serializer/writer:
+`src-tauri/src/mcp_snapshot.rs`. ECE command: `src-tauri/src/ece_ci_live.rs` + `commands::assess_atm_checkpoint`.
+
+## 1. Purpose and data flow
+
+A person runs the existing explicit ECE assessment in the desktop app. The desktop keeps ONLY the last completed result in memory. The
+person may then press a separate export button. The desktop writes exactly that result as one snapshot file. A local MCP host may later
+call `atm_checkpoint_summary_v2`; the MCP server reads that one file, validates it with the unchanged C0 validator and reports it as a
+desktop-reported, unattested machine observation.
+
+```
+ECE typed report (assess_atm_checkpoint, user click)
+  -> backend in-memory LastAssessment (no disk)
+  -> export_atm_checkpoint_snapshot (second user click, exact binding)
+  -> mcp_snapshot::build (C1a, pure) -> mcp_snapshot::write (C1a, managed_fs)
+  -> <local app data>/mcp-evidence/ece-checkpoint.v1.json
+  -> atm-mcp snapshot_reader (C2, no-follow, bounded) -> snapshot::evaluate_snapshot (C0, pure)
+  -> atm_checkpoint_summary_v2 structured result
+```
+
+## 2. Storage contract (shared by C1b writer and C2 reader)
+
+| Item | Value |
+|---|---|
+| Application folder name | `com.erentahiroglu.aitoolchainmanager` (the Tauri `identifier`) |
+| Windows base | Known folder `FOLDERID_LocalAppData` (non-roaming). Writer: Tauri `app_local_data_dir()` (uses the same known folder). Reader: `SHGetKnownFolderPath(FOLDERID_LocalAppData)`. |
+| macOS base | `$HOME/Library/Application Support` (Tauri `app_local_data_dir()` and the reader both derive it from the home folder; it is the same as `app_data_dir()` on macOS). |
+| Other OS | Reader: `SNAPSHOT_LOCATION_UNAVAILABLE`. Writer: not a supported product target. |
+| Relative layout | `mcp-evidence/ece-checkpoint.v1.json` (C1a constants `SNAPSHOT_DIR`, `SNAPSHOT_FILE`). |
+| Size | 1..=4096 bytes. |
+| Folder | `mcp-evidence` is created owner-only by C1a. Exact rule (writer and reader): Windows — the DACL rendered as SDDL equals `D:P(A;OICI;FA;;;OW)` (the owner SID itself is not compared); Unix — `st_uid == geteuid() && (st_mode & 0o077) == 0`. An existing folder that fails the rule is refused by the writer AND by the reader. Recovery: the person deletes `mcp-evidence` by hand; ATM never does. |
+| Links | No component of the path may be a symbolic link, junction or other reparse point. Writer: `Dir::open_anchor` handle-relative walk from the volume root. Reader: no-follow metadata of every component from the root, a no-follow open of the folder and the file, and then the OS-reported final path of each open handle (`GetFinalPathNameByHandleW` / `fcntl(F_GETPATH)`) must equal the expected path exactly. A redirected component makes the final path differ and is refused. Purpose: the server must not be steerable to other files (its reason codes must not become an oracle on other files); same-user forgery of the snapshot itself is out of scope (section 5). UNC/network paths are refused by the reader. |
+| Test override | Desktop: the existing `ATM_DATA_DIR` isolation variable. When it is set, the snapshot anchor is `ATM_DATA_DIR` (the same isolation folder as the database), never the real profile. The MCP reader has no ATM-specific override. Its only environment input is `HOME` on macOS, exactly as the desktop writer (Tauri/dirs uses `HOME` first); `HOME` must be non-empty and absolute, else `SNAPSHOT_LOCATION_UNAVAILABLE` (the reader has no `getpwuid` fallback; the writer does). A host that starts the server with another `HOME` gets `NO_SNAPSHOT`. On Windows the known-folder API reads the user's shell-folder registration, which the host process cannot change through its environment block. Unit tests call the reader core with a temporary base. |
+| Fallback | None. A missing or refused location is a closed error / `NOT_ASSESSED`, never another folder. |
+| Cleanup | None. The writer never lists or deletes other files (C1a). The reader never writes, creates, lists or deletes. |
+
+Rationale for LocalAppData instead of the database folder (`app_data_dir`, Roaming on Windows): the snapshot is machine-local evidence
+with a one-hour life; it must not roam to another computer. The writer creates nothing above `mcp-evidence`: if the application folder
+under the base does not exist, the export is refused (`CI_EXPORT_FOLDER_UNAVAILABLE`). On Windows, WebView2 creates that folder at the
+first start; on macOS the start-up code creates the data folder.
+
+## 3. C1b — export binding (desktop)
+
+### 3.1 Backend state
+
+`AppState` gains one field `ci_export: mcp_export::ExportService { last: Arc<Mutex<Option<LastAssessment>>>, anchor: Option<PathBuf> }`.
+`LastAssessment { request: CiEvidenceRequest, report: CiEvidenceReport, completed_at_unix: i64 }`. The anchor is resolved once in
+`setup` by `resolve_evidence_anchor` (section 2); no command argument can name it.
+
+Serialization rule (review finding R1): assessment and export share ONE single-flight token, `AppState::ci_assess_in_flight`
+(`ece_ci_live::InFlight`). While an export runs, `assess_atm_checkpoint` returns `CI_ASSESS_BUSY`; while an assessment runs, the export
+returns `CI_EXPORT_BUSY`.
+
+* When `assess_atm_checkpoint` holds the token (after input validation) it clears the record. Input errors and `CI_ASSESS_BUSY` do not touch it.
+* INSIDE the blocking work, before the token is released, a `Recorder` stores `LastAssessment` with `completed_at_unix = chrono::Utc::now().timestamp()`.
+  An older record can therefore never overwrite a newer assessment's state.
+* A task failure (`CI_ASSESS_TASK_FAILED`) leaves the record empty (it was cleared at the start and never written).
+* Nothing is written to disk by the assessment. `assess_atm_checkpoint` keeps its accepted input and return contract.
+
+### 3.2 Export command
+
+`export_atm_checkpoint_snapshot(request: { commitSha, runId, runAttempt })` — `deny_unknown_fields`, the same validation as the
+assessment input. No path, no report JSON, no time is accepted from the UI. Checks, in order (first failure ends the call):
+
+1. Input valid (`mcp_export::check_input`), else `CI_EXPORT_INVALID_COMMIT` / `CI_EXPORT_INVALID_RUN_ID` / `CI_EXPORT_INVALID_ATTEMPT`.
+2. The shared single-flight token is acquired, else `CI_EXPORT_BUSY`. It is held until step 8 ends.
+3. The record is `Some`, else `CI_EXPORT_NO_RESULT`.
+4. The record's request equals the requested commit, run and attempt exactly, else `CI_EXPORT_SUPERSEDED`.
+5. Backend clock `now` (`chrono::Utc::now`): `0 <= now - completed_at_unix <= 3600`, else `CI_EXPORT_EXPIRED` (also for a clock that moved backwards).
+6. `mcp_snapshot::build(report, completed_at_unix)` — the snapshot time is the assessment completion time, never the export time. A time
+   outside 2026..2100 → `CI_EXPORT_INTERNAL`. Steps 3-6 are `ExportService::prepare(request, now)` (pure, testable).
+7. On a blocking worker: open the anchor with `Dir::open_anchor`; no anchor or a failure → `CI_EXPORT_FOLDER_UNAVAILABLE`.
+8. `mcp_snapshot::write(anchor, bytes)`. Steps 7-8 are `mcp_export::write_prepared`. A panic of the worker → `CI_EXPORT_TASK_FAILED`.
+
+Every report outcome may be exported, including `NOT_ASSESSED` and provider failures: the person exports the result they see, and it
+replaces any earlier snapshot. An export near the end of the hour produces a snapshot that goes stale soon; the UI shows `validUntil`.
+
+The binding is "the latest completed assessment, for exactly this commit, run and attempt, younger than one hour, with no newer
+assessment running" (enforced by the shared token). The UI shows a result only for its latest submission and clears it on any edit (existing panel rules), and the
+backend clears its record when any new assessment starts, so the exported report is the displayed one. An IPC call is not proof of a
+human; the export is not a human acceptance.
+
+### 3.3 Export result (closed)
+
+Success: `{ schema: "atm.ci-export.v1", outcome: "CREATED" | "REPLACED" | "REPLACED_OLD_KEPT", directoryFlushed: bool, recordedAt, validUntil }`
+(UTC `YYYY-MM-DDTHH:MM:SSZ`, `validUntil = recordedAt + 3600 s`). No path.
+
+Write failures map to closed `AppError` codes with Turkish text and no OS text or path:
+
+| C1a result | Code | Meaning shown |
+|---|---|---|
+| `Folder`, `FolderNotOwnerOnly` | `CI_EXPORT_FOLDER_REFUSED` | The evidence folder is not usable; nothing written. |
+| `Stage`, `StageMismatch`, `Publish` | `CI_EXPORT_NOT_WRITTEN` | The old snapshot (if any) was not replaced. |
+| `DestinationRefused` | `CI_EXPORT_DESTINATION_REFUSED` | The existing entry is not a plain single-link file; untouched. |
+| `PublishedUnreadable`, `PublishedMismatch` | `CI_EXPORT_PUBLISHED_UNVERIFIED` | The new file WAS put in place but could not be confirmed. No rollback. Do not trust it. |
+| `InvalidInput`, build `TooLarge`/`Serialize`/`TimestampInvalid` | `CI_EXPORT_INTERNAL` | Nothing written. |
+
+`staging_left_behind = true` adds the fixed sentence that a temporary file may remain in the evidence folder.
+
+### 3.4 UI (Turkish)
+
+The existing texts "Yazma yapılmaz; hiçbir şey kaydedilmez" (panel) and "Nothing is stored" (command doc) become false and are revised:
+the assessment still writes nothing; only the separate export button writes one file. `REPLACED_OLD_KEPT` (macOS) is shown with the
+sentence that the old snapshot remains in the evidence folder under a temporary name.
+
+
+The export block appears only under a recognized displayed result and only while no assessment is pending. It states: what is written
+(one file, the result shown above, with its assessment time), what it replaces (the previous ATM snapshot only), the one-hour validity,
+that the record is unattested (any program of the same user can write that file), and that it is neither a human acceptance nor an
+installation authorization. One button, no automatic export.
+
+## 4. C2 — reader and `atm_checkpoint_summary_v2` (MCP)
+
+### 4.1 Reader (`atm-mcp/src/snapshot_reader.rs`)
+
+`read_snapshot() -> Result<Vec<u8>, ReadFailure>` (production base) and the testable core `read_under(base: &Path)`. The algorithm
+mirrors the CONFIG-02C single-file reader `src-tauri/src/managed_fs_read.rs` (no-follow stat, open, handle checks, bounded read,
+re-check, second read, final name stat). The first failing step decides the reason:
+
+1. Base: Windows `SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, NULL)`; macOS `HOME` (non-empty, absolute) + `Library/Application Support`;
+   other OS, a relative/UNC path or an API failure → `SNAPSHOT_LOCATION_UNAVAILABLE`.
+2. Every component from the root to `mcp-evidence`: no-follow metadata. Missing → `NO_SNAPSHOT`; a link/reparse point or not a
+   directory → `SNAPSHOT_PATH_REFUSED`.
+3. Open `mcp-evidence` (Windows: `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`, `READ_CONTROL | FILE_READ_ATTRIBUTES`;
+   macOS: `O_RDONLY | O_NOFOLLOW | O_DIRECTORY`). Its final path must equal the expected path (`SNAPSHOT_PATH_REFUSED`). Owner-only rule
+   of section 2 → else `SNAPSHOT_FOLDER_NOT_OWNER_ONLY`.
+4. No-follow name stat of the file: missing → `NO_SNAPSHOT`; link → `SNAPSHOT_PATH_REFUSED`; not a plain file → `SNAPSHOT_NOT_REGULAR_FILE`.
+5. Open the file read-only, no-follow (Windows `FILE_FLAG_OPEN_REPARSE_POINT`, share READ|WRITE|DELETE, no DELETE access, so a concurrent
+   export can still replace it; macOS `O_NOFOLLOW | O_NONBLOCK`, so a FIFO cannot hang the server). Through the handle: plain file
+   (`SNAPSHOT_NOT_REGULAR_FILE`), link count 1 (`SNAPSHOT_HARD_LINKED`), size 1..=4096 (`SNAPSHOT_TOO_LARGE`; size 0 → `SNAPSHOT_EMPTY`),
+   final path equals the expected path (`SNAPSHOT_PATH_REFUSED`), identity equals the step-4 name stat (`SNAPSHOT_CHANGED_DURING_READ`).
+6. Read at most 4097 bytes; the count must equal the size. Handle metadata again (size, identity, last-write time) must be unchanged. A second
+   read from offset 0 must be byte-identical. A final name stat must show the same identity, size and last-write time.
+   Any difference → `SNAPSHOT_CHANGED_DURING_READ`; an I/O error → `SNAPSHOT_READ_FAILED`.
+7. Handles are closed. Nothing is written, created, listed, renamed or deleted. The read is a blocking call of at most 8 KiB on the
+   current-thread runtime (the S1 scan forbids `spawn_blocking`); the FIFO case cannot block because of `O_NONBLOCK`.
+
+FFI surface (the only `unsafe` in the package, all in `snapshot_reader.rs`, each call with a `SAFETY:` comment), declared with
+`#[link(kind = "raw-dylib")]` exactly like `src-tauri/src/managed_fs_windows.rs`, so NO new crate and no `Cargo.toml` change:
+Windows `shell32!SHGetKnownFolderPath`, `ole32!CoTaskMemFree`, `kernel32!GetFileInformationByHandle`, `kernel32!GetFinalPathNameByHandleW`,
+`kernel32!LocalFree`, `advapi32!GetSecurityInfo`, `advapi32!ConvertSecurityDescriptorToStringSecurityDescriptorW`; macOS (libSystem)
+`geteuid`, `fcntl(F_GETPATH)`. Clock: `std::time::SystemTime::now()` in the same file; a clock before 1970 → `CLOCK_UNAVAILABLE`.
+
+Source-scan change: the S1 test `t22c` keeps every forbidden token for every other file. `snapshot_reader.rs` is exempt only from
+`std::fs`, `std::env::`, `std::os::`, `File::`, `OpenOptions` and `unsafe`, and a new test requires that file to contain no write,
+create, rename, remove, `read_dir`, network, process or `spawn_blocking` token, to read exactly one environment variable (`HOME`), and
+to carry a `SAFETY:` comment for every `unsafe` block. A parity test pins the reader's names against `src-tauri/tauri.conf.json`
+(identifier, and no `appDirectoriesOverride`), `src-tauri/src/mcp_snapshot.rs` (`SNAPSHOT_DIR`, `SNAPSHOT_FILE`) and
+`src-tauri/src/managed_fs_windows.rs` (`OWNER_ONLY_SDDL`).
+
+### 4.2 Tool contract
+
+Input: identical to v1 (`commitSha`, `runId`, `runAttempt`; same patterns and ranges; unknown keys refused).
+Output (`schema: "atm.mcp.checkpoint_summary.v2"`), all closed values:
+
+* `binding` — identical to v1.
+* `snapshotStatus` — `DESKTOP_REPORTED` or `NOT_ASSESSED` (not named `outcome`, so it cannot be confused with the ECE outcome).
+* `reason` — `null` with `DESKTOP_REPORTED`; else exactly one value of the closed list: reader `SNAPSHOT_LOCATION_UNAVAILABLE`,
+  `SNAPSHOT_PATH_REFUSED`, `SNAPSHOT_FOLDER_NOT_OWNER_ONLY`, `SNAPSHOT_NOT_REGULAR_FILE`, `SNAPSHOT_HARD_LINKED`, `SNAPSHOT_EMPTY`,
+  `SNAPSHOT_CHANGED_DURING_READ`, `SNAPSHOT_READ_FAILED`, `CLOCK_UNAVAILABLE`; C0 `NO_SNAPSHOT`, `SNAPSHOT_TOO_LARGE` (also used by the
+  reader for the same condition), `SNAPSHOT_NOT_JSON`, `SNAPSHOT_DUPLICATE_KEY`, `SNAPSHOT_SHAPE_INVALID`, `SNAPSHOT_SCHEMA_UNSUPPORTED`,
+  `SNAPSHOT_SOURCE_UNSUPPORTED`, `SNAPSHOT_TARGET_MISMATCH`, `SNAPSHOT_REQUEST_MISMATCH`, `SNAPSHOT_TIME_INVALID`, `SNAPSHOT_FUTURE`,
+  `SNAPSHOT_STALE`, `SNAPSHOT_INCONSISTENT`. A missing file is reported by calling C0 with `None` (C0's `NO_SNAPSHOT`).
+* `observation` — `null` or `{ source: "DESKTOP_REPORTED_UNATTESTED", recordedAt, ageSeconds, maxAgeSeconds: 3600, machineCiSummary,
+  outcome, ci, availability, review, authorization, freshness, limitations[], blocking[], error, providerFailure }` — the ECE values are
+  copied, never raised.
+* `layers` — `sourceDeclaration: "PRESENT"`, `machineObservation: "DESKTOP_REPORTED_UNATTESTED" | "NOT_OBSERVED"`,
+  `humanDecision: "NOT_RECORDED"` (always).
+* `limitations` — always `["SAME_USER_FILE_NOT_AUTHENTICATED", "NOT_AN_INDEPENDENT_REVIEW", "NOT_A_HUMAN_AUTHORIZATION", "HISTORICAL_RUN_NOT_CURRENT_HEAD", "NOT_WITHDRAWN_BY_LATER_DESKTOP_RESULTS"]`.
+* The ECE enum values are emitted through an ADDITIVE `Serialize` derive on the C0 enums (same `SCREAMING_SNAKE_CASE`); `MachineCiSummary`
+  serializes as `REPORTED_PASS` / `NOT_REPORTED_PASS`. The validator logic and its tests are unchanged. (`snapshot.rs` is SHA-pinned only
+  inside the two historical one-time workflows, which are gated to their original pushes and never run again.)
+* v2 has its own `layers` schema; the v1 tools keep the constant `machineObservation: NOT_OBSERVED`.
+* The tool function is `checkpoint_v2(args, read: impl FnOnce() -> Result<Vec<u8>, ReadFailure>, now: Option<i64>)`; `dispatch` passes
+  the production reader and clock, tests inject both.
+* `humanPath` — `"ATM_DESKTOP_ASSESS_THEN_EXPORT"`.
+
+Structured-result cap: 4096 bytes (`CAP_CHECKPOINT_V2`), measured on the serialized structured value. This is not the JSON-RPC wire size,
+which also carries the envelope and a text copy; wire-size bounds are the separate master-order item P2-01.
+
+`atm_checkpoint_summary_v1` is unchanged (always `NOT_ASSESSED`).
+
+`atm_runtime_status_v1` declares `tools: 4`, `fileRead: NONE_BY_DESIGN`, `eceCheckpoint: OFFLINE_NOT_ASSESSED`, which becomes false once
+v2 exists. It is REPLACED by `atm_runtime_status_v2` with true facts (`tools: 5`, `fileRead: ONE_FIXED_SNAPSHOT_FILE`,
+`environmentRead: HOME_ON_MACOS_ONLY`, `eceCheckpoint: DESKTOP_REPORTED_SNAPSHOT_V2`). Removing a v1 tool is a visible contract change;
+keeping a false v1 status is worse. Hosts that cached the tool list (TTL one hour) get "Unknown tool" for v1 status until they refresh.
+(Decision D-C2-01, author-side, for independent review.)
+
+### 4.3 Cross-version compatibility (closes the C0/C1 gap)
+
+Shared pinned fixtures: `atm-mcp/tests/fixtures/c1a/<case>.json`, each the exact bytes of `mcp_snapshot::build` for a fixed report and the
+fixed time 2026-11-22T12:00:00Z (`T0`), commit `dd37b04f...e22e2`, run 41217731446, attempt 1. The atm-mcp test evaluates each with
+`now = T0 + 60` and the expected verdict listed in `atm-mcp/tests/fixtures/c1a/MANIFEST.json`. A `src-tauri` test rebuilds every fixture with the real serializer and requires byte equality. An `atm-mcp` test passes the same
+files to the real `evaluate_snapshot` and requires the expected verdict. Cases: the four outcomes; all nine provider-failure kinds and the
+null kind; an assessed CI failure; an extra-job policy failure; null `error`/`providerFailure`; limitation lists of 3, 5 and 6 items.
+
+### 4.4 End-to-end evidence (CI runners only)
+
+A `#[ignore]`d `src-tauri` test (`e2e_export_writes_the_snapshot_for_the_mcp_reader`), run explicitly by the CI step with
+`ATM_E2E_SNAPSHOT_ANCHOR` set, runs the real export path (Recorder → prepare → write_prepared) with the CURRENT time into that folder. On the
+ephemeral CI runner the folder is the runner's own real application folder (the step creates `<LocalAppData>\\com.erentahiroglu.aitoolchainmanager`
+or `~/Library/Application Support/com.erentahiroglu.aitoolchainmanager` with a plain `mkdir -p`, because no WebView2 ever ran there). Then an `atm-mcp` process test, active
+only when `ATM_MCP_E2E_EXPECT` is set, starts the built server binary with no override and calls `atm_checkpoint_summary_v2`. This proves
+typed report → serializer → writer → fixed file → reader → C0 → v2 with controlled fixture reports. It is NOT live ECE evidence.
+
+## 5. Threat model and limits
+
+* Same-user processes can write the snapshot. The label stays `DESKTOP_REPORTED_UNATTESTED`; no signature exists.
+* A same-user process can swap a path component between the reader's checks and its open; the no-follow open and the identity re-check
+  narrow, but do not close, that window.
+* The snapshot is evidence about a historical run, never about the current HEAD, never an acceptance or an authorization.
+* The MCP server performs no network access; ECE stays reachable only through the human-triggered desktop button.
+* An exported snapshot is not withdrawn when the desktop later produces a different result for the same checkpoint; it stays
+  readable until it is replaced or until its hour ends (v2 limitation `NOT_WITHDRAWN_BY_LATER_DESKTOP_RESULTS`). After
+  `CI_EXPORT_PUBLISHED_UNVERIFIED` the reader still validates whatever file is there.
+* Sandboxed hosts (macOS App Sandbox, MSIX virtualization) may see a different or no `Application Support` / `LocalAppData`; the result
+  is `NO_SNAPSHOT` or `SNAPSHOT_*`, never a wrong success.
+* Leftover `stage-*.tmp` files (macOS `REPLACED_OLD_KEPT`, or a failed removal) are never cleaned by ATM.
+
+## 6. Alternatives considered
+
+| Alternative | Decision and reason |
+|---|---|
+| Local IPC channel desktop → MCP (named pipe / UDS) | Rejected: a listener is forbidden by the master order (no listener, no background service), and it would require the GUI to run. |
+| Signed/MACed snapshot (DPAPI, Keychain) | Rejected for this MVP: same-user code can call the same DPAPI/Keychain APIs, so it adds no authenticity against same-user processes; it adds platform code on both sides. Recorded as a future option. |
+| One file per commit/run/attempt | Rejected: unbounded files and a cleanup duty; the MVP needs only the latest explicit hand-off. |
+| No persistence (MCP cannot see results) | Rejected: fails goal G2; the master order requires C1b + C2. |
+| Opaque assessment id returned by `assess_atm_checkpoint` | Deferred: it would change the accepted P2B return contract and the UI types. The shared single-flight token plus the clear-on-start record and the panel's clear-on-edit rule bind the export to the displayed result. Residual: if the UI has not yet rendered a newer answer for the SAME checkpoint, the export writes that newer answer (never an older one). |
+| Handle-relative walk in the reader (port `managed_fs`) | Rejected for size: it needs `NtCreateFile`/`openat` ports. The path walk + no-follow open + final-path equality + identity re-check detects the same redirections for this one fixed path. |
+| Keep `atm_runtime_status_v1` with a `RETIRED` error | Rejected: a removed tool already returns a closed protocol error; one status tool with true facts is simpler. |
+
+## 7. Review record (EGM, 2026-12-08)
+
+Native EGM Goldfish agents (fresh contexts; given the document and source paths only): `egm:egm-design`, `egm:egm-implementation-readiness`,
+`egm:egm-codebase-details`. Accepted and applied in revision 2: export/assessment race (shared token, in-worker record); reader weaker than
+writer (component walk, final-path equality, FIFO `O_NONBLOCK`, share mode, double read); C0 enums need `Serialize`; FFI/source-scan surface
+stated; clock source; macOS `HOME` rule; parity tests for names; CI creation of the app folder; UI/doc texts that become false;
+`snapshotStatus` naming; closed reason list; non-withdrawal limitation; Alternatives section. Not applied: an opaque assessment id
+(deferred, see section 6). File list, task order and test list: `docs/superpowers/plans/2026-12-08-mcp-c1b-c2.md`.

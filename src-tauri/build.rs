@@ -39,6 +39,7 @@ const COMMANDS: &[&str] = &[
     "set_startup_enabled",
     "report_ui_error",
     "assess_atm_checkpoint",
+    "export_atm_checkpoint_snapshot",
 ];
 
 fn main() {

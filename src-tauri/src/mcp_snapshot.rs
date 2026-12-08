@@ -10,8 +10,8 @@
 //!   code) supplies. It uses `managed_fs` only. The names are compile-time constants: no UI value, no MCP value and no caller value
 //!   chooses a path.
 //!
-//! WHAT THIS IS NOT. It is NOT reachable from any command, state, capability or UI: no module names it except the declaration in
-//! `lib.rs`. It records nothing after an assessment. It does not read the snapshot back for any consumer. The label
+//! WHAT THIS IS NOT. Since S2-C1b it is reachable ONLY through `mcp_export.rs`, which only the explicit, user-requested command
+//! `export_atm_checkpoint_snapshot` calls (a test pins this). It records nothing after an assessment. It does not read the snapshot back for any consumer. The label
 //! `DESKTOP_REPORTED_UNATTESTED` is exact: a same-user file can be forged, so the snapshot is neither a signature, nor an
 //! attestation, nor an independent review, nor a human authorization. `recordedAt` is the time the CALLER says the assessment
 //! finished; this module does not verify it against anything.
@@ -36,7 +36,7 @@
 //! best effort (see [`Written::directory_flushed`]). A same-user process can change the destination in the microseconds between the
 //! identity check and the rename (documented for `managed_fs` on both platforms). On Windows a replaced file is gone; only macOS can
 //! keep the displaced old file ([`Written::ReplacedOldKept`], under its staging name).
-#![allow(dead_code)] // C1a: nothing in the application calls this module yet; C1b needs a separate owner decision
+#![allow(dead_code)] // the test seam and some error payloads are read only by tests; S2-C1b (`mcp_export.rs`) is the one caller
 
 use crate::{
     ece_ci::CiEvidenceReport,

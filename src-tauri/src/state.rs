@@ -20,6 +20,8 @@ pub struct AppState {
     pub ui_error_count: AtomicU32,
     /// P2B: at most one live GitHub CI assessment at a time (released when the blocking work ends, not when a caller stops waiting).
     pub ci_assess_in_flight: Arc<AtomicBool>,
+    /// S2-C1b: the last completed assessment (memory only) and the explicit export of it.
+    pub ci_export: crate::mcp_export::ExportService,
     /// The installation workflow (catalog -> preview -> confirm -> result). Its supply is empty in a release build.
     pub install: crate::install_flow::InstallService,
 }

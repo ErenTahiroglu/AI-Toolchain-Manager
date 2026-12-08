@@ -60,6 +60,9 @@ mod lifecycle;
 mod managed_fs;
 mod managed_fs_probe;
 mod managed_root;
+mod mcp_export;
+#[cfg(test)]
+mod mcp_export_tests;
 mod mcp_read;
 mod mcp_snapshot;
 #[cfg(test)]
@@ -113,6 +116,16 @@ fn resolve_data_dir(app: &AppHandle) -> Result<PathBuf, BoxError> {
         return Ok(PathBuf::from(dir));
     }
     Ok(app.path().app_data_dir()?)
+}
+
+/// S2-C1b: the folder that holds `mcp-evidence/`. With `ATM_DATA_DIR` (tests, CI) it is that isolation folder; otherwise the OS
+/// per-user, NON-roaming local app-data folder (Windows `FOLDERID_LocalAppData`, macOS Application Support), which is where the MCP
+/// reader looks. `None` (no folder) makes every export fail closed; there is no fallback.
+fn resolve_evidence_anchor(app: &AppHandle) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("ATM_DATA_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    app.path().app_local_data_dir().ok()
 }
 
 fn audit_event(conn: &rusqlite::Connection, outcome: &'static str, check_id: &'static str, code: Option<&'static str>) {
@@ -190,6 +203,7 @@ fn setup(app: &mut tauri::App) -> Result<(), BoxError> {
         last_report: Mutex::new(None),
         ui_error_count: AtomicU32::new(0),
         ci_assess_in_flight: Arc::new(AtomicBool::new(false)),
+        ci_export: mcp_export::ExportService::new(resolve_evidence_anchor(app.handle())),
         install,
     });
     let state = app.state::<AppState>();
@@ -294,6 +308,7 @@ pub fn run() {
             commands::set_startup_enabled,
             commands::report_ui_error,
             commands::assess_atm_checkpoint,
+            commands::export_atm_checkpoint_snapshot,
         ])
         .build(tauri::generate_context!());
 

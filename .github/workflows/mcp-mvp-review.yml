@@ -1,0 +1,142 @@
+# ATM MCP MVP (master order 2026-12-08): review-branch verification for the C1a descendants. Windows x64/MSVC and macOS ARM64.
+# Scope: pushes to review/mcp60-s1-windows-v3 only. It is NOT the permanent .github/workflows/ci.yml and it is not a required check.
+# No artifact, no cache, no secret, no release, no write token, no deployment.
+# A green run is SUPPORTING author-side evidence of what these steps did on these two runners. It is not an independent review or an acceptance.
+name: ATM MCP MVP review-branch verification
+
+on:
+  push:
+    branches:
+      - review/mcp60-s1-windows-v3
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-mvp-review
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/review/mcp60-s1-windows-v3' && github.event.forced == false && github.event.created == false
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64-msvc
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+            arch: X64
+            exe: ai-toolchain-manager.exe
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            arch: ARM64
+            exe: ai-toolchain-manager
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      TARGET: ${{ matrix.target }}
+      EXPECT_ARCH: ${{ matrix.arch }}
+      EXE: ${{ matrix.exe }}
+    steps:
+      - name: Checkout the exact triggering SHA (no persisted credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0, pin already in ATM ci.yml
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Fail-closed provenance, ancestry and protected-path preflight
+        run: |
+          fail() { echo "PREFLIGHT_FAILED: $*"; exit 1; }
+          C1A=9dbf1527f095e7b8c83c34a63a6a86754c8402c4
+          echo "GITHUB_SHA=$GITHUB_SHA GITHUB_REF=$GITHUB_REF RUN_ID=$GITHUB_RUN_ID RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          echo "RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH IMAGE_OS=${ImageOS:-unknown} IMAGE_VERSION=${ImageVersion:-unknown}"
+          [ "$GITHUB_REPOSITORY" = "ErenTahiroglu/AI-Toolchain-Manager" ] || fail "repository"
+          [ "$GITHUB_REF" = "refs/heads/review/mcp60-s1-windows-v3" ] || fail "ref"
+          [ "$RUNNER_ARCH" = "$EXPECT_ARCH" ] || fail "runner arch $RUNNER_ARCH is not $EXPECT_ARCH"
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || fail "HEAD is not GITHUB_SHA"
+          git merge-base --is-ancestor "$C1A" HEAD || fail "C1a baseline is not an ancestor"
+          echo "---- commits since C1a ----"
+          git log --oneline "$C1A..HEAD"
+          echo "---- paths changed since C1a ----"
+          git -c core.quotePath=true diff --no-renames --name-status "$C1A" HEAD | tee "$RUNNER_TEMP/paths.txt"
+          if grep -E '	(\.github/workflows/(ci|license-check|atm-gov-02-ci-pilot|mcp60-s1-windows-once|mcp60-c1a-dual-os-once|jq-pilot-[^/]*)\.yml|src-tauri/src/(jq_pilot|pilot_allowance|pilot_allowance_tests|pilot_supply)\.rs|src-tauri/Cargo\.lock|tools/action_pins_allowlist\.json|tools/check_action_pins\.py)$' "$RUNNER_TEMP/paths.txt"; then
+            fail "a protected path changed"
+          fi
+          [ -z "$(git status --porcelain=v1 --untracked-files=all)" ] || fail "the checkout is not clean"
+          grep -qxF 'source = "git+https://github.com/ErenTahiroglu/Evidence-Checkpoint-Engine?rev=9f4e53e0a944a7681fb49957f0d5e30597c3148a#9f4e53e0a944a7681fb49957f0d5e30597c3148a"' src-tauri/Cargo.lock || fail "ECE lock pin"
+          echo "PREFLIGHT_OK"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify immutable GitHub Actions pins (existing repository tool)
+        run: python tools/check_action_pins.py
+
+      - name: Rust toolchain, compiler host, target and runner architecture
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy --target "$TARGET"
+          rustup default stable
+          rustc -vV
+          cargo -V
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          [ "$host" = "$TARGET" ] || { echo "rustc host $host is not $TARGET"; exit 1; }
+
+      - name: Rust formatting (src-tauri and atm-mcp)
+        run: |
+          (cd src-tauri && cargo fmt --check)
+          (cd atm-mcp && cargo fmt --check)
+
+      - name: Frontend typecheck, tests and build
+        run: |
+          npm ci
+          npm run typecheck
+          npm test 2>&1 | tee "$RUNNER_TEMP/frontend.log"
+          npm run build
+
+      - name: atm-mcp strict Clippy and full test suite (locked)
+        working-directory: atm-mcp
+        run: |
+          cargo clippy --locked --target "$TARGET" --all-targets -- -D warnings
+          cargo test --locked --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/mcp-tests.log"
+          tr -d '\r' < "$RUNNER_TEMP/mcp-tests.log" | grep -E '^test result:' | awk '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "MCP_SUITE_TOTAL binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", n, p, f, i, x}'
+          tr -d '\r' < "$RUNNER_TEMP/mcp-tests.log" | grep -E ' \.\.\. ignored' || echo "no ignored atm-mcp test"
+
+      - name: src-tauri strict Clippy (all targets, deny warnings)
+        working-directory: src-tauri
+        run: cargo clippy --locked --target "$TARGET" --all-targets -- -D warnings
+
+      - name: src-tauri full default-feature test suite
+        working-directory: src-tauri
+        run: |
+          cargo test --locked --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/full-tests.log"
+          tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -E '^test result:' | awk '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "DESKTOP_SUITE_TOTAL binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", n, p, f, i, x}'
+          tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -E ' \.\.\. ignored' || echo "no ignored desktop test"
+          if tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -q 'NOT_RUN'; then tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -B2 'NOT_RUN'; echo "NOT_RUN markers present: not a pass"; exit 1; fi
+
+      - name: Existing Python contract checks
+        run: |
+          python -m pip install -r requirements-test.txt
+          python -m unittest discover -s tests 2>&1 | tee "$RUNNER_TEMP/python.log"
+          grep -E 'skipped' "$RUNNER_TEMP/python.log" || echo "no skipped Python test line"
+
+      - name: Desktop release build (Tauri, no bundle, no signing)
+        run: |
+          npx tauri build --no-bundle --target "$TARGET"
+          ls -l "src-tauri/target/$TARGET/release/$EXE"
+
+      - name: Final verdict (tracked sources unchanged)
+        run: |
+          git diff --quiet HEAD -- src-tauri/src src-tauri/Cargo.toml src-tauri/Cargo.lock atm-mcp .github src || { echo "a tracked source changed during the run"; exit 1; }
+          echo "MCP_MVP_REVIEW_SUPPORTING_EVIDENCE_ONLY_NOT_INDEPENDENT_ACCEPTANCE target=$TARGET sha=$GITHUB_SHA"

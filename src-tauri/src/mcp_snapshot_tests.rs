@@ -29,16 +29,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const COMMIT: &str = "dd37b04f730569c3a8ad1b929ee6b80052ef22e2";
-const RUN_ID: u64 = 41_217_731_446;
+pub(crate) const COMMIT: &str = "dd37b04f730569c3a8ad1b929ee6b80052ef22e2";
+pub(crate) const RUN_ID: u64 = 41_217_731_446;
 /// 2026-11-22T12:00:00Z
-const T0: i64 = 1_795_348_800;
+pub(crate) const T0: i64 = 1_795_348_800;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Reports: the real ECE evaluator with a mock provider (same helpers as `ece_ci_tests.rs`, which keeps them private)
 // ---------------------------------------------------------------------------------------------------------------------
 
-fn request() -> CiEvidenceRequest {
+pub(crate) fn request() -> CiEvidenceRequest {
     CiEvidenceRequest::new(COMMIT, RUN_ID, 1).unwrap()
 }
 
@@ -95,25 +95,25 @@ fn green_jobs() -> Vec<GitHubJob> {
     vec![job(1, "windows-x64", "success"), job(2, "macos-arm64", "success")]
 }
 
-fn passed() -> CiEvidenceReport {
+pub(crate) fn passed() -> CiEvidenceReport {
     assess_ci_evidence(&healthy_with("synthetic commit", green_jobs()), &request())
 }
 
 /// An extra job: every required job passed, but the job set is not the policy's. ECE's `ci` dimension stays `VERIFIED_PASS`.
-fn failed_extra_job() -> CiEvidenceReport {
+pub(crate) fn failed_extra_job() -> CiEvidenceReport {
     let mut jobs = green_jobs();
     jobs.push(job(9, "unreviewed-extra", "success"));
     assess_ci_evidence(&healthy_with("synthetic commit", jobs), &request())
 }
 
-fn failed_job() -> CiEvidenceReport {
+pub(crate) fn failed_job() -> CiEvidenceReport {
     assess_ci_evidence(
         &healthy_with("synthetic commit", vec![job(1, "windows-x64", "failure"), job(2, "macos-arm64", "success")]),
         &request(),
     )
 }
 
-fn not_assessed_report() -> CiEvidenceReport {
+pub(crate) fn not_assessed_report() -> CiEvidenceReport {
     not_assessed(&request(), ErrorClass::MalformedAssessment)
 }
 
@@ -132,7 +132,7 @@ fn provenance() -> Provenance {
 }
 
 /// CONSTRUCTED from `ece_ci.rs` `provider_unavailable`: the provider could not supply the evidence.
-fn provider_failure(kind: Option<ProviderFailureKind>) -> CiEvidenceReport {
+pub(crate) fn provider_failure(kind: Option<ProviderFailureKind>) -> CiEvidenceReport {
     CiEvidenceReport {
         schema_version: REPORT_SCHEMA_VERSION,
         provenance: provenance(),
@@ -901,13 +901,14 @@ fn manifest_file(relative: &str) -> String {
 }
 
 #[test]
-fn no_command_state_capability_start_up_code_or_other_module_reaches_the_snapshot_module() {
-    // lib.rs declares exactly the module and its tests, and nothing else names it
+fn only_the_explicit_export_module_reaches_the_snapshot_module() {
+    // S2-C1b replaced the C1a invariant "nothing reaches the module" with this allowlist: lib.rs declares the module and its tests, and the
+    // ONLY other production file that names it is `mcp_export.rs`, which only the explicit export command reaches.
     let lib = manifest_file("src/lib.rs");
     let lines: Vec<&str> = lib.lines().filter(|l| l.contains("mcp_snapshot")).map(str::trim).collect();
     assert_eq!(lines, ["mod mcp_snapshot;", "mod mcp_snapshot_tests;"]);
 
-    let own = ["mcp_snapshot.rs", "mcp_snapshot_tests.rs", "lib.rs"];
+    let own = ["mcp_snapshot.rs", "mcp_snapshot_tests.rs", "lib.rs", "mcp_export.rs", "mcp_export_tests.rs"];
     for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
         let path = entry.unwrap().path();
         let file = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -917,13 +918,24 @@ fn no_command_state_capability_start_up_code_or_other_module_reaches_the_snapsho
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("mcp_snapshot"), "{file} names the snapshot module");
     }
-    for relative in ["build.rs", "capabilities/default.json", "tauri.conf.json"] {
-        let text = manifest_file(relative);
-        assert!(!text.contains("snapshot") && !text.contains("mcp_snapshot") && !text.contains("export_mcp"), "{relative}");
+    // the export module is named by lib.rs (declaration + start-up anchor), state.rs (one field) and commands.rs (one command) only
+    let commands = manifest_file("src/commands.rs");
+    assert_eq!(commands.matches("pub async fn export_atm_checkpoint_snapshot").count(), 1);
+    assert_eq!(commands.matches("crate::mcp_export::write_prepared").count(), 1);
+    assert_eq!(commands.matches("#[tauri::command]").count(), 39);
+    assert_eq!(manifest_file("src/state.rs").matches("mcp_export").count(), 1);
+    // build.rs and the capability name the one export command once; the configuration names nothing of it
+    assert_eq!(manifest_file("build.rs").matches("snapshot").count(), 1);
+    assert!(manifest_file("build.rs").contains("\"export_atm_checkpoint_snapshot\","));
+    let caps = manifest_file("capabilities/default.json");
+    assert_eq!(caps.matches("snapshot").count(), 1);
+    assert!(caps.contains("\"allow-export-atm-checkpoint-snapshot\""));
+    assert!(!manifest_file("tauri.conf.json").contains("snapshot"));
+    // the start-up code builds the service with the resolved anchor and never writes, assesses or exports
+    let setup = lib.split("fn setup").nth(1).unwrap().split("pub fn run").next().unwrap();
+    for needle in ["write_prepared", "prepare(", "begin_assessment", "record(", "export_atm"] {
+        assert!(!setup.contains(needle), "startup reaches {needle}");
     }
-    // no new command: the command list and the permission list keep their size (38 each, as the earlier tests pin)
-    assert_eq!(manifest_file("src/commands.rs").matches("#[tauri::command]").count(), 38);
-    assert!(!manifest_file("src/state.rs").contains("snapshot"));
 }
 
 #[test]
