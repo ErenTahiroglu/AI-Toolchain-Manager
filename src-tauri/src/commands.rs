@@ -264,9 +264,10 @@ pub fn list_install_states(state: State<'_, AppState>) -> AppResult<Vec<crate::i
 #[tauri::command]
 pub fn prepare_install(
     state: State<'_, AppState>,
-    request: crate::install_flow::PrepareRequest,
+    request: crate::install_flow::PrepareCommandRequest,
 ) -> AppResult<crate::install_flow::InstallPreview> {
-    state.with_db(|c| state.install.prepare(c, &request))
+    let prepare = crate::install_flow::PrepareRequest { entry_id: request.entry_id, action: request.action };
+    state.with_db(|c| state.install.prepare_with_proposal(c, &prepare, request.mcp_proposal_digest.as_deref()))
 }
 
 #[tauri::command]

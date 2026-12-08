@@ -600,6 +600,8 @@ export interface PreviewContent {
   recipeDigest: string;
   effectsDigest: string;
   consentStatement: string;
+  /** MVP C bridge: the MCP install proposal this preview was opened from (absent otherwise). Bound into the preview digest. */
+  mcpProposalDigest?: string;
 }
 export interface InstallPreview { offerId: string; createdAt: string; expiresAt: string; previewDigest: string; content: PreviewContent }
 export interface ReceiptView { txnId: string; action: "install" | "update" | "uninstall"; version: string | null; completedAt: string; artifactSha256: string | null; kept: string[] }

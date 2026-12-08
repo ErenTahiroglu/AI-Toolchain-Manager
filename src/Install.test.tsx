@@ -340,3 +340,31 @@ describe("audit honesty (Issue #22) and the local-use licence in the real compon
     expect(calls("confirm_install")).toHaveLength(0);
   });
 });
+
+describe("MVP C bridge: an MCP proposal digest can be carried into the preview, and decides nothing", () => {
+  const D = "cd".repeat(32);
+
+  it("sends the digest only when the person entered one, and the preview states that it is bound to it", async () => {
+    const panel = await openCatalog("available");
+    await userEvent.click(panel.getByRole("button", { name: "Kurulum önizlemesini aç" }));
+    await screen.findByRole("heading", { name: /Kurulum önizlemesi/ });
+    expect(calls("prepare_install")[0].args).toEqual({ request: { entryId: HELLO, action: "install" } });
+    expect(screen.queryByLabelText("MCP önerisi")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Vazgeç" }));
+
+    await userEvent.type(await screen.findByRole("textbox", { name: /MCP öneri özeti/ }), D);
+    await userEvent.click(panel.getByRole("button", { name: "Kurulum önizlemesini aç" }));
+    await screen.findByRole("heading", { name: /Kurulum önizlemesi/ });
+    expect(calls("prepare_install")[1].args).toEqual({ request: { entryId: HELLO, action: "install", mcpProposalDigest: D } });
+    expect(screen.getByLabelText("MCP önerisi")).toHaveTextContent(/kararı yalnızca siz verirsiniz/);
+    expect(calls("confirm_install")).toHaveLength(0);
+  });
+
+  it("a refused proposal opens no preview and is shown as an error", async () => {
+    const panel = await openCatalog("available");
+    await userEvent.type(panel.getByRole("textbox", { name: /MCP öneri özeti/ }), "not-a-digest");
+    await userEvent.click(panel.getByRole("button", { name: "Kurulum önizlemesini aç" }));
+    expect(await screen.findByText(/MCP önerisi bu önizlemeyle eşleşmiyor/)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /Kurulum önizlemesi/ })).not.toBeInTheDocument();
+  });
+});

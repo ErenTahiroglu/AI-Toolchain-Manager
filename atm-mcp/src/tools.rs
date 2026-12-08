@@ -678,13 +678,24 @@ pub fn checkpoint_v2(
     }))
 }
 
+/// The proposal digest: SHA-256 of the compact canonical JSON
+/// `{"operation":..,"schema":"atm.mcp.install_proposal.v1","target":{"catalogDataSha256":..,"catalogId":..,"kind":..,"platform":..}}`
+/// (keys sorted). The ATM desktop recomputes the same value (`src-tauri/src/mcp_proposal.rs`) and refuses a preview whose MCP proposal
+/// digest differs; `tests/fixtures/proposal/VECTORS.json` pins both sides.
+pub fn proposal_digest(catalog_id: &str, kind: &str, catalog_data_sha256: &str, platform: &str, operation: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = json!({"operation": operation, "schema": "atm.mcp.install_proposal.v1", "target": {
+        "catalogDataSha256": catalog_data_sha256, "catalogId": catalog_id, "kind": kind, "platform": platform}})
+    .to_string();
+    Sha256::digest(canonical.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// MVP C (#61), the safe part: a typed, read-only proposal. It binds the exact catalog id, kind, embedded catalog data digest, platform
 /// and operation into `proposalDigest` (SHA-256 of the canonical binding). It carries no recipe, artifact, path, command or nonce,
 /// because nothing in this build can be approved or executed: `status` is always `BLOCKED` and `canExecuteFromMcp` is always false.
 /// The AI may request it; only a person in the ATM desktop app can confirm a previewed change, and only where a reviewed recipe and a
 /// separate authorization exist (neither exists here).
 pub fn proposal(args: &Map<String, Value>) -> Result<Value, ToolError> {
-    use sha2::{Digest, Sha256};
     check_args(args, &["id", "operation"])?;
     let id = args.get("id").and_then(Value::as_str).filter(|s| valid_catalog_id(s)).ok_or(INVALID(Some("id")))?;
     let operation = match args.get("operation").and_then(Value::as_str) {
@@ -695,9 +706,7 @@ pub fn proposal(args: &Map<String, Value>) -> Result<Value, ToolError> {
     let cat = catalog::catalog().map_err(|_| ToolError { code: "ATM_INTERNAL", field: None })?;
     let e = cat.entries.iter().find(|e| e.id == id).ok_or(ToolError { code: "ATM_UNKNOWN_CATALOG_ID", field: Some("id") })?;
     let target = json!({"catalogId": e.id, "kind": e.kind, "catalogDataSha256": cat.data_sha256, "platform": BUILD_TARGET});
-    let canonical = serde_json::to_vec(&json!({"schema": "atm.mcp.install_proposal.v1", "operation": operation, "target": target}))
-        .map_err(|_| ToolError { code: "ATM_INTERNAL", field: None })?;
-    let digest: String = Sha256::digest(&canonical).iter().map(|b| format!("{b:02x}")).collect();
+    let digest = proposal_digest(&e.id, e.kind, &cat.data_sha256, BUILD_TARGET, operation);
     let mut blockers = vec!["NO_RECIPE_REVIEW_IN_THIS_BUILD", "REAL_EXECUTION_NOT_PERMITTED"];
     if operation == "REMOVE" {
         blockers.push("REMOVAL_OWNERSHIP_GATES_UNRESOLVED");

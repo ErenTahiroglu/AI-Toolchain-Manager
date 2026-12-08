@@ -1104,6 +1104,7 @@ fn the_in_app_policy_accepts_only_its_own_actor_and_the_production_policy_still_
             plan_id: "d".repeat(64),
             preview_digest: "e".repeat(64),
             from_version: None,
+            mcp_proposal_digest: None,
         },
         t0(),
     );
@@ -1248,3 +1249,140 @@ fn the_workflow_modules_never_touch_windows_hello_the_approval_ledger_or_a_key_s
 }
 
 include!("install_flow_pilot_tests.rs");
+
+// ---- MVP C (#61) bridge: MCP proposal -> immutable preview -> in-app consent -> existing synthetic transaction -> receipt -------------
+// Synthetic tool, synthetic bytes, temporary folders only. The proposal digest is what `atm_install_proposal_v1` would return for the
+// same entry, kind, catalog data and platform (`crate::mcp_proposal`, pinned against atm-mcp by tests/fixtures/proposal/VECTORS.json).
+
+fn mcp_digest(l: &Lab, tool: &str, op: &str) -> String {
+    let kind = l.with(|c| catalog::get_entry(c, tool).unwrap().kind);
+    let platform = HostFacts::detect().platform;
+    crate::mcp_proposal::proposal_digest(
+        tool,
+        &kind,
+        &crate::mcp_proposal::catalog_data_sha256(),
+        crate::mcp_proposal::mcp_platform(&platform),
+        op,
+    )
+}
+
+impl Lab {
+    fn try_mcp_preview(&self, tool: &str, action: Action, digest: &str) -> AppResult<InstallPreview> {
+        self.with(|c| self.svc.prepare_with_proposal(c, &PrepareRequest { entry_id: tool.to_string(), action }, Some(digest)))
+    }
+}
+
+#[test]
+fn mcp_bridge_the_full_synthetic_chain_from_proposal_to_receipt_and_back() {
+    let l = lab();
+    let plain = l.preview(HELLO, Action::Install);
+    assert!(plain.content.mcp_proposal_digest.is_none());
+    let d = mcp_digest(&l, HELLO, "INSTALL");
+    let p = l.try_mcp_preview(HELLO, Action::Install, &d).unwrap();
+    assert_eq!(p.content.mcp_proposal_digest.as_deref(), Some(d.as_str()), "the proposal is part of what is previewed");
+    assert_ne!(p.preview_digest, plain.preview_digest, "the consent is bound to the proposal");
+    assert_eq!(l.svc.book.live_count(), 1, "the plain preview was superseded");
+    let r = l.confirm(&p);
+    assert_eq!(r.outcome, "completed", "{r:?}");
+    assert!(r.receipt.is_some(), "a receipt is the result");
+    assert_eq!(fs::read(artifact_path(&l)).unwrap(), expected_bytes(), "post-operation read-back");
+    // replay of the same confirmation: refused, nothing changes
+    let again = l.confirm(&p);
+    assert_eq!((again.outcome.as_str(), code(&again)), ("refused", "consent_already_used"));
+    // removal: an INSTALL proposal is not a REMOVE proposal
+    let wrong = l.try_mcp_preview(HELLO, Action::Uninstall, &d).unwrap_err();
+    assert_eq!(wrong.code, "INSTALL_MCP_PROPOSAL_MISMATCH");
+    let rm = l.try_mcp_preview(HELLO, Action::Uninstall, &mcp_digest(&l, HELLO, "REMOVE")).unwrap();
+    let rr = l.confirm(&rm);
+    assert_eq!(rr.outcome, "completed", "{rr:?}");
+    assert!(!artifact_path(&l).exists());
+}
+
+#[test]
+fn mcp_bridge_hostile_or_substituted_proposals_are_refused_before_any_offer() {
+    let l = lab();
+    let platform = HostFacts::detect().platform;
+    let kind = l.with(|c| catalog::get_entry(c, HELLO).unwrap().kind);
+    let data = crate::mcp_proposal::catalog_data_sha256();
+    let other_platform = if crate::mcp_proposal::mcp_platform(&platform) == "other" { "x86_64-pc-windows-msvc" } else { "other" };
+    let hostile = [
+        ("bad shape", "not-a-digest".to_string()),
+        ("upper case", mcp_digest(&l, HELLO, "INSTALL").to_uppercase()),
+        ("another tool", mcp_digest(&l, UNVERIFIED, "INSTALL")),
+        ("another platform", crate::mcp_proposal::proposal_digest(HELLO, &kind, &data, other_platform, "INSTALL")),
+        (
+            "forged catalog data",
+            crate::mcp_proposal::proposal_digest(HELLO, &kind, &"0".repeat(64), crate::mcp_proposal::mcp_platform(&platform), "INSTALL"),
+        ),
+        (
+            "another kind",
+            crate::mcp_proposal::proposal_digest(HELLO, "not-a-kind", &data, crate::mcp_proposal::mcp_platform(&platform), "INSTALL"),
+        ),
+        ("remove for install", mcp_digest(&l, HELLO, "REMOVE")),
+    ];
+    for (what, d) in hostile {
+        let e = l.try_mcp_preview(HELLO, Action::Install, &d).unwrap_err();
+        assert_eq!(e.code, "INSTALL_MCP_PROPOSAL_MISMATCH", "{what}");
+        assert_eq!(l.svc.book.live_count(), 0, "{what}: no offer was opened");
+    }
+    // an update has no MCP proposal: refused before the proposal is even read
+    let e = l.try_mcp_preview(HELLO, Action::Update, &mcp_digest(&l, HELLO, "INSTALL")).unwrap_err();
+    assert_eq!(e.code, "INSTALL_ACTION_UNSUPPORTED");
+    assert!(!l.data.join("atm-managed").exists(), "nothing was created");
+}
+
+#[test]
+fn mcp_bridge_expiry_cancellation_changed_echo_and_restart_are_refused() {
+    let l = lab();
+    let d = mcp_digest(&l, HELLO, "INSTALL");
+    // expiry
+    let p = l.try_mcp_preview(HELLO, Action::Install, &d).unwrap();
+    l.advance(crate::consent::OFFER_TTL_SECONDS + 1);
+    assert_eq!(code(&l.confirm(&p)), "consent_expired");
+    // cancellation
+    let p = l.try_mcp_preview(HELLO, Action::Install, &d).unwrap();
+    l.with(|c| l.svc.cancel(c, &CancelRequest { offer_id: p.offer_id.clone() })).unwrap();
+    assert_eq!(code(&l.confirm(&p)), "consent_cancelled");
+    // a confirmation that echoes another preview's digest (e.g. the same tool without the proposal)
+    let plain_digest = l.preview(HELLO, Action::Install).preview_digest;
+    let p = l.try_mcp_preview(HELLO, Action::Install, &d).unwrap();
+    let r = l.svc.confirm(&l.db, &ConfirmRequest { offer_id: p.offer_id.clone(), preview_digest: plain_digest, acknowledged: true });
+    assert_eq!(code(&r), "consent_preview_changed");
+    // restart: a new process has a new, empty consent book
+    let p = l.try_mcp_preview(HELLO, Action::Install, &d).unwrap();
+    let fresh = restart(&l, None);
+    let r = fresh
+        .confirm(&l.db, &ConfirmRequest { offer_id: p.offer_id.clone(), preview_digest: p.preview_digest.clone(), acknowledged: true });
+    assert_eq!(code(&r), "consent_unknown");
+    // and no acknowledgement is no consent
+    let r = l
+        .svc
+        .confirm(&l.db, &ConfirmRequest { offer_id: p.offer_id.clone(), preview_digest: p.preview_digest.clone(), acknowledged: false });
+    assert_eq!(code(&r), "consent_not_acknowledged");
+    assert!(!artifact_path_exists(&l), "nothing was installed by any refused path");
+}
+
+fn artifact_path_exists(l: &Lab) -> bool {
+    let container = l.data.join("atm-managed");
+    container.exists()
+        && fs::read_dir(&container).unwrap().flatten().any(|e| e.path().join(format!("versions/{HELLO}/{VERSION}/artifact.bin")).exists())
+}
+
+#[test]
+fn mcp_bridge_the_release_supply_refuses_every_real_entry_even_with_a_matching_proposal() {
+    let l = lab_with(Sources::production(), None);
+    let entries = l.with(|c| catalog::list_catalog(c).unwrap());
+    let platform = HostFacts::detect().platform;
+    for e in entries.iter().filter(|e| !e.entry_id.starts_with("synthetic")) {
+        let d = crate::mcp_proposal::proposal_digest(
+            &e.entry_id,
+            &e.kind,
+            &crate::mcp_proposal::catalog_data_sha256(),
+            crate::mcp_proposal::mcp_platform(&platform),
+            "INSTALL",
+        );
+        let err = l.try_mcp_preview(&e.entry_id, Action::Install, &d).unwrap_err();
+        assert_eq!(err.code, "INSTALL_NOT_AVAILABLE", "{}", e.entry_id);
+    }
+    assert_eq!(l.svc.book.live_count(), 0);
+}

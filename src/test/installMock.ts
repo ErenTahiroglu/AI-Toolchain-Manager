@@ -87,14 +87,20 @@ export function installCommand(b: { entries: { entryId: string; removedAt: strin
   switch (cmd) {
     case "list_install_states": return { handled: true, value: b.entries.filter((e) => e.removedAt === null).map((e) => stateOf(e.entryId)) };
     case "prepare_install": {
-      const r = args?.request as { entryId: string; action: InstallAction };
+      const r = args?.request as { entryId: string; action: InstallAction; mcpProposalDigest?: string };
       const s = m.states.get(r.entryId) ?? incompleteState(r.entryId);
       if ((r.action === "install" && !s.canInstall) || (r.action === "uninstall" && !s.canRemove)) {
         throw { code: "INSTALL_NOT_AVAILABLE", message: "Bu araç için kurulum yapılamaz: doğrulama tamamlanmadı." };
       }
       // a newer preview for the same tool replaces the older one
       for (const [k, o] of m.offers) if (o.entryId === r.entryId) m.offers.delete(k);
-      return { handled: true, value: makePreview(m, r.entryId, r.action) };
+      const p = makePreview(m, r.entryId, r.action);
+      // the real backend refuses a digest that is not its own recomputation; the mock accepts only the shape and echoes it
+      if (r.mcpProposalDigest !== undefined) {
+        if (!/^[0-9a-f]{64}$/.test(r.mcpProposalDigest)) throw { code: "INSTALL_MCP_PROPOSAL_MISMATCH", message: "MCP önerisi bu önizlemeyle eşleşmiyor." };
+        p.content.mcpProposalDigest = r.mcpProposalDigest;
+      }
+      return { handled: true, value: p };
     }
     case "cancel_install": {
       const id = (args?.request as { offerId: string }).offerId;

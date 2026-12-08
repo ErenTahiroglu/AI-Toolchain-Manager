@@ -63,6 +63,9 @@ mod managed_root;
 mod mcp_export;
 #[cfg(test)]
 mod mcp_export_tests;
+mod mcp_proposal;
+#[cfg(test)]
+mod mcp_proposal_tests;
 mod mcp_read;
 mod mcp_snapshot;
 #[cfg(test)]

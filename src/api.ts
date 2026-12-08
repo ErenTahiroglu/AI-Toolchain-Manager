@@ -63,7 +63,8 @@ export const api = {
   // The installation workflow (Phase 3D-2). The interface sends identifiers and one acknowledgement; Rust decides everything else:
   // there is no parameter for a path, a URL, a command line, bytes or a digest to trust.
   listInstallStates: () => call<ToolState[]>("list_install_states"),
-  prepareInstall: (entryId: string, action: InstallAction) => call<InstallPreview>("prepare_install", { request: { entryId, action } }),
+  prepareInstall: (entryId: string, action: InstallAction, mcpProposalDigest?: string) =>
+    call<InstallPreview>("prepare_install", { request: mcpProposalDigest ? { entryId, action, mcpProposalDigest } : { entryId, action } }),
   cancelInstall: (offerId: string) => call<void>("cancel_install", { request: { offerId } }),
   confirmInstall: (offerId: string, previewDigest: string, acknowledged: boolean) =>
     call<InstallResult>("confirm_install", { request: { offerId, previewDigest, acknowledged } }),

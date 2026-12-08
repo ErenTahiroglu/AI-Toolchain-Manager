@@ -922,3 +922,26 @@ fn proposal_input_is_closed_and_hostile_input_is_refused() {
         "no approval, nonce or path can be passed in"
     );
 }
+
+#[test]
+fn proposal_digest_matches_the_shared_vectors() {
+    let v: Value = serde_json::from_str(include_str!("fixtures/proposal/VECTORS.json")).unwrap();
+    let cat = catalog::catalog().unwrap();
+    assert_eq!(
+        cat.data_sha256,
+        v["catalogDataSha256"].as_str().unwrap(),
+        "catalog data changed: regenerate fixtures/proposal/VECTORS.json"
+    );
+    for x in v["vectors"].as_array().unwrap() {
+        let s = |k: &str| x[k].as_str().unwrap().to_string();
+        assert_eq!(
+            tools::proposal_digest(&s("catalogId"), &s("kind"), &cat.data_sha256, &s("platform"), &s("operation")),
+            s("proposalDigest")
+        );
+        if s("platform") == tools::BUILD_TARGET {
+            let op = if s("operation") == "INSTALL" { "install" } else { "remove" };
+            let out = run(tools::T_PROPOSAL, json!({"id": s("catalogId"), "operation": op})).unwrap();
+            assert_eq!(out["proposalDigest"], json!(s("proposalDigest")));
+        }
+    }
+}

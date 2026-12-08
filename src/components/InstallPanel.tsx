@@ -127,6 +127,13 @@ function PreviewView({
       <p className="small">{c.rollback.text}</p>
       <p className="small"><strong>Geri alınanlar:</strong> {c.rollback.undoes.join(", ")}. <strong>Geri alınmayanlar:</strong> {c.rollback.doesNotUndo.join(", ")}.</p>
 
+      {c.mcpProposalDigest && (
+        <p className="small" role="note" aria-label="MCP önerisi">
+          Bu önizleme bir MCP önerisine bağlıdır: <code>{shortDigest(c.mcpProposalDigest)}</code>. Öneriyi bir yapay zekâ istemcisi hazırladı;
+          kararı yalnızca siz verirsiniz. Uygulama öneriyi kendi kataloğuyla yeniden hesapladı ve eşleşti.
+        </p>
+      )}
+
       <h4>Bu onay nedir?</h4>
       <p className="small" role="note">{c.consentStatement}</p>
 
@@ -241,6 +248,7 @@ export function InstallPanel({ entryId, state, onChanged }: { entryId: string; s
   const [view, setView] = useState<View>({ kind: "idle" });
   const [error, setError] = useState<AppError | null>(null);
   const [recovery, setRecovery] = useState("");
+  const [mcpDigest, setMcpDigest] = useState("");
   const openOffer = useRef<string | null>(null);
   openOffer.current = view.kind === "preview" ? view.preview.offerId : null;
 
@@ -253,7 +261,8 @@ export function InstallPanel({ entryId, state, onChanged }: { entryId: string; s
     setError(null);
     setRecovery("");
     try {
-      const preview = await api.prepareInstall(entryId, action);
+      const carried = mcpDigest.trim();
+      const preview = await api.prepareInstall(entryId, action, carried === "" ? undefined : carried);
       setView({ kind: "preview", preview });
       onChanged();
     } catch (e) {
@@ -334,6 +343,15 @@ export function InstallPanel({ entryId, state, onChanged }: { entryId: string; s
       )}
       {view.kind === "details" && <DetailsView entryId={entryId} onClose={() => setView({ kind: "idle" })} />}
 
+      {idle && (canOpenInstall || canOpenRemoval) && (
+        <p className="small">
+          <label>
+            MCP öneri özeti (isteğe bağlı){" "}
+            <input type="text" value={mcpDigest} onChange={(e) => setMcpDigest(e.target.value)} spellCheck={false} autoComplete="off" maxLength={64} size={66} />
+          </label>{" "}
+          <span className="muted">Bir yapay zekâ istemcisinin <code>atm_install_proposal_v1</code> önerisindeki <code>proposalDigest</code> değeri. Boş bırakılabilir; öneri hiçbir şeyi onaylamaz.</span>
+        </p>
+      )}
       {idle && (
         <p className="actions">
           {canOpenInstall && <button type="button" onClick={() => open("install")}>Kurulum önizlemesini aç</button>}

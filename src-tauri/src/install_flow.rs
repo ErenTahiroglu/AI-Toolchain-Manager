@@ -269,6 +269,10 @@ pub struct PreviewContent {
     pub recipe_digest: String,
     pub effects_digest: String,
     pub consent_statement: String,
+    /// The MCP install proposal this preview was opened from, if any (MVP C bridge, [`crate::mcp_proposal`]). Bound into the preview
+    /// digest; omitted when absent, so a preview opened without a proposal keeps exactly its earlier digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_proposal_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -398,6 +402,17 @@ pub struct PrepareRequest {
     pub action: Action,
 }
 
+/// What the `prepare_install` command accepts: the prepare request plus, optionally, the digest of an MCP install proposal that the
+/// person carried over from an MCP host. It is checked against the desktop's own recomputation; it never opens or confirms anything.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PrepareCommandRequest {
+    pub entry_id: String,
+    pub action: Action,
+    #[serde(default)]
+    pub mcp_proposal_digest: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfirmRequest {
@@ -475,6 +490,9 @@ fn refusal_text(code: &str) -> String {
         "consent_superseded" => "Bu araç için daha yeni bir önizleme açıldı; eskisi geçersiz.",
         "consent_preview_changed" => "Onaylanan önizleme, uygulamanın elindeki önizlemeyle aynı değil. Hiçbir şey yapılmadı.",
         "consent_not_acknowledged" => "Açık onay verilmedi. Hiçbir şey yapılmadı.",
+        "mcp_proposal_bad_shape" | "mcp_proposal_unsupported_operation" | "mcp_proposal_mismatch" => {
+            "MCP önerisi bu önizlemeyle eşleşmiyor (başka araç, işlem, katalog verisi veya platform). Hiçbir şey önerilmedi ve yapılmadı."
+        }
         "preview_stale" => {
             "Önizlemeden sonra bir şey değişti (tarif, kayıt, kurulu durum veya dosyalar). Hiçbir şey yapılmadı; önizlemeyi yeniden açın."
         }
@@ -1181,6 +1199,7 @@ impl InstallService {
             recipe_digest: r.valid.digest().to_string(),
             effects_digest: r.valid.permissions_digest(),
             consent_statement: Self::consent_statement(action),
+            mcp_proposal_digest: None,
         };
         // the connection is only needed for the computer identity, which is part of what is bound
         let _ = conn;
@@ -1225,6 +1244,13 @@ impl InstallService {
 
     /// Opens an installation (or removal) preview and the offer its confirmation is bound to. It changes nothing.
     pub fn prepare(&self, conn: &Connection, req: &PrepareRequest) -> AppResult<InstallPreview> {
+        self.prepare_with_proposal(conn, req, None)
+    }
+
+    /// [`Self::prepare`], optionally bound to a carried MCP proposal digest (MVP C bridge). A digest that is not the desktop's own
+    /// recomputation for the resolved entry, action, catalog data and platform refuses the preview; a matching one becomes part of the
+    /// preview content and of the consent binding.
+    pub fn prepare_with_proposal(&self, conn: &Connection, req: &PrepareRequest, mcp: Option<&str>) -> AppResult<InstallPreview> {
         if !matches!(req.action, Action::Install | Action::Uninstall) {
             return Err(AppError::new("INSTALL_ACTION_UNSUPPORTED", "Bu sürümde yalnızca kurulum ve kaldırma desteklenir."));
         }
@@ -1235,6 +1261,10 @@ impl InstallService {
                 return Err(AppError::new("INSTALL_NOT_AVAILABLE", format!("{} ({first})", refusal_text("not_available"))));
             }
         };
+        if let Some(d) = mcp {
+            crate::mcp_proposal::check(d, &r.entry.entry_id, &r.entry.kind, &r.platform, req.action)
+                .map_err(|m| AppError::new("INSTALL_MCP_PROPOSAL_MISMATCH", refusal_text(m.code())))?;
+        }
         let rec = r.valid.recipe();
         let probe = self.probe(conn, &r)?;
         if let Some(code) = &probe.attention {
@@ -1269,7 +1299,8 @@ impl InstallService {
             check_artifact_for(&r.refs, &r.platform, &r.valid, &bytes)
                 .map_err(|e| AppError::new("INSTALL_ARTIFACT_REJECTED", refusal_text(txn_code(&e))))?;
         }
-        let content = self.assemble(conn, &r, req.action, &probe)?;
+        let mut content = self.assemble(conn, &r, req.action, &probe)?;
+        content.mcp_proposal_digest = mcp.map(str::to_string);
         let digest = Self::preview_digest(&content);
         let computer = Self::computer_id(conn)?;
         let ticket = self.book.open(
@@ -1286,6 +1317,7 @@ impl InstallService {
                 preview_digest: digest.clone(),
                 // a removal names the version it removes (the adapter records it as the version being replaced)
                 from_version: if req.action == Action::Uninstall { content.installed_version.clone() } else { None },
+                mcp_proposal_digest: content.mcp_proposal_digest.clone(),
             },
             self.now(),
         );
@@ -1398,10 +1430,17 @@ impl InstallService {
         if let Some(code) = Self::allowance_block(&probe, b.action, false) {
             return fail(code);
         }
-        let content = match self.assemble(conn, &r, b.action, &probe) {
+        let mut content = match self.assemble(conn, &r, b.action, &probe) {
             Ok(c) => c,
             Err(_) => return fail("preview_stale"),
         };
+        // the carried MCP proposal (if any) is recomputed from scratch too: another entry, kind, platform or catalog data is refused
+        if let Some(d) = &b.mcp_proposal_digest {
+            if crate::mcp_proposal::check(d, &r.entry.entry_id, &r.entry.kind, &r.platform, b.action).is_err() {
+                return fail("mcp_proposal_mismatch");
+            }
+        }
+        content.mcp_proposal_digest = b.mcp_proposal_digest.clone();
         // freshness: what would be previewed NOW must be what was confirmed
         if Self::preview_digest(&content) != b.preview_digest
             || r.plan.plan_id != b.plan_id
