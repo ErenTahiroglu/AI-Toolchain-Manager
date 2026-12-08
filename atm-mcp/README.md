@@ -6,31 +6,41 @@ dependency, no GUI.
 
 It is an interface proof only. It does **not** provide real ATM install state, a database, or a real ECE verification, and it does not close #60.
 
+**S2-C2 (2026-12-08, author side, CI-verified only on the review branch; not independently reviewed).** The server now reads exactly ONE
+fixed local file: the checkpoint snapshot that the ATM desktop app writes when a person presses its explicit export button
+(`docs/mcp60/C1B_C2_STORAGE_AND_TRUST_CONTRACT.md`). `src/snapshot_reader.rs` is the only file with a file API, an environment read (`HOME`,
+macOS only) or `unsafe`; it never writes, lists, renames or deletes. The snapshot is an UNATTESTED same-user file: any program of the same
+user can write it.
+
 ## What it does
 A locally spawned stdio child. One JSON-RPC message per stdout line. It embeds the public catalog (`data/catalog-*.json`, 24 entries) with
-`include_str!` and exposes four closed, versioned, read-only tools:
+`include_str!` and exposes five closed, versioned, read-only tools:
 
 | Tool | Result |
 |---|---|
 | `atm_catalog_search_v1` | `query` (1–64 chars: letters, digits, space, `.`, `-`, `_`), optional `kind`, `limit` 1–10. Sorted by id, at most 10. |
 | `atm_catalog_get_v1` | Exact id (`^[a-z0-9][a-z0-9-]{0,63}$`). Allowlisted metadata only. |
-| `atm_runtime_status_v1` | Static capability facts. No path, user, environment, process or live ATM state. |
-| `atm_checkpoint_summary_v1` | Validates commit/run/attempt; always `NOT_ASSESSED` + `LIVE_VERIFICATION_NOT_AVAILABLE_IN_MCP_V1`. No ECE, no network. |
+| `atm_runtime_status_v2` | Static capability facts (replaces v1, decision D-C2-01). No path, user, environment value, process or live ATM state. |
+| `atm_checkpoint_summary_v1` | Unchanged: validates commit/run/attempt; always `NOT_ASSESSED` + `LIVE_VERIFICATION_NOT_AVAILABLE_IN_MCP_V1`. |
+| `atm_checkpoint_summary_v2` | Reads the one desktop-exported snapshot and validates it with the C0 rules (`src/snapshot.rs`): `DESKTOP_REPORTED` with the ECE report copied unchanged, or `NOT_ASSESSED` with one closed reason. No ECE call, no network. |
 
-Every result has three separate layers: `sourceDeclaration: PRESENT`, `machineObservation: NOT_OBSERVED`, `humanDecision: NOT_RECORDED`.
-No value means accepted, installed, verified, reviewed or authorized. Caller input is never echoed. Output caps: 16 / 8 / 2 / 2 KiB.
+Every result has three separate layers: `sourceDeclaration: PRESENT`, `machineObservation: NOT_OBSERVED` (v2 checkpoint: `DESKTOP_REPORTED_UNATTESTED`
+when it reports), `humanDecision: NOT_RECORDED`. No top-level value means accepted, installed, verified, reviewed or authorized; a v2 report may
+carry ECE's own values (for example `VERIFIED_PASS`) inside `observation.report`. Caller input is never echoed.
+Output caps: 16 / 8 / 2 / 2 / 4 KiB.
 Arguments are limited to 1 KiB. `readOnlyHint` etc. are advisory host hints, not operating-system protection.
 
 Protocols: 2026-07-28, 2025-11-25, 2025-06-18 (via `rmcp =3.9.0`, features `server` + `transport-io` only). Handshake, `server/discover`,
 era selection and dispatch are rmcp's. See `GUARD_AUDIT.md` for the wire guard that adds duplicate-key rejection and a 16 KiB frame cap.
 
 ## Not in this package
-No listener, HTTP, SSE, auto-start, GUI, database, file read or write, environment read, child process, ambient credential, ECE call,
-`.mcp.json` reader, install/remove, host configuration write.
+No listener, HTTP, SSE, auto-start, GUI, database, file write, child process, ambient credential, ECE call, `.mcp.json` reader,
+install/remove, host configuration write. File read and environment read: only the one snapshot read described above.
 
 ## Files outside `atm-mcp/` that it reads (compile-time inputs; never edited)
 `data/catalog-seed.json`, `data/catalog-candidates-{1b,c01,c02,c03,c04,c05}.json` (embedded), and for parity tests only:
-`src-tauri/src/catalog.rs`, `src-tauri/src/ece_ci.rs`, `src-tauri/src/ece_ci_live.rs`, `.github/ece/atm-ci-two-runner-v1.json`.
+`src-tauri/src/catalog.rs`, `src-tauri/src/ece_ci.rs`, `src-tauri/src/ece_ci_live.rs`, `.github/ece/atm-ci-two-runner-v1.json`,
+`src-tauri/tauri.conf.json`, `src-tauri/src/mcp_snapshot.rs`, `src-tauri/src/managed_fs_windows.rs`, `src-tauri/src/lib.rs` (S2-C2 location parity).
 Relative paths must stay exactly as in the repository (`include_str!("../../...")`).
 
 ## Test-to-case map (T01–T25 of the Phase 0 report)
@@ -95,8 +105,9 @@ Additional (P3 output schemas, NOT_RUN): `output_schema_accepts_every_real_succe
   |---|---|---|---|---|
   | `atm_catalog_search_v1` | 16384 | 49152 | 16684 | 65836 |
   | `atm_catalog_get_v1` | 8192 | 24576 | 16684 | 41260 |
-  | `atm_runtime_status_v1` | 2048 | 6144 | 16684 | 22828 |
+  | `atm_runtime_status_v2` | 2048 | 6144 | 16684 | 22828 |
   | `atm_checkpoint_summary_v1` | 2048 | 6144 | 16684 | 22828 |
+  | `atm_checkpoint_summary_v2` | 4096 | 12288 | 16684 | 28972 |
 
   These are not measured maxima, not a memory-safety claim and not a tested limit. The `tools/list` size is not derived here; it grew with the
   closed schemas. **Required later:** measure the raw stdout bytes per line (largest `search`, `get`, `tools/list`, and an error with a 16 KiB

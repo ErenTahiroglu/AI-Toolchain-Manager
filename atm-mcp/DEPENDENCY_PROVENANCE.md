@@ -1,5 +1,9 @@
 # Dependency provenance (author-generated from `Cargo.lock`; no network was used to write this file)
 
+S2-C2 (2026-12-08) added NO crate and did not change `Cargo.toml` or `Cargo.lock`. The snapshot reader declares its few OS functions itself
+(`#[link(kind = "raw-dylib")]` for shell32/ole32/kernel32/advapi32 on Windows; libSystem `geteuid`/`fcntl` on macOS) in
+`src/snapshot_reader.rs`; `libc` and `windows-sys` below remain transitive only.
+
 - `Cargo.lock` SHA-256: `cb0ab0844775b6ef33a87edc52101d83b1f735bed8ea1dbd061f91e905607ab1` (20887 bytes)
 - Packages: 88 total = 1 local (`atm-mcp`) + 87 registry packages. Registry sources: registry+https://github.com/rust-lang/crates.io-index
 - git sources: 0. path sources other than the local package: 0. Alternate registries: 0. Every registry package has a checksum in the lock.

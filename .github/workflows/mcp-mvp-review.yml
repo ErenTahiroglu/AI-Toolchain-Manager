@@ -109,7 +109,7 @@ jobs:
         working-directory: atm-mcp
         run: |
           cargo clippy --locked --target "$TARGET" --all-targets -- -D warnings
-          cargo test --locked --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/mcp-tests.log"
+          cargo test --locked --no-fail-fast --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/mcp-tests.log"
           tr -d '\r' < "$RUNNER_TEMP/mcp-tests.log" | grep -E '^test result:' | awk '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "MCP_SUITE_TOTAL binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", n, p, f, i, x}'
           tr -d '\r' < "$RUNNER_TEMP/mcp-tests.log" | grep -E ' \.\.\. ignored' || echo "no ignored atm-mcp test"
           # S2-C2 reader evidence with visible output: a NOT_RUN marker (missing link privilege) is not a pass.
@@ -124,7 +124,7 @@ jobs:
       - name: src-tauri full default-feature test suite
         working-directory: src-tauri
         run: |
-          cargo test --locked --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/full-tests.log"
+          cargo test --locked --no-fail-fast --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/full-tests.log"
           tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -E '^test result:' | awk '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "DESKTOP_SUITE_TOTAL binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", n, p, f, i, x}'
           tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -E ' \.\.\. ignored' || echo "no ignored desktop test"
           if tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -q 'NOT_RUN'; then tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -B2 'NOT_RUN'; echo "NOT_RUN markers present: not a pass"; exit 1; fi

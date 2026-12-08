@@ -67,7 +67,7 @@ fn legacy_flow(version: &str) {
     assert_eq!(init.pointer("/result/serverInfo/name").and_then(Value::as_str), Some("atm-mcp"));
     s.send(INITIALIZED);
     let list = s.call(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).to_string(), 2);
-    assert_eq!(list.pointer("/result/tools").and_then(Value::as_array).map(Vec::len), Some(4));
+    assert_eq!(list.pointer("/result/tools").and_then(Value::as_array).map(Vec::len), Some(5));
     assert!(list.pointer("/result/resultType").is_none(), "legacy peers must not receive resultType (SDK strips it)");
     let call = s.call(legacy_call(3, "atm_runtime_status_v2", json!({})), 3);
     assert_eq!(structured(&call)["schema"], "atm.mcp.runtime_status.v2");
