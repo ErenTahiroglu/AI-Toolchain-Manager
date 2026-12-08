@@ -17,7 +17,9 @@
 //! the provider-failure branch of `project` and the assessed branch of `project`.
 
 use crate::guard::{check_frame, Reject};
-use crate::tools::{ECE_REVISION, MAX_RUN_ATTEMPT, MAX_SAFE_RUN_ID, POLICY_FILE_SHA256, POLICY_ID, REPOSITORY_FULL_NAME, REPOSITORY_ID, WORKFLOW_PATH};
+use crate::tools::{
+    ECE_REVISION, MAX_RUN_ATTEMPT, MAX_SAFE_RUN_ID, POLICY_FILE_SHA256, POLICY_ID, REPOSITORY_FULL_NAME, REPOSITORY_ID, WORKFLOW_PATH,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -459,13 +461,16 @@ fn parse_recorded_at(text: &str) -> Option<i64> {
     let number = |start: usize, len: usize| -> Option<i64> {
         let end = start.checked_add(len)?;
         let digits = b.get(start..end)?;
-        digits.iter().try_fold(0i64, |acc, &d| {
-            if d.is_ascii_digit() {
-                acc.checked_mul(10)?.checked_add(i64::from(d - b'0'))
-            } else {
-                None
-            }
-        })
+        digits.iter().try_fold(
+            0i64,
+            |acc, &d| {
+                if d.is_ascii_digit() {
+                    acc.checked_mul(10)?.checked_add(i64::from(d - b'0'))
+                } else {
+                    None
+                }
+            },
+        )
     };
     let year = number(0, 4)?;
     let month = number(5, 2)?;

@@ -107,7 +107,8 @@ fn t06_modern_unsupported_version_gets_minus_32022() {
     let r = s.call(line, 1);
     assert_eq!(error_code(&r), Some(-32022));
     assert!(r.get("result").is_none());
-    let supported: Vec<&str> = r.pointer("/error/data/supported").and_then(Value::as_array).expect("supported list").iter().filter_map(Value::as_str).collect();
+    let supported: Vec<&str> =
+        r.pointer("/error/data/supported").and_then(Value::as_array).expect("supported list").iter().filter_map(Value::as_str).collect();
     for v in SUPPORTED {
         assert!(supported.contains(&v));
     }
@@ -247,7 +248,8 @@ fn t10_duplicate_keys_at_envelope_and_nested_arguments() {
     let f10 = raw_call("10", "atm_catalog_get_v1", "{\"id\":\"gitleaks\",\"id\":\"graphify\"}", META_TEXT, "");
     let f11 = raw_call("11", "atm_catalog_get_v1", &format!("{{\"id\":\"gitleaks\",\"{esc_i}d\":\"graphify\"}}"), META_TEXT, "");
     let f12 = raw_call("12", "atm_catalog_get_v1", "{\"id\":\"gitleaks\"}", META_TEXT, &format!(",\"{esc_underscore}meta\":{{}}"));
-    let f13 = format!("{{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/list\",\"method\":\"server/discover\",\"params\":{{{META_TEXT}}}}}");
+    let f13 =
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/list\",\"method\":\"server/discover\",\"params\":{{{META_TEXT}}}}}");
     let f14 = format!("{{\"jsonrpc\":\"2.0\",\"id\":14,\"id\":15,\"method\":\"tools/list\",\"params\":{{{META_TEXT}}}}}");
     let f16 = format!("{{\"jsonrpc\":\"2.0\",\"id\":16,\"{esc_i}d\":17,\"method\":\"tools/list\",\"params\":{{{META_TEXT}}}}}");
     let f18 = raw_call("18", "atm_catalog_get_v1", "{\"id\":\"gitleaks\"}", META_TEXT, "");
@@ -329,7 +331,8 @@ fn t11_oversized_deep_and_huge_frames() {
     s.send(&deep40);
     assert_eq!(error_code(&s.recv_id(&json!(24), 10_000).expect("answer")), Some(-32600));
     // 1000-deep nesting: past serde_json's own limit, even the id cannot be read -> dropped, process healthy
-    let deep1000 = format!(r#"{{"jsonrpc":"2.0","id":25,"method":"tools/list","params":{{"x":{}1{}}}}}"#, "[".repeat(1000), "]".repeat(1000));
+    let deep1000 =
+        format!(r#"{{"jsonrpc":"2.0","id":25,"method":"tools/list","params":{{"x":{}1{}}}}}"#, "[".repeat(1000), "]".repeat(1000));
     s.send(&deep1000);
     ok_probe(&mut s, 26);
     let f = s.finish();
@@ -386,7 +389,14 @@ fn t16_fake_pass_fields_are_refused_and_never_echoed() {
 fn t17_checkpoint_is_always_not_assessed() {
     let p = Probe::new();
     let mut s = Session::start(&p, &[]);
-    let r = s.call(modern_call(1, "atm_checkpoint_summary_v1", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 41349383788u64, "runAttempt": 1})), 1);
+    let r = s.call(
+        modern_call(
+            1,
+            "atm_checkpoint_summary_v1",
+            json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 41349383788u64, "runAttempt": 1}),
+        ),
+        1,
+    );
     let v = structured(&r);
     assert_eq!(v["outcome"], "NOT_ASSESSED");
     assert_eq!(v["ci"], "NOT_EVALUATED");

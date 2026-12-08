@@ -3,8 +3,8 @@
 //! recorded real output. Nothing here is an ECE verification and none of it states that a snapshot writer was authenticated.
 
 use atm_mcp::snapshot::{
-    evaluate_snapshot, Authorization, CheckpointRequest, Ci, MachineCiSummary, Outcome, Reason, Reported, Review, Verdict, MAX_SNAPSHOT_BYTES, SNAPSHOT_SCHEMA,
-    SOURCE_LABEL,
+    evaluate_snapshot, Authorization, CheckpointRequest, Ci, MachineCiSummary, Outcome, Reason, Reported, Review, Verdict,
+    MAX_SNAPSHOT_BYTES, SNAPSHOT_SCHEMA, SOURCE_LABEL,
 };
 use atm_mcp::tools::{self, ECE_REVISION, POLICY_FILE_SHA256, POLICY_ID, REPOSITORY_FULL_NAME, REPOSITORY_ID, WORKFLOW_PATH};
 use serde_json::{json, Value};
@@ -18,8 +18,13 @@ const RECORDED_UNIX: i64 = 1_795_348_800;
 const NOW: i64 = RECORDED_UNIX + 5;
 
 const L3: [&str; 3] = ["NO_INDEPENDENT_REVIEW", "NO_HUMAN_AUTHORIZATION", "NOT_CURRENT_HEAD_ATTESTATION"];
-const FIVE: [&str; 5] =
-    ["NO_INDEPENDENT_REVIEW", "NO_HUMAN_AUTHORIZATION", "NOT_CURRENT_HEAD_ATTESTATION", "COMMIT_SIGNATURE_NOT_VERIFIED", "HOSTED_RUNNERS_ONLY"];
+const FIVE: [&str; 5] = [
+    "NO_INDEPENDENT_REVIEW",
+    "NO_HUMAN_AUTHORIZATION",
+    "NOT_CURRENT_HEAD_ATTESTATION",
+    "COMMIT_SIGNATURE_NOT_VERIFIED",
+    "HOSTED_RUNNERS_ONLY",
+];
 const SIX: [&str; 6] = [
     "NO_INDEPENDENT_REVIEW",
     "NO_HUMAN_AUTHORIZATION",
@@ -68,7 +73,13 @@ fn not_assessed(error: &str) -> Value {
 }
 
 fn provider_failure(kind: Option<&str>) -> Value {
-    rep(["INSUFFICIENT_EVIDENCE", "UNVERIFIED_RUN", "UNREACHABLE", "NOT_EVALUATED", "NOT_EVALUATED"], &L3, &[], Some("PROVIDER_FAILURE"), kind)
+    rep(
+        ["INSUFFICIENT_EVIDENCE", "UNVERIFIED_RUN", "UNREACHABLE", "NOT_EVALUATED", "NOT_EVALUATED"],
+        &L3,
+        &[],
+        Some("PROVIDER_FAILURE"),
+        kind,
+    )
 }
 
 fn assessed(outcome: &str, ci: &str, availability: &str, limitations: &[&str], blocking: &[&str]) -> Value {
@@ -156,7 +167,13 @@ fn valid_cases() -> Vec<Valid> {
     use Outcome::{AssessedFail as Fail, AssessedLimitations as Lim, InsufficientEvidence as Insuff, NotAssessed as Nax};
     let mut cases = vec![
         valid("V1 healthy pass, six limitations", pass(), Lim, Ci::VerifiedPass, Yes),
-        valid("V1b pass with unreachable artifact metadata", assessed("ASSESSED_LIMITATIONS", "VERIFIED_PASS", "UNREACHABLE", &SIX, &[]), Lim, Ci::VerifiedPass, Yes),
+        valid(
+            "V1b pass with unreachable artifact metadata",
+            assessed("ASSESSED_LIMITATIONS", "VERIFIED_PASS", "UNREACHABLE", &SIX, &[]),
+            Lim,
+            Ci::VerifiedPass,
+            Yes,
+        ),
         valid(
             "V1c pass, availability available, five limitations (CONSTRUCTED)",
             assessed("ASSESSED_LIMITATIONS", "VERIFIED_PASS", "AVAILABLE", &FIVE, &[]),
@@ -185,8 +202,20 @@ fn valid_cases() -> Vec<Valid> {
             Ci::VerifiedPass,
             No,
         ),
-        valid("V2c wrong workflow", assessed("ASSESSED_FAIL", "VERIFIED_PASS", "NOT_PROVIDED", &SIX, &["WORKFLOW_MISMATCH"]), Fail, Ci::VerifiedPass, No),
-        valid("V3 failed jobs", assessed("ASSESSED_FAIL", "FAILED", "NOT_PROVIDED", &SIX, &["REQUIRED_JOBS_FAILED_OR_MISSING"]), Fail, Ci::Failed, No),
+        valid(
+            "V2c wrong workflow",
+            assessed("ASSESSED_FAIL", "VERIFIED_PASS", "NOT_PROVIDED", &SIX, &["WORKFLOW_MISMATCH"]),
+            Fail,
+            Ci::VerifiedPass,
+            No,
+        ),
+        valid(
+            "V3 failed jobs",
+            assessed("ASSESSED_FAIL", "FAILED", "NOT_PROVIDED", &SIX, &["REQUIRED_JOBS_FAILED_OR_MISSING"]),
+            Fail,
+            Ci::Failed,
+            No,
+        ),
         valid(
             "V3b skipped job",
             assessed("ASSESSED_FAIL", "INCOMPLETE_SKIPPED", "NOT_PROVIDED", &SIX, &["REQUIRED_JOBS_SKIPPED_OR_CANCELLED"]),
@@ -208,7 +237,13 @@ fn valid_cases() -> Vec<Valid> {
             Ci::AttemptMismatch,
             No,
         ),
-        valid("V3e expired artifact", assessed("ASSESSED_FAIL", "VERIFIED_PASS", "EXPIRED", &FIVE, &["ARTIFACT_EXPIRED"]), Fail, Ci::VerifiedPass, No),
+        valid(
+            "V3e expired artifact",
+            assessed("ASSESSED_FAIL", "VERIFIED_PASS", "EXPIRED", &FIVE, &["ARTIFACT_EXPIRED"]),
+            Fail,
+            Ci::VerifiedPass,
+            No,
+        ),
         valid(
             "V3f two classes",
             assessed("ASSESSED_FAIL", "FAILED", "NOT_PROVIDED", &SIX, &["REQUIRED_JOBS_FAILED_OR_MISSING", "COMMIT_NOT_VERIFIED"]),
@@ -289,12 +324,14 @@ fn every_valid_report_shape_is_returned_unchanged_and_never_raised() {
 #[test]
 fn a_reported_verified_pass_dimension_is_not_a_verified_result() {
     // ECE's `VERIFIED_PASS` is one reported dimension. A policy failure keeps it and is still not a pass.
-    let policy_failure = reported(eval(&with_report(assessed("ASSESSED_FAIL", "VERIFIED_PASS", "NOT_PROVIDED", &SIX, &["UNEXPECTED_JOB_SET"]))));
+    let policy_failure =
+        reported(eval(&with_report(assessed("ASSESSED_FAIL", "VERIFIED_PASS", "NOT_PROVIDED", &SIX, &["UNEXPECTED_JOB_SET"]))));
     assert_eq!(policy_failure.report.ci, Ci::VerifiedPass);
     assert_eq!(policy_failure.report.outcome, Outcome::AssessedFail);
     assert_eq!(policy_failure.machine_ci_summary, MachineCiSummary::NotReportedPass);
     // `UNVERIFIED_RUN` is its own value and never reads as `VERIFIED_PASS`.
-    let unfinished = reported(eval(&with_report(assessed("ASSESSED_FAIL", "UNVERIFIED_RUN", "NOT_PROVIDED", &SIX, &["RUN_OR_JOBS_NOT_COMPLETED"]))));
+    let unfinished =
+        reported(eval(&with_report(assessed("ASSESSED_FAIL", "UNVERIFIED_RUN", "NOT_PROVIDED", &SIX, &["RUN_OR_JOBS_NOT_COMPLETED"]))));
     assert_eq!(unfinished.report.ci, Ci::UnverifiedRun);
     assert_ne!(unfinished.report.ci, Ci::VerifiedPass);
     let passes = valid_cases().into_iter().filter(|c| c.summary == MachineCiSummary::ReportedPass).count();
@@ -348,10 +385,18 @@ fn json_nested_deeper_than_the_contract_is_refused() {
 #[test]
 fn duplicate_keys_are_refused_before_any_parse_keeps_only_one() {
     let text = base().to_string();
-    let top = text.replacen("\"source\":\"DESKTOP_REPORTED_UNATTESTED\"", "\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\"", 1);
+    let top = text.replacen(
+        "\"source\":\"DESKTOP_REPORTED_UNATTESTED\"",
+        "\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\"",
+        1,
+    );
     assert_ne!(top, text, "the replacement must apply");
     assert_eq!(reason(eval_text(&top)), Reason::DuplicateKey, "top level, identical values");
-    let inner = text.replacen("\"authorization\":\"AUTHORIZATION_PENDING\"", "\"authorization\":\"AUTHORIZATION_PENDING\",\"authorization\":\"AUTHORIZATION_PENDING\"", 1);
+    let inner = text.replacen(
+        "\"authorization\":\"AUTHORIZATION_PENDING\"",
+        "\"authorization\":\"AUTHORIZATION_PENDING\",\"authorization\":\"AUTHORIZATION_PENDING\"",
+        1,
+    );
     assert_ne!(inner, text);
     assert_eq!(reason(eval_text(&inner)), Reason::DuplicateKey, "report level");
     let prov = text.replacen("\"runAttempt\":1", "\"runAttempt\":1,\"runAttempt\":1", 1);
@@ -538,7 +583,16 @@ fn every_inconsistent_combination_is_refused() {
         ("limitations in another order", rep(lim, &swapped, &[], None, None)),
         ("limitations only the required three in an assessed report", rep(lim, &L3, &[], None, None)),
         ("limitations outcome with a blocking class", rep(lim, &SIX, &["REPOSITORY_IDENTITY_MISMATCH"], None, None)),
-        ("limitations outcome with a failed ci", rep(["ASSESSED_LIMITATIONS", "FAILED", "NOT_PROVIDED", "UNREVIEWED", "HISTORICAL_BASELINE"], &SIX, &["REQUIRED_JOBS_FAILED_OR_MISSING"], None, None)),
+        (
+            "limitations outcome with a failed ci",
+            rep(
+                ["ASSESSED_LIMITATIONS", "FAILED", "NOT_PROVIDED", "UNREVIEWED", "HISTORICAL_BASELINE"],
+                &SIX,
+                &["REQUIRED_JOBS_FAILED_OR_MISSING"],
+                None,
+                None,
+            ),
+        ),
         ("failed outcome with no blocking class", rep(fail("VERIFIED_PASS"), &SIX, &[], None, None)),
         ("ci FAILED without its class", rep(fail("FAILED"), &SIX, &["COMMIT_NOT_VERIFIED"], None, None)),
         ("ci INCOMPLETE_SKIPPED without its class", rep(fail("INCOMPLETE_SKIPPED"), &SIX, &["COMMIT_NOT_VERIFIED"], None, None)),
@@ -546,27 +600,117 @@ fn every_inconsistent_combination_is_refused() {
         ("ci UNVERIFIED_RUN without its class", rep(fail("UNVERIFIED_RUN"), &SIX, &["COMMIT_NOT_VERIFIED"], None, None)),
         (
             "expired availability without its class",
-            rep(["ASSESSED_FAIL", "VERIFIED_PASS", "EXPIRED", "UNREVIEWED", "HISTORICAL_BASELINE"], &SIX, &["COMMIT_NOT_VERIFIED"], None, None),
+            rep(
+                ["ASSESSED_FAIL", "VERIFIED_PASS", "EXPIRED", "UNREVIEWED", "HISTORICAL_BASELINE"],
+                &SIX,
+                &["COMMIT_NOT_VERIFIED"],
+                None,
+                None,
+            ),
         ),
-        ("assessed report with review not evaluated", rep(["ASSESSED_FAIL", "VERIFIED_PASS", "NOT_PROVIDED", "NOT_EVALUATED", "HISTORICAL_BASELINE"], &SIX, &["COMMIT_NOT_VERIFIED"], None, None)),
-        ("assessed report with freshness not evaluated", rep(["ASSESSED_FAIL", "VERIFIED_PASS", "NOT_PROVIDED", "UNREVIEWED", "NOT_EVALUATED"], &SIX, &["COMMIT_NOT_VERIFIED"], None, None)),
-        ("assessed report with ci not evaluated", rep(["ASSESSED_FAIL", "NOT_EVALUATED", "NOT_PROVIDED", "UNREVIEWED", "HISTORICAL_BASELINE"], &SIX, &["COMMIT_NOT_VERIFIED"], None, None)),
-        ("assessed report with availability not evaluated", rep(["ASSESSED_FAIL", "VERIFIED_PASS", "NOT_EVALUATED", "UNREVIEWED", "HISTORICAL_BASELINE"], &SIX, &["COMMIT_NOT_VERIFIED"], None, None)),
+        (
+            "assessed report with review not evaluated",
+            rep(
+                ["ASSESSED_FAIL", "VERIFIED_PASS", "NOT_PROVIDED", "NOT_EVALUATED", "HISTORICAL_BASELINE"],
+                &SIX,
+                &["COMMIT_NOT_VERIFIED"],
+                None,
+                None,
+            ),
+        ),
+        (
+            "assessed report with freshness not evaluated",
+            rep(
+                ["ASSESSED_FAIL", "VERIFIED_PASS", "NOT_PROVIDED", "UNREVIEWED", "NOT_EVALUATED"],
+                &SIX,
+                &["COMMIT_NOT_VERIFIED"],
+                None,
+                None,
+            ),
+        ),
+        (
+            "assessed report with ci not evaluated",
+            rep(
+                ["ASSESSED_FAIL", "NOT_EVALUATED", "NOT_PROVIDED", "UNREVIEWED", "HISTORICAL_BASELINE"],
+                &SIX,
+                &["COMMIT_NOT_VERIFIED"],
+                None,
+                None,
+            ),
+        ),
+        (
+            "assessed report with availability not evaluated",
+            rep(
+                ["ASSESSED_FAIL", "VERIFIED_PASS", "NOT_EVALUATED", "UNREVIEWED", "HISTORICAL_BASELINE"],
+                &SIX,
+                &["COMMIT_NOT_VERIFIED"],
+                None,
+                None,
+            ),
+        ),
         ("assessed report with a provider failure kind and no error", rep(lim, &SIX, &[], None, Some("TIMEOUT"))),
         ("limitations outcome with an error", rep(lim, &SIX, &[], Some("MALFORMED_ASSESSMENT"), None)),
-        ("insufficient evidence with a non-provider error", rep(["INSUFFICIENT_EVIDENCE", "UNVERIFIED_RUN", "UNREACHABLE", "NOT_EVALUATED", "NOT_EVALUATED"], &L3, &[], Some("BINDING_MISMATCH"), None)),
+        (
+            "insufficient evidence with a non-provider error",
+            rep(
+                ["INSUFFICIENT_EVIDENCE", "UNVERIFIED_RUN", "UNREACHABLE", "NOT_EVALUATED", "NOT_EVALUATED"],
+                &L3,
+                &[],
+                Some("BINDING_MISMATCH"),
+                None,
+            ),
+        ),
         ("not assessed without an error", rep(nax, &L3, &[], None, None)),
         ("not assessed with the provider-failure error", rep(nax, &L3, &[], Some("PROVIDER_FAILURE"), None)),
         ("not assessed with a blocking class", rep(nax, &L3, &["COMMIT_NOT_VERIFIED"], Some("EVALUATOR_FAILURE"), None)),
         ("not assessed with a failure kind", rep(nax, &L3, &[], Some("EVALUATOR_FAILURE"), Some("TIMEOUT"))),
         ("not assessed with more limitations", rep(nax, &SIX, &[], Some("EVALUATOR_FAILURE"), None)),
-        ("not assessed with a ci value", rep(["NOT_ASSESSED", "FAILED", "NOT_EVALUATED", "NOT_EVALUATED", "NOT_EVALUATED"], &L3, &[], Some("EVALUATOR_FAILURE"), None)),
-        ("provider failure with the wrong ci", rep(["INSUFFICIENT_EVIDENCE", "FAILED", "UNREACHABLE", "NOT_EVALUATED", "NOT_EVALUATED"], &L3, &[], Some("PROVIDER_FAILURE"), None)),
-        ("provider failure with the wrong availability", rep(["INSUFFICIENT_EVIDENCE", "UNVERIFIED_RUN", "AVAILABLE", "NOT_EVALUATED", "NOT_EVALUATED"], &L3, &[], Some("PROVIDER_FAILURE"), None)),
+        (
+            "not assessed with a ci value",
+            rep(["NOT_ASSESSED", "FAILED", "NOT_EVALUATED", "NOT_EVALUATED", "NOT_EVALUATED"], &L3, &[], Some("EVALUATOR_FAILURE"), None),
+        ),
+        (
+            "provider failure with the wrong ci",
+            rep(
+                ["INSUFFICIENT_EVIDENCE", "FAILED", "UNREACHABLE", "NOT_EVALUATED", "NOT_EVALUATED"],
+                &L3,
+                &[],
+                Some("PROVIDER_FAILURE"),
+                None,
+            ),
+        ),
+        (
+            "provider failure with the wrong availability",
+            rep(
+                ["INSUFFICIENT_EVIDENCE", "UNVERIFIED_RUN", "AVAILABLE", "NOT_EVALUATED", "NOT_EVALUATED"],
+                &L3,
+                &[],
+                Some("PROVIDER_FAILURE"),
+                None,
+            ),
+        ),
         ("provider failure with a blocking class", rep(prov, &L3, &["RUN_OR_JOBS_NOT_COMPLETED"], Some("PROVIDER_FAILURE"), None)),
         ("provider failure with more limitations", rep(prov, &SIX, &[], Some("PROVIDER_FAILURE"), None)),
-        ("provider failure with the wrong outcome", rep(["ASSESSED_FAIL", "UNVERIFIED_RUN", "UNREACHABLE", "NOT_EVALUATED", "NOT_EVALUATED"], &L3, &[], Some("PROVIDER_FAILURE"), None)),
-        ("failed ci with the extra-job class", rep(["ASSESSED_FAIL", "FAILED", "NOT_PROVIDED", "UNREVIEWED", "HISTORICAL_BASELINE"], &SIX, &["REQUIRED_JOBS_FAILED_OR_MISSING", "UNEXPECTED_JOB_SET"], None, None)),
+        (
+            "provider failure with the wrong outcome",
+            rep(
+                ["ASSESSED_FAIL", "UNVERIFIED_RUN", "UNREACHABLE", "NOT_EVALUATED", "NOT_EVALUATED"],
+                &L3,
+                &[],
+                Some("PROVIDER_FAILURE"),
+                None,
+            ),
+        ),
+        (
+            "failed ci with the extra-job class",
+            rep(
+                ["ASSESSED_FAIL", "FAILED", "NOT_PROVIDED", "UNREVIEWED", "HISTORICAL_BASELINE"],
+                &SIX,
+                &["REQUIRED_JOBS_FAILED_OR_MISSING", "UNEXPECTED_JOB_SET"],
+                None,
+                None,
+            ),
+        ),
         ("limitations outcome with the extra-job class", rep(lim, &SIX, &["UNEXPECTED_JOB_SET"], None, None)),
     ];
     for (what, report) in cases {
@@ -577,8 +721,14 @@ fn every_inconsistent_combination_is_refused() {
 #[test]
 fn rules_that_ece_refutes_are_not_enforced() {
     // ci VERIFIED_PASS with a failed outcome (ece_ci_tests.rs 291-298) and unreachable metadata with a limitations outcome (507-515).
-    assert!(matches!(eval(&with_report(assessed("ASSESSED_FAIL", "VERIFIED_PASS", "NOT_PROVIDED", &SIX, &["UNEXPECTED_JOB_SET"]))), Verdict::DesktopReported(_)));
-    assert!(matches!(eval(&with_report(assessed("ASSESSED_LIMITATIONS", "VERIFIED_PASS", "UNREACHABLE", &SIX, &[]))), Verdict::DesktopReported(_)));
+    assert!(matches!(
+        eval(&with_report(assessed("ASSESSED_FAIL", "VERIFIED_PASS", "NOT_PROVIDED", &SIX, &["UNEXPECTED_JOB_SET"]))),
+        Verdict::DesktopReported(_)
+    ));
+    assert!(matches!(
+        eval(&with_report(assessed("ASSESSED_LIMITATIONS", "VERIFIED_PASS", "UNREACHABLE", &SIX, &[]))),
+        Verdict::DesktopReported(_)
+    ));
     // error PROVIDER_FAILURE with no failure kind (ece_ci.rs 687-708).
     assert!(matches!(eval(&with_report(provider_failure(None))), Verdict::DesktopReported(_)));
 }
@@ -668,10 +818,22 @@ fn a_request_exists_only_through_its_validating_constructor() {
 #[test]
 fn unexpected_job_set_needs_verified_pass_and_a_failed_outcome() {
     let bad = [
-        ("FAILED with UNEXPECTED_JOB_SET", assessed("ASSESSED_FAIL", "FAILED", "NOT_PROVIDED", &SIX, &["REQUIRED_JOBS_FAILED_OR_MISSING", "UNEXPECTED_JOB_SET"])),
-        ("UNVERIFIED_RUN with UNEXPECTED_JOB_SET", assessed("ASSESSED_FAIL", "UNVERIFIED_RUN", "NOT_PROVIDED", &SIX, &["RUN_OR_JOBS_NOT_COMPLETED", "UNEXPECTED_JOB_SET"])),
-        ("limitations outcome with UNEXPECTED_JOB_SET", assessed("ASSESSED_LIMITATIONS", "VERIFIED_PASS", "NOT_PROVIDED", &SIX, &["UNEXPECTED_JOB_SET"])),
-        ("insufficient evidence with UNEXPECTED_JOB_SET", assessed("INSUFFICIENT_EVIDENCE", "VERIFIED_PASS", "NOT_PROVIDED", &SIX, &["UNEXPECTED_JOB_SET"])),
+        (
+            "FAILED with UNEXPECTED_JOB_SET",
+            assessed("ASSESSED_FAIL", "FAILED", "NOT_PROVIDED", &SIX, &["REQUIRED_JOBS_FAILED_OR_MISSING", "UNEXPECTED_JOB_SET"]),
+        ),
+        (
+            "UNVERIFIED_RUN with UNEXPECTED_JOB_SET",
+            assessed("ASSESSED_FAIL", "UNVERIFIED_RUN", "NOT_PROVIDED", &SIX, &["RUN_OR_JOBS_NOT_COMPLETED", "UNEXPECTED_JOB_SET"]),
+        ),
+        (
+            "limitations outcome with UNEXPECTED_JOB_SET",
+            assessed("ASSESSED_LIMITATIONS", "VERIFIED_PASS", "NOT_PROVIDED", &SIX, &["UNEXPECTED_JOB_SET"]),
+        ),
+        (
+            "insufficient evidence with UNEXPECTED_JOB_SET",
+            assessed("INSUFFICIENT_EVIDENCE", "VERIFIED_PASS", "NOT_PROVIDED", &SIX, &["UNEXPECTED_JOB_SET"]),
+        ),
     ];
     for (what, report) in bad {
         expect_reason(&with_report(report), Reason::Inconsistent, what);
@@ -705,7 +867,14 @@ fn several_defects_give_the_reason_of_the_first_failing_check() {
         }
         (v, if defects[4] { RECORDED_UNIX + 3601 } else { NOW })
     };
-    let order = [Reason::SchemaUnsupported, Reason::SourceUnsupported, Reason::TargetMismatch, Reason::RequestMismatch, Reason::Stale, Reason::Inconsistent];
+    let order = [
+        Reason::SchemaUnsupported,
+        Reason::SourceUnsupported,
+        Reason::TargetMismatch,
+        Reason::RequestMismatch,
+        Reason::Stale,
+        Reason::Inconsistent,
+    ];
     for (first, want) in order.iter().enumerate() {
         let defects: [bool; 6] = std::array::from_fn(|i| i >= first);
         let (v, now) = build(defects);

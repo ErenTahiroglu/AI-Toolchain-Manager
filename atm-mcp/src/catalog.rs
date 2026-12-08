@@ -114,7 +114,8 @@ fn valid_github_url(url: &str) -> bool {
     let mut parts = rest.split('/');
     let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else { return false };
     let owner_ok = !owner.is_empty() && owner.len() <= 39 && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    let name_ok = !name.is_empty() && name.len() <= 100 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_');
+    let name_ok =
+        !name.is_empty() && name.len() <= 100 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_');
     owner_ok && name_ok
 }
 
@@ -128,7 +129,10 @@ fn valid_spdx(s: &str) -> bool {
 
 fn valid_id(s: &str) -> bool {
     let b = s.as_bytes();
-    !b.is_empty() && b.len() <= 64 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    !b.is_empty()
+        && b.len() <= 64
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 fn build(record: &Value, kind: &str, policy: &str, purpose: &str) -> Result<Entry, String> {

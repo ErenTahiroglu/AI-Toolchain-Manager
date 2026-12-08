@@ -25,9 +25,38 @@ fn code(src: &str) -> String {
 #[test]
 fn t22c_no_forbidden_apis_in_the_package_source() {
     let forbidden = [
-        "std::fs", "std::net", "std::env::", "std::os::", "tokio::fs", "tokio::net", "tokio::process", "tokio::signal", "TcpListener", "TcpStream", "UdpSocket",
-        "UnixListener", "Command::new", "File::", "OpenOptions", "read_dir", "create_dir", "remove_file", "winreg", "RegOpenKey", "reqwest", "hyper", "http::",
-        "println!", "eprintln!", "print!(", "dbg!", "unsafe", "std::process::Command", "spawn_blocking", "rusqlite", "tauri",
+        "std::fs",
+        "std::net",
+        "std::env::",
+        "std::os::",
+        "tokio::fs",
+        "tokio::net",
+        "tokio::process",
+        "tokio::signal",
+        "TcpListener",
+        "TcpStream",
+        "UdpSocket",
+        "UnixListener",
+        "Command::new",
+        "File::",
+        "OpenOptions",
+        "read_dir",
+        "create_dir",
+        "remove_file",
+        "winreg",
+        "RegOpenKey",
+        "reqwest",
+        "hyper",
+        "http::",
+        "println!",
+        "eprintln!",
+        "print!(",
+        "dbg!",
+        "unsafe",
+        "std::process::Command",
+        "spawn_blocking",
+        "rusqlite",
+        "tauri",
     ];
     for (name, src) in sources() {
         let c = code(&src).replace("std::process::exit", "EXIT_ONLY");
@@ -91,8 +120,19 @@ fn dependency_manifest_is_pinned_narrow_and_standalone() {
         assert!(!toml.contains(banned), "manifest mentions {banned}");
     }
     let lock = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock")).unwrap();
-    assert!(!lock.contains("source = \"git+") && lock.matches("source = \"registry+https://github.com/rust-lang/crates.io-index\"").count() == 87);
-    for banned in ["name = \"reqwest\"", "name = \"hyper\"", "name = \"oauth2\"", "name = \"rustls\"", "name = \"native-tls\"", "name = \"jsonwebtoken\"", "name = \"axum\""] {
+    assert!(
+        !lock.contains("source = \"git+")
+            && lock.matches("source = \"registry+https://github.com/rust-lang/crates.io-index\"").count() == 87
+    );
+    for banned in [
+        "name = \"reqwest\"",
+        "name = \"hyper\"",
+        "name = \"oauth2\"",
+        "name = \"rustls\"",
+        "name = \"native-tls\"",
+        "name = \"jsonwebtoken\"",
+        "name = \"axum\"",
+    ] {
         assert!(!lock.contains(banned), "lock contains {banned}");
     }
 }

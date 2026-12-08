@@ -44,7 +44,11 @@ impl ServerHandler for AtmMcp {
         Cow::Borrowed(&SUPPORTED)
     }
 
-    async fn list_tools(&self, _request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListToolsResult, McpError> {
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
         let mut result = ListToolsResult::default().with_ttl_ms(3_600_000).with_cache_scope(CacheScope::Private);
         result.tools = tool_list();
         Ok(result)

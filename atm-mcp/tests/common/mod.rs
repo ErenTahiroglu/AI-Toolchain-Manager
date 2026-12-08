@@ -79,7 +79,15 @@ impl Session {
         if let Some(sr) = std::env::var_os("SystemRoot") {
             cmd.env("SystemRoot", sr);
         }
-        for (k, d) in [("HOME", "home"), ("USERPROFILE", "home"), ("APPDATA", "appdata"), ("LOCALAPPDATA", "localappdata"), ("ATM_DATA_DIR", "data"), ("TEMP", "tmp"), ("TMP", "tmp")] {
+        for (k, d) in [
+            ("HOME", "home"),
+            ("USERPROFILE", "home"),
+            ("APPDATA", "appdata"),
+            ("LOCALAPPDATA", "localappdata"),
+            ("ATM_DATA_DIR", "data"),
+            ("TEMP", "tmp"),
+            ("TMP", "tmp"),
+        ] {
             cmd.env(k, probe.root.join(d));
         }
         for (k, v) in extra_env {
@@ -192,7 +200,14 @@ impl Session {
             self.stash.push(m);
         }
         let stderr = self.err_thread.take().map(|h| h.join().unwrap_or_default()).unwrap_or_default();
-        Finished { stdout_lines: self.raw.clone(), stderr, success: exited.map(|s| s.success()).unwrap_or(false), timed_out, elapsed, leftover: self.stash.clone() }
+        Finished {
+            stdout_lines: self.raw.clone(),
+            stderr,
+            success: exited.map(|s| s.success()).unwrap_or(false),
+            timed_out,
+            elapsed,
+            leftover: self.stash.clone(),
+        }
     }
 }
 

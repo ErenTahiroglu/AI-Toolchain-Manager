@@ -16,7 +16,9 @@ fn quoted(s: &str) -> Vec<String> {
 }
 
 fn const_line<'a>(src: &'a str, name: &str) -> &'a str {
-    src.lines().find(|l| l.trim_start().starts_with(&format!("pub const {name}:")) || l.trim_start().starts_with(&format!("const {name}:"))).unwrap_or_else(|| panic!("const {name} not found in GUI source"))
+    src.lines()
+        .find(|l| l.trim_start().starts_with(&format!("pub const {name}:")) || l.trim_start().starts_with(&format!("const {name}:")))
+        .unwrap_or_else(|| panic!("const {name} not found in GUI source"))
 }
 
 fn const_str(src: &str, name: &str) -> String {
@@ -43,7 +45,8 @@ fn t23_nine_meta_kinds_policies_and_limits_match_the_gui_source() {
             (q[0].clone(), q[1].clone(), q[2].clone())
         })
         .collect();
-    let ours: Vec<(String, String, String)> = catalog::NINE_META.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect();
+    let ours: Vec<(String, String, String)> =
+        catalog::NINE_META.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect();
     assert_eq!(gui, ours, "NINE_META differs from src-tauri/src/catalog.rs");
     assert_eq!(quoted(const_line(GUI_CATALOG, "KINDS")), catalog::KINDS.map(String::from).to_vec());
     assert_eq!(quoted(const_line(GUI_CATALOG, "EXECUTION_POLICIES")), catalog::EXECUTION_POLICIES.map(String::from).to_vec());
@@ -55,7 +58,15 @@ fn t23_nine_meta_kinds_policies_and_limits_match_the_gui_source() {
 
 #[test]
 fn t23_entry_counts_and_data_file_list_match_the_gui_source() {
-    let names = ["PHASE0_TOOL_COUNT", "CANDIDATE_COUNT", "CATALOG01_COUNT", "CATALOG02_COUNT", "CATALOG03_COUNT", "CATALOG04_COUNT", "CATALOG05_COUNT"];
+    let names = [
+        "PHASE0_TOOL_COUNT",
+        "CANDIDATE_COUNT",
+        "CATALOG01_COUNT",
+        "CATALOG02_COUNT",
+        "CATALOG03_COUNT",
+        "CATALOG04_COUNT",
+        "CATALOG05_COUNT",
+    ];
     let total: u64 = names.iter().map(|n| const_num(GUI_CATALOG, n)).sum();
     assert_eq!(total, catalog::EXPECTED_ENTRY_COUNT as u64);
     assert_eq!(catalog::catalog().unwrap().entries.len() as u64, total);
@@ -65,7 +76,8 @@ fn t23_entry_counts_and_data_file_list_match_the_gui_source() {
         .map(|l| l.split("../../data/").nth(1).unwrap().split('"').next().unwrap().to_string())
         .collect();
     gui_files.sort();
-    let mut ours: Vec<String> = std::iter::once("catalog-seed.json").chain(catalog::CANDIDATE_FILES.iter().map(|(n, _)| *n)).map(String::from).collect();
+    let mut ours: Vec<String> =
+        std::iter::once("catalog-seed.json").chain(catalog::CANDIDATE_FILES.iter().map(|(n, _)| *n)).map(String::from).collect();
     ours.sort();
     assert_eq!(gui_files, ours, "GUI embeds a different set of data files");
     // our embedded bytes are the repository's bytes (same include path semantics)
@@ -108,7 +120,12 @@ fn t23_every_entry_matches_an_independent_reading_of_the_raw_data() {
                 let (_, k, p) = catalog::NINE_META.iter().find(|(t, _, _)| *t == id).unwrap();
                 (w, k.to_string(), "manual-only".to_string(), p.to_string())
             } else {
-                (&w["record"], w["entryKind"].as_str().unwrap().to_string(), w["executionPolicy"].as_str().unwrap().to_string(), w["purpose"].as_str().unwrap().to_string())
+                (
+                    &w["record"],
+                    w["entryKind"].as_str().unwrap().to_string(),
+                    w["executionPolicy"].as_str().unwrap().to_string(),
+                    w["purpose"].as_str().unwrap().to_string(),
+                )
             };
             expected.push((
                 record["toolId"].as_str().unwrap().to_string(),

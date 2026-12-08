@@ -239,7 +239,8 @@ where
             }
             if let Err(_reason) = check_frame(&frame) {
                 if let Some(id) = readable_id(&frame) {
-                    self.pending.push_back(TxJsonRpcMessage::<RoleServer>::error(ErrorData::invalid_request("Invalid request", None), Some(id)));
+                    self.pending
+                        .push_back(TxJsonRpcMessage::<RoleServer>::error(ErrorData::invalid_request("Invalid request", None), Some(id)));
                 }
                 continue;
             }
@@ -249,7 +250,10 @@ where
                 Ok(message) => return Some(message),
                 Err(_) => {
                     if let Some(id) = readable_id(&frame) {
-                        self.pending.push_back(TxJsonRpcMessage::<RoleServer>::error(ErrorData::invalid_request("Invalid request", None), Some(id)));
+                        self.pending.push_back(TxJsonRpcMessage::<RoleServer>::error(
+                            ErrorData::invalid_request("Invalid request", None),
+                            Some(id),
+                        ));
                     }
                 }
             }

@@ -13,7 +13,13 @@ fn t19_environment_secret_and_working_paths_never_appear_in_output() {
     let p = Probe::new();
     let mut s = Session::start(&p, &[("ATM_FAKE_TOKEN", SECRET), ("GITHUB_TOKEN", SECRET), ("ANTHROPIC_API_KEY", SECRET)]);
     let mut id = 0;
-    let mut calls = vec![("atm_runtime_status_v1", json!({})), ("atm_catalog_search_v1", json!({"query": "kod"})), ("atm_catalog_get_v1", json!({"id": "gitleaks"})), ("atm_catalog_get_v1", json!({"id": "nope"})), ("atm_checkpoint_summary_v1", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 3, "runAttempt": 1}))];
+    let mut calls = vec![
+        ("atm_runtime_status_v1", json!({})),
+        ("atm_catalog_search_v1", json!({"query": "kod"})),
+        ("atm_catalog_get_v1", json!({"id": "gitleaks"})),
+        ("atm_catalog_get_v1", json!({"id": "nope"})),
+        ("atm_checkpoint_summary_v1", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 3, "runAttempt": 1})),
+    ];
     calls.push(("atm_catalog_search_v1", json!({"query": "../../secret"})));
     for (name, args) in calls {
         id += 1;
@@ -127,7 +133,10 @@ fn t21d_cancellation_notification_is_harmless() {
     let r = s.call(modern_call(1, "atm_runtime_status_v1", json!({})), 1);
     assert!(r.get("result").is_some());
     for rid in [1, 999] {
-        s.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": rid, "_meta": meta("2026-07-28")}}).to_string());
+        s.send(
+            &json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": rid, "_meta": meta("2026-07-28")}})
+                .to_string(),
+        );
     }
     assert!(healthy(&mut s, 2));
     let f = s.finish();
@@ -156,7 +165,15 @@ fn t22_server_writes_nothing_under_home_appdata_data_dir_temp_or_cwd() {
     assert!(p.listing().is_empty());
     let mut s = Session::start(&p, &[]);
     let _ = s.call(discover(1), 1);
-    for (i, (name, args)) in [("atm_runtime_status_v1", json!({})), ("atm_catalog_search_v1", json!({"query": "tool"})), ("atm_catalog_get_v1", json!({"id": "graphify"})), ("atm_checkpoint_summary_v1", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 9, "runAttempt": 2}))].into_iter().enumerate() {
+    for (i, (name, args)) in [
+        ("atm_runtime_status_v1", json!({})),
+        ("atm_catalog_search_v1", json!({"query": "tool"})),
+        ("atm_catalog_get_v1", json!({"id": "graphify"})),
+        ("atm_checkpoint_summary_v1", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 9, "runAttempt": 2})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let _ = s.call(modern_call(10 + i as i64, name, args), 10 + i as i64);
     }
     s.send("{broken");

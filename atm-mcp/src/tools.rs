@@ -14,7 +14,8 @@ pub const MAX_ARGS_BYTES: usize = 1024;
 
 /// The only target this prototype names. A Windows build with another ABI (for example windows-gnu) or another CPU reports `other`.
 pub const TARGET_MSVC: &str = "x86_64-pc-windows-msvc";
-pub const BUILD_TARGET: &str = if cfg!(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")) { TARGET_MSVC } else { "other" };
+pub const BUILD_TARGET: &str =
+    if cfg!(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc")) { TARGET_MSVC } else { "other" };
 pub const MAX_QUERY_CHARS: usize = 64;
 pub const MAX_RESULTS: usize = 10;
 pub const CAP_SEARCH: usize = 16 * 1024;
@@ -133,7 +134,10 @@ fn one_of(success: Value) -> Map<String, Value> {
 }
 
 fn purpose_schema() -> Value {
-    closed(&["text", "lang", "trust"], json!({"text": {"type": "string", "maxLength": catalog::MAX_PURPOSE_CHARS}, "lang": {"const": "tr"}, "trust": {"const": "UNTRUSTED_SOURCE_TEXT"}}))
+    closed(
+        &["text", "lang", "trust"],
+        json!({"text": {"type": "string", "maxLength": catalog::MAX_PURPOSE_CHARS}, "lang": {"const": "tr"}, "trust": {"const": "UNTRUSTED_SOURCE_TEXT"}}),
+    )
 }
 
 fn id_schema() -> Value {
@@ -167,7 +171,22 @@ fn get_success_schema() -> Value {
         json!({"platform": {"enum": catalog::PLATFORMS}, "surface": {"enum": catalog::SURFACES}, "state": {"enum": COMPAT_STATES}}),
     );
     closed(
-        &["schema", "id", "displayName", "kind", "purpose", "repository", "sourceSnapshot", "reviewState", "executionPolicy", "license", "compatibility", "limitations", "localState", "layers"],
+        &[
+            "schema",
+            "id",
+            "displayName",
+            "kind",
+            "purpose",
+            "repository",
+            "sourceSnapshot",
+            "reviewState",
+            "executionPolicy",
+            "license",
+            "compatibility",
+            "limitations",
+            "localState",
+            "layers",
+        ],
         json!({"schema": {"const": "atm.mcp.catalog_get.v1"}, "id": id_schema(), "displayName": display_name_schema(), "kind": {"enum": KINDS},
             "purpose": purpose_schema(),
             "repository": closed(&["owner", "name", "url"], json!({"owner": nullable_string(PAT_OWNER, 39), "name": nullable_string(PAT_REPO_NAME, 100), "url": nullable_string(PAT_REPO_URL, 200)})),
@@ -183,7 +202,18 @@ fn get_success_schema() -> Value {
 
 fn status_success_schema() -> Value {
     let capabilities = closed(
-        &["tools", "resources", "prompts", "network", "fileRead", "fileWrite", "database", "childProcesses", "environmentRead", "eceCheckpoint"],
+        &[
+            "tools",
+            "resources",
+            "prompts",
+            "network",
+            "fileRead",
+            "fileWrite",
+            "database",
+            "childProcesses",
+            "environmentRead",
+            "eceCheckpoint",
+        ],
         json!({"tools": {"const": 4}, "resources": {"const": false}, "prompts": {"const": false}, "network": {"const": "NONE_BY_DESIGN"},
             "fileRead": {"const": "NONE_BY_DESIGN"}, "fileWrite": {"const": "NONE_BY_DESIGN"}, "database": {"const": "NOT_OPENED"},
             "childProcesses": {"const": "NONE_BY_DESIGN"}, "environmentRead": {"const": "NONE_BY_DESIGN"}, "eceCheckpoint": {"const": "OFFLINE_NOT_ASSESSED"}}),
@@ -203,7 +233,18 @@ fn status_success_schema() -> Value {
 
 fn checkpoint_success_schema() -> Value {
     let binding = closed(
-        &["repository", "repositoryId", "workflowPath", "requiredJobs", "policyId", "policyFileSha256", "eceRevision", "commitSha", "runId", "runAttempt"],
+        &[
+            "repository",
+            "repositoryId",
+            "workflowPath",
+            "requiredJobs",
+            "policyId",
+            "policyFileSha256",
+            "eceRevision",
+            "commitSha",
+            "runId",
+            "runAttempt",
+        ],
         json!({"repository": {"const": REPOSITORY_FULL_NAME}, "repositoryId": {"const": REPOSITORY_ID}, "workflowPath": {"const": WORKFLOW_PATH},
             "requiredJobs": {"const": REQUIRED_JOBS}, "policyId": {"const": POLICY_ID}, "policyFileSha256": {"const": POLICY_FILE_SHA256},
             "eceRevision": {"const": ECE_REVISION}, "commitSha": {"type": "string", "pattern": PAT_COMMIT},
@@ -342,7 +383,10 @@ fn limitation_codes(e: &Entry) -> Vec<&'static str> {
 
 fn valid_catalog_id(s: &str) -> bool {
     let b = s.as_bytes();
-    !b.is_empty() && b.len() <= 64 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    !b.is_empty()
+        && b.len() <= 64
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 pub fn get(args: &Map<String, Value>) -> Result<Value, ToolError> {
