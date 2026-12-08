@@ -39,6 +39,12 @@ pub fn data_files() -> [(&'static str, &'static str); 7] {
         ("catalog-candidates-c05.json", CATALOG05_JSON),
     ]
 }
+/// The kind of an entry of the embedded public catalog data, or `None` when the id is not in it (user entries, pilot entries).
+/// Used only by `crate::mcp_proposal`: an MCP proposal can only name an id that the MCP server's embedded catalog also contains.
+pub fn embedded_kind(entry_id: &str) -> Option<&'static str> {
+    all_seed_entries().ok()?.into_iter().find(|e| e.entry_id == entry_id).map(|e| e.kind)
+}
+
 pub const PHASE0_TOOL_COUNT: usize = 9;
 pub const CANDIDATE_COUNT: usize = 4;
 pub const CATALOG01_COUNT: usize = 3;

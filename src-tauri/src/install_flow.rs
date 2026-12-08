@@ -490,7 +490,7 @@ fn refusal_text(code: &str) -> String {
         "consent_superseded" => "Bu araç için daha yeni bir önizleme açıldı; eskisi geçersiz.",
         "consent_preview_changed" => "Onaylanan önizleme, uygulamanın elindeki önizlemeyle aynı değil. Hiçbir şey yapılmadı.",
         "consent_not_acknowledged" => "Açık onay verilmedi. Hiçbir şey yapılmadı.",
-        "mcp_proposal_bad_shape" | "mcp_proposal_unsupported_operation" | "mcp_proposal_mismatch" => {
+        "mcp_proposal_bad_shape" | "mcp_proposal_unsupported_operation" | "mcp_proposal_mismatch" | "mcp_proposal_not_proposable" => {
             "MCP önerisi bu önizlemeyle eşleşmiyor (başka araç, işlem, katalog verisi veya platform). Hiçbir şey önerilmedi ve yapılmadı."
         }
         "preview_stale" => {

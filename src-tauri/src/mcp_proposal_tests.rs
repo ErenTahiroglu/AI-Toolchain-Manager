@@ -34,7 +34,17 @@ fn the_check_is_closed() {
     assert_eq!(mp::check(&good[..63], "graphify", "executable_tool", "windows-x64", Action::Install), Err(mp::Mismatch::BadShape));
     assert_eq!(mp::mcp_platform("windows-x64"), mp::MCP_TARGET_MSVC);
     assert_eq!(mp::mcp_platform("macos-arm64"), "other");
-    for m in [mp::Mismatch::BadShape, mp::Mismatch::UnsupportedOperation, mp::Mismatch::DifferentProposal] {
+    // ids that no MCP server can propose: a pilot entry and a user entry are refused even with a self-computed digest
+    for id in ["jq", "my-own-tool"] {
+        let d = mp::proposal_digest(id, "executable_tool", &data, mp::MCP_TARGET_MSVC, "INSTALL");
+        assert_eq!(mp::check(&d, id, "executable_tool", "windows-x64", Action::Install), Err(mp::Mismatch::NotProposable), "{id}");
+    }
+    // a database kind that differs from the embedded data is refused
+    let d = mp::proposal_digest("graphify", "skill", &data, mp::MCP_TARGET_MSVC, "INSTALL");
+    assert_eq!(mp::check(&d, "graphify", "skill", "windows-x64", Action::Install), Err(mp::Mismatch::DifferentProposal));
+    assert_eq!(crate::catalog::embedded_kind("graphify"), Some("executable_tool"));
+    assert_eq!(crate::catalog::embedded_kind("jq"), None);
+    for m in [mp::Mismatch::BadShape, mp::Mismatch::NotProposable, mp::Mismatch::UnsupportedOperation, mp::Mismatch::DifferentProposal] {
         assert!(m.code().starts_with("mcp_proposal_"));
     }
 }

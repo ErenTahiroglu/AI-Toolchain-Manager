@@ -65,6 +65,9 @@ pub fn is_digest(s: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mismatch {
     BadShape,
+    /// The id is not in the embedded public catalog data (a user entry, a pilot entry such as `jq`), so no MCP server could have
+    /// proposed it. Synthetic test ids are the only exception, and only in test / `synthetic-pilot` builds.
+    NotProposable,
     UnsupportedOperation,
     DifferentProposal,
 }
@@ -73,6 +76,7 @@ impl Mismatch {
     pub fn code(self) -> &'static str {
         match self {
             Mismatch::BadShape => "mcp_proposal_bad_shape",
+            Mismatch::NotProposable => "mcp_proposal_not_proposable",
             Mismatch::UnsupportedOperation => "mcp_proposal_unsupported_operation",
             Mismatch::DifferentProposal => "mcp_proposal_mismatch",
         }
@@ -85,12 +89,30 @@ pub fn check(carried: &str, catalog_id: &str, kind: &str, desktop_platform: &str
         return Err(Mismatch::BadShape);
     }
     let op = operation(action).ok_or(Mismatch::UnsupportedOperation)?;
+    match crate::catalog::embedded_kind(catalog_id) {
+        // the database row must still say what the embedded data says
+        Some(embedded) if embedded != kind => return Err(Mismatch::DifferentProposal),
+        Some(_) => {}
+        None if synthetic_test_id(catalog_id) => {}
+        None => return Err(Mismatch::NotProposable),
+    }
     let expected = proposal_digest(catalog_id, kind, &catalog_data_sha256(), mcp_platform(desktop_platform), op);
     if expected == carried {
         Ok(())
     } else {
         Err(Mismatch::DifferentProposal)
     }
+}
+
+/// Synthetic test ids are proposable only in test and `synthetic-pilot` builds (never in a release or `jq-pilot` build).
+#[cfg(any(test, feature = "synthetic-pilot"))]
+fn synthetic_test_id(catalog_id: &str) -> bool {
+    catalog_id.starts_with("synthetic-")
+}
+
+#[cfg(not(any(test, feature = "synthetic-pilot")))]
+fn synthetic_test_id(_catalog_id: &str) -> bool {
+    false
 }
 
 fn hex(bytes: &[u8]) -> String {
