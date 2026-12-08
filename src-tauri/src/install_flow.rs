@@ -1487,9 +1487,16 @@ impl InstallService {
         };
         // MANDATORY: the affirmative confirmation is on record BEFORE the first filesystem change. If it cannot be written, nothing is applied
         // (the grant is spent: the person previews again once the audit trail works).
+        // MVP C bridge: a confirmation bound to an MCP proposal is recorded under its own check id, with the proposal digest in the
+        // (otherwise empty) evidence digest slot of this row, so the binding stays visible after the offer is gone. The closed Phase 0
+        // audit schema is unchanged.
+        let (check_id, evidence_digest) = match &b.mcp_proposal_digest {
+            Some(d) => ("install-confirmation-mcp-proposal", Some(d.clone())),
+            None => ("install-confirmation", None),
+        };
         let recorded = Self::audit(
             conn,
-            NewEvent::plain("approve", "passed", "install-confirmation", None, "human-review", "user").for_tool(
+            NewEvent::plain("approve", "passed", check_id, None, "human-review", "user").for_tool(
                 &rec.tool_id,
                 EventContext {
                     recipe_id: Some(rec.recipe_id.clone()),
@@ -1497,7 +1504,7 @@ impl InstallService {
                     approval_reference: Some(verified.approval().approval_id.clone()),
                     approved_recipe_digest: Some(r.valid.digest().to_string()),
                     artifact_digest: Some(rec.artifact.sha256.clone()),
-                    evidence_digest: None,
+                    evidence_digest,
                 },
             ),
         );

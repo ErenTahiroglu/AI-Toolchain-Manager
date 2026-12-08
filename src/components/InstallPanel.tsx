@@ -129,8 +129,9 @@ function PreviewView({
 
       {c.mcpProposalDigest && (
         <p className="small" role="note" aria-label="MCP önerisi">
-          Bu önizleme bir MCP önerisine bağlıdır: <code>{shortDigest(c.mcpProposalDigest)}</code>. Öneriyi bir yapay zekâ istemcisi hazırladı;
-          kararı yalnızca siz verirsiniz. Uygulama öneriyi kendi kataloğuyla yeniden hesapladı ve eşleşti.
+          Yapay zekâ önerisi: <strong>{c.action === "uninstall" ? "KALDIRMA" : "KURULUM"}</strong> · <code>{c.entryId}</code> · {c.platformTarget}{" "}
+          (öneri özeti <code>{shortDigest(c.mcpProposalDigest)}</code>). Özet yalnızca önerinin bu araç, işlem ve platform için hazırlandığını gösterir;
+          bir güvenlik veya doğruluk denetimi değildir ve hiçbir şeyi onaylamaz. Kararı yalnızca siz verirsiniz.
         </p>
       )}
 
@@ -262,6 +263,8 @@ export function InstallPanel({ entryId, state, onChanged }: { entryId: string; s
     setRecovery("");
     try {
       const carried = mcpDigest.trim();
+      // a carried digest is used for exactly one preview attempt: a later install/remove never re-uses it silently
+      setMcpDigest("");
       const preview = await api.prepareInstall(entryId, action, carried === "" ? undefined : carried);
       setView({ kind: "preview", preview });
       onChanged();
@@ -347,7 +350,7 @@ export function InstallPanel({ entryId, state, onChanged }: { entryId: string; s
         <p className="small">
           <label>
             MCP öneri özeti (isteğe bağlı){" "}
-            <input type="text" value={mcpDigest} onChange={(e) => setMcpDigest(e.target.value)} spellCheck={false} autoComplete="off" maxLength={64} size={66} />
+            <input type="text" value={mcpDigest} onChange={(e) => setMcpDigest(e.target.value)} spellCheck={false} autoComplete="off" maxLength={200} size={66} />
           </label>{" "}
           <span className="muted">Bir yapay zekâ istemcisinin <code>atm_install_proposal_v1</code> önerisindeki <code>proposalDigest</code> değeri. Boş bırakılabilir; öneri hiçbir şeyi onaylamaz.</span>
         </p>

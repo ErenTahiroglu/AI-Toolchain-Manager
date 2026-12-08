@@ -356,13 +356,16 @@ describe("MVP C bridge: an MCP proposal digest can be carried into the preview, 
     await userEvent.click(panel.getByRole("button", { name: "Kurulum önizlemesini aç" }));
     await screen.findByRole("heading", { name: /Kurulum önizlemesi/ });
     expect(calls("prepare_install")[1].args).toEqual({ request: { entryId: HELLO, action: "install", mcpProposalDigest: D } });
-    expect(screen.getByLabelText("MCP önerisi")).toHaveTextContent(/kararı yalnızca siz verirsiniz/);
+    expect(screen.getByLabelText("MCP önerisi")).toHaveTextContent(/Yapay zekâ önerisi: KURULUM · synthetic-hello/);
+    expect(screen.getByLabelText("MCP önerisi")).toHaveTextContent(/güvenlik veya doğruluk denetimi değildir/);
+    await userEvent.click(screen.getByRole("button", { name: "Vazgeç" }));
+    expect(await screen.findByRole("textbox", { name: /MCP öneri özeti/ })).toHaveValue("");
     expect(calls("confirm_install")).toHaveLength(0);
   });
 
   it("a refused proposal opens no preview and is shown as an error", async () => {
     const panel = await openCatalog("available");
-    await userEvent.type(panel.getByRole("textbox", { name: /MCP öneri özeti/ }), "not-a-digest");
+    await userEvent.type(panel.getByRole("textbox", { name: /MCP öneri özeti/ }), "  not-a-digest  ");
     await userEvent.click(panel.getByRole("button", { name: "Kurulum önizlemesini aç" }));
     expect(await screen.findByText(/MCP önerisi bu önizlemeyle eşleşmiyor/)).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: /Kurulum önizlemesi/ })).not.toBeInTheDocument();

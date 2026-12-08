@@ -1286,6 +1286,11 @@ fn mcp_bridge_the_full_synthetic_chain_from_proposal_to_receipt_and_back() {
     assert_eq!(r.outcome, "completed", "{r:?}");
     assert!(r.receipt.is_some(), "a receipt is the result");
     assert_eq!(fs::read(artifact_path(&l)).unwrap(), expected_bytes(), "post-operation read-back");
+    // the binding is on record before the first change: own check id, proposal digest in the evidence digest slot
+    let approve: Vec<Value> = l.events().into_iter().filter(|e| e["eventType"] == "approve" && e["outcome"] == "passed").collect();
+    assert_eq!(approve.len(), 1, "{approve:?}");
+    assert_eq!(approve[0]["checkId"], "install-confirmation-mcp-proposal");
+    assert_eq!(approve[0]["evidenceDigest"], Value::String(d.clone()));
     // replay of the same confirmation: refused, nothing changes
     let again = l.confirm(&p);
     assert_eq!((again.outcome.as_str(), code(&again)), ("refused", "consent_already_used"));
