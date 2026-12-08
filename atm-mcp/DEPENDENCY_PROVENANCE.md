@@ -1,10 +1,17 @@
 # Dependency provenance (author-generated from `Cargo.lock`; no network was used to write this file)
 
+RT-06 remediation (2026-12-08): `serde_json` 1.0.154 -> 1.0.157 only (`cargo update -p serde_json --precise 1.0.157`), and
+`Cargo.toml` now requires `serde_json = "1.0.157"`, so Cargo cannot select an affected version again. This closes RUSTSEC-2026-0649,
+RUSTSEC-2026-0650 and RUSTSEC-2026-0659. The normal dependencies of 1.0.157 equal those of 1.0.154. No other lock entry changed.
+Enabled `serde_json` features in this crate: `alloc`, `default`, `std` (no `raw_value`). See
+`docs/mcp60/handoff/remediation/DEPENDENCY_SECURITY_REPORT.md`.
+
 S2-C2 (2026-12-08) added NO crate and did not change `Cargo.toml` or `Cargo.lock`. The snapshot reader declares its few OS functions itself
 (`#[link(kind = "raw-dylib")]` for shell32/ole32/kernel32/advapi32 on Windows; libSystem `geteuid`/`fcntl` on macOS) in
 `src/snapshot_reader.rs`; `libc` and `windows-sys` below remain transitive only.
 
-- `Cargo.lock` SHA-256: `cb0ab0844775b6ef33a87edc52101d83b1f735bed8ea1dbd061f91e905607ab1` (20887 bytes)
+- `Cargo.lock` SHA-256: `1fc55b0159810468ae7ce0a5969c73c81ec412f469cc9ee9e998a19729845a41` (20887 bytes) after the RT-06 update below.
+  Before it: `cb0ab0844775b6ef33a87edc52101d83b1f735bed8ea1dbd061f91e905607ab1`.
 - Packages: 88 total = 1 local (`atm-mcp`) + 87 registry packages. Registry sources: registry+https://github.com/rust-lang/crates.io-index
 - git sources: 0. path sources other than the local package: 0. Alternate registries: 0. Every registry package has a checksum in the lock.
 - Cargo resolved this lock on 2026-11-19 with `cargo generate-lockfile` (crates.io sparse index only; no archives). One `cargo fetch --locked --target x86_64-pc-windows-msvc` then downloaded 19 archives.
@@ -74,7 +81,7 @@ The 19 fetched: block-buffer, bytes, const-oid, crypto-common, digest, futures, 
 | serde_core | 1.0.229 | `67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48` | yes |
 | serde_derive | 1.0.229 | `e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348` | yes |
 | serde_derive_internals | 0.30.0 | `f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd` | yes |
-| serde_json | 1.0.154 | `e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6` | yes |
+| serde_json | 1.0.157 | `debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc` | yes |
 | sha2 | 0.11.1 | `47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19` | yes |
 | shlex | 2.0.1 | `f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba` | no |
 | slab | 0.4.12 | `0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5` | yes |
@@ -112,5 +119,5 @@ The 19 fetched: block-buffer, bytes, const-oid, crypto-common, digest, futures, 
 `atm-mcp 0.1.0` (path = this directory, no source).
 
 ## Not done
-- Advisory audit: NOT_RUN (`cargo-audit`/`cargo-deny` not installed; a fresh install or database download would be a new network use). Known rmcp advisories (all in Streamable HTTP/OAuth code that this feature set does not compile) are listed in the Phase 0 report.
+- Advisory audit: superseded. The RT-06 remediation checked this lock against the RustSec advisory database (see the dependency security report). The review CI runs an advisory check. Known rmcp advisories concern Streamable HTTP/OAuth code that this feature set does not compile.
 - License summary (from `cargo metadata`): 41 `MIT OR Apache-2.0`, 12 `MIT`, 6 `Apache-2.0 OR MIT`, 2 `(MIT OR Apache-2.0) AND Unicode-3.0`, 1 `Unlicense OR MIT`, 1 `Zlib OR Apache-2.0 OR MIT`, 1 `Apache-2.0`, plus the local package `PolyForm-Noncommercial-1.0.0`.

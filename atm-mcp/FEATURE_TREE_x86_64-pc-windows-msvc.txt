@@ -219,7 +219,7 @@ atm-mcp v0.1.0 (local package)
 │   │   │       │               ├── syn feature "parsing" (*)
 │   │   │       │               └── syn feature "printing" (*)
 │   │   │       └── serde_json feature "alloc"
-│   │   │           ├── serde_json v1.0.154
+│   │   │           ├── serde_json v1.0.157
 │   │   │           │   ├── memchr v2.8.3
 │   │   │           │   ├── serde_core v1.0.229
 │   │   │           │   ├── itoa feature "default"
@@ -236,9 +236,9 @@ atm-mcp v0.1.0 (local package)
 │   │   │   └── schemars feature "std"
 │   │   │       └── schemars v1.2.3 (*)
 │   │   ├── serde_json feature "default"
-│   │   │   ├── serde_json v1.0.154 (*)
+│   │   │   ├── serde_json v1.0.157 (*)
 │   │   │   └── serde_json feature "std"
-│   │   │       ├── serde_json v1.0.154 (*)
+│   │   │       ├── serde_json v1.0.157 (*)
 │   │   │       ├── serde_core feature "std" (*)
 │   │   │       └── memchr feature "std" (*)
 │   │   ├── sha2 feature "default"

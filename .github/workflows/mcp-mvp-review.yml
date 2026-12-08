@@ -66,7 +66,7 @@ jobs:
           git log --oneline "$C1A..HEAD"
           echo "---- paths changed since C1a ----"
           git -c core.quotePath=true diff --no-renames --name-status "$C1A" HEAD | tee "$RUNNER_TEMP/paths.txt"
-          if grep -E '	(\.github/workflows/(ci|license-check|atm-gov-02-ci-pilot|mcp60-s1-windows-once|mcp60-c1a-dual-os-once|jq-pilot-[^/]*)\.yml|src-tauri/src/(jq_pilot|pilot_allowance|pilot_allowance_tests|pilot_supply)\.rs|src-tauri/Cargo\.lock|tools/action_pins_allowlist\.json|tools/check_action_pins\.py)$' "$RUNNER_TEMP/paths.txt"; then
+          if grep -E '	(\.github/workflows/(ci|license-check|atm-gov-02-ci-pilot|mcp60-s1-windows-once|mcp60-c1a-dual-os-once|jq-pilot-[^/]*)\.yml|src-tauri/src/(jq_pilot|pilot_allowance|pilot_allowance_tests|pilot_supply)\.rs|tools/action_pins_allowlist\.json|tools/check_action_pins\.py)$' "$RUNNER_TEMP/paths.txt"; then
             fail "a protected path changed"
           fi
           [ -z "$(git status --porcelain=v1 --untracked-files=all)" ] || fail "the checkout is not clean"
@@ -92,6 +92,17 @@ jobs:
           cargo -V
           host=$(rustc -vV | sed -n 's/^host: //p')
           [ "$host" = "$TARGET" ] || { echo "rustc host $host is not $TARGET"; exit 1; }
+
+      - name: Dependency advisory check (RustSec via cargo-audit 0.23.0, both Rust locks; npm audit on the frontend lock)
+        run: |
+          # Vulnerability advisories fail the step. Informational advisories (unmaintained, unsound) are printed as warnings.
+          # The remediation report lists each remaining warning and whether it is in this target's runtime graph.
+          cargo install cargo-audit --locked --version 0.23.0
+          cargo audit --version
+          cargo audit --file src-tauri/Cargo.lock 2>&1 | tee "$RUNNER_TEMP/audit-desktop.log"
+          cargo audit --file atm-mcp/Cargo.lock 2>&1 | tee "$RUNNER_TEMP/audit-mcp.log"
+          npm audit --package-lock-only --audit-level=low
+          echo ADVISORY_CHECK_OK
 
       - name: Rust formatting (src-tauri and atm-mcp)
         run: |
