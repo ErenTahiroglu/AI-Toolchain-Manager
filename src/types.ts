@@ -665,6 +665,15 @@ export interface CiAssessmentReport {
   error: string | null;
   providerFailure: string | null;
 }
+/** RT-01: the answer of the assessment: the report the page displays and the opaque id (32 lowercase hex) that names exactly that result. */
+export interface AssessedCheckpoint {
+  assessmentId: string;
+  report: CiAssessmentReport;
+}
+/** RT-01: the export names the displayed assessment by its id; the three checkpoint values are checked too. No report is ever sent. */
+export interface ExportCheckpointRequest extends AssessAtmCheckpointRequest {
+  assessmentId: string;
+}
 /** MCP #60 S2-C1b: the closed answer of the explicit export. No path is ever part of it. */
 export interface ExportCheckpointResult {
   schema: string;

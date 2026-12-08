@@ -7,9 +7,13 @@
 // that request's answer is discarded: an old answer is never shown for new inputs. The result is a machine CI observation: it is not an acceptance,
 // not a review and not an authorization, and it is never styled as a success.
 //
-// MCP #60 S2-C1b: under a recognized result, a SEPARATE button exports exactly that result (Rust keeps the last completed assessment in memory and
-// binds the export to the displayed commit, run and attempt) as one unattested snapshot file for the local MCP server. Only the click handler
-// calls it. While an export is pending, no new assessment can be submitted; an export answer that arrives after an edit is not shown.
+// MCP #60 S2-C1b: under a recognized result, a SEPARATE button exports exactly that result (Rust keeps the last completed assessment in memory)
+// as one unattested snapshot file for the local MCP server. Only the click handler calls it. While an export is pending, no new assessment can
+// be submitted.
+// RT-01: the native answer carries an opaque `assessmentId`; the export sends that id with the displayed commit, run and attempt, so Rust can
+// refuse a newer result of the same checkpoint. RT-01/2.2: an export that was started is never hidden. Its outcome (success, uncertainty or
+// failure) is kept in this module's memory (not in browser storage) with the commit, run and attempt it belongs to, and stays visible after
+// edits, after a new assessment and after the page is left and opened again. A WebView reload loses it; the file itself is not changed by that.
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, toAppError } from "../api";
 import {
@@ -22,11 +26,10 @@ import type { AppError, AssessAtmCheckpointRequest, ExportCheckpointResult } fro
 type View =
   | { kind: "idle" }
   | { kind: "invalid"; field: InputField }
-  | { kind: "shown"; asked: AssessAtmCheckpointRequest; view: AssessmentView }
+  | { kind: "shown"; asked: AssessAtmCheckpointRequest; assessmentId: string | null; view: AssessmentView }
   | { kind: "error"; error: AppError };
 
 type ExportView =
-  | { kind: "none" }
   | { kind: "pending" }
   | { kind: "done"; result: ExportCheckpointResult }
   | { kind: "unrecognized" }
@@ -38,6 +41,34 @@ const EXPORT_OUTCOME_LABEL: Record<string, string> = {
   REPLACED_OLD_KEPT: "Kayıt değiştirildi. Eski kayıt silinemedi ve kanıt klasöründe geçici bir adla duruyor; ATM onu silmez.",
 };
 const UTC_TEXT = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/;
+const ASSESSMENT_ID = /^[0-9a-f]{32}$/;
+
+/** RT-01: the closed answer `{ assessmentId, report }`; anything else gives no id and no report (shown as "not recognized"). */
+function unwrapAssessed(answer: unknown): { assessmentId: string | null; report: unknown } {
+  if (answer && typeof answer === "object" && !Array.isArray(answer)) {
+    const a = answer as Record<string, unknown>;
+    if (Object.keys(a).length === 2 && typeof a.assessmentId === "string" && ASSESSMENT_ID.test(a.assessmentId) && "report" in a) {
+      return { assessmentId: a.assessmentId, report: a.report };
+    }
+  }
+  return { assessmentId: null, report: undefined };
+}
+
+/** One started export: what it was for, and what happened. */
+type ExportRecord = { target: AssessAtmCheckpointRequest; state: ExportView };
+
+/** Module memory (never browser storage): survives edits, new assessments and leaving the page; a WebView reload clears it. */
+const exportMemory: { last: ExportRecord | null; listeners: Set<(r: ExportRecord | null) => void> } = { last: null, listeners: new Set() };
+function rememberExport(r: ExportRecord) {
+  exportMemory.last = r;
+  for (const l of exportMemory.listeners) l(r);
+}
+/** Test seam: the module memory is per test file otherwise. */
+export function forgetExportForTests() {
+  exportMemory.last = null;
+}
+const sameTarget = (a: AssessAtmCheckpointRequest, b: AssessAtmCheckpointRequest) =>
+  a.commitSha === b.commitSha && a.runId === b.runId && a.runAttempt === b.runAttempt;
 
 /** Only the documented closed shape is shown as a written record; anything else is "not recognized". */
 function recognizedExport(r: unknown): r is ExportCheckpointResult {
@@ -47,12 +78,13 @@ function recognizedExport(r: unknown): r is ExportCheckpointResult {
     && typeof x.recordedAt === "string" && UTC_TEXT.test(x.recordedAt) && typeof x.validUntil === "string" && UTC_TEXT.test(x.validUntil);
 }
 
-function ExportBlock({ state, busy, onExport }: { state: ExportView; busy: boolean; onExport: () => void }) {
+function ExportBlock({ busy, onExport }: { busy: boolean; onExport: () => void }) {
   return (
     <section aria-label="MCP için dışa aktarma" className="panel">
       <h3>Yerel MCP sunucusu için dışa aktar (isteğe bağlı)</h3>
       <ul className="small">
         <li>Yukarıda gösterilen sonucu, denetimin bittiği zamanla birlikte, uygulamanın yerel veri klasöründe <strong>tek bir dosya</strong> olarak yazar. Bu dosya varsa önceki ATM kaydının yerini alır; başka hiçbir dosyaya dokunulmaz.</li>
+        <li>Yalnızca <strong>tam olarak bu denetim</strong> dışa aktarılır. Aynı commit için daha sonra başka bir denetim tamamlandıysa dışa aktarma reddedilir; yeniden denetleyin.</li>
         <li>Kayıt, denetimin bittiği andan itibaren <strong>bir saat</strong> geçerlidir; sonra yerel MCP sunucusu onu eskimiş sayar. Dışa aktarma zamanı bu süreyi uzatmaz.</li>
         <li>Kayıt imzasız ve doğrulanmamıştır: aynı kullanıcı hesabında çalışan herhangi bir program aynı dosyayı yazabilir. Bu yüzden MCP sunucusu onu yalnızca “masaüstünün bildirdiği, doğrulanmamış” bir makine gözlemi olarak gösterir.</li>
         <li>Bu kayıt bir insan kabulü değildir, bağımsız inceleme değildir ve bir kurulum izni değildir. Sonraki bir denetim bu kaydı kendiliğinden geri çekmez.</li>
@@ -60,8 +92,22 @@ function ExportBlock({ state, busy, onExport }: { state: ExportView; busy: boole
       <p className="actions">
         <button type="button" className="secondary" disabled={busy} onClick={onExport}>Bu sonucu MCP için dışa aktar</button>
       </p>
+    </section>
+  );
+}
+
+/** RT-01/2.2: the outcome of the last started export, with the checkpoint it belongs to. It is never hidden by edits or navigation. */
+function ExportOutcome({ record, forShown }: { record: ExportRecord; forShown: boolean }) {
+  const { target, state } = record;
+  return (
+    <section aria-label="Son dışa aktarma sonucu" className="panel">
+      <h3>Son dışa aktarma</h3>
+      <p className="small">
+        Dışa aktarılan denetim: commit <code>{target.commitSha}</code> · çalıştırma {target.runId} · deneme {target.runAttempt}.
+        {!forShown && <> Bu sonuç, şu anda gösterilen denetime değil, daha önce dışa aktarılan denetime aittir.</>}
+      </p>
       <div aria-live="polite">
-        {state.kind === "pending" && <p className="muted small">Dışa aktarılıyor…</p>}
+        {state.kind === "pending" && <p className="muted small">Dışa aktarılıyor… Sonuç burada gösterilecek; sayfadan ayrılsanız da kaybolmaz.</p>}
         {state.kind === "done" && (
           <p className="banner banner-note small" role="status">
             {EXPORT_OUTCOME_LABEL[state.result.outcome]} Denetim zamanı (UTC): <code>{state.result.recordedAt}</code> · geçerlilik sonu (UTC): <code>{state.result.validUntil}</code>.
@@ -71,7 +117,7 @@ function ExportBlock({ state, busy, onExport }: { state: ExportView; busy: boole
         )}
         {state.kind === "unrecognized" && <p className="banner banner-error small" role="alert">Dışa aktarma yanıtı tanınmadı; hiçbir şey başarılı sayılmadı.</p>}
         {state.kind === "error" && (
-          <p className="banner banner-error small" role="alert"><strong>Dışa aktarılamadı.</strong> {state.error.message} <code>{state.error.code}</code></p>
+          <p className="banner banner-error small" role="alert"><strong>Dışa aktarılamadı ya da sonucu kesin değil.</strong> {state.error.message} <code>{state.error.code}</code></p>
         )}
       </div>
     </section>
@@ -140,7 +186,7 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
   const [attempt, setAttempt] = useState("1");
   const [view, setView] = useState<View>({ kind: "idle" });
   const [pending, setPending] = useState(false);
-  const [exp, setExp] = useState<ExportView>({ kind: "none" });
+  const [exportRecord, setExportRecord] = useState<ExportRecord | null>(exportMemory.last);
   const seq = useRef(0); // bumped by every edit and every submit: only the latest submit's answer may be shown
   const mounted = useRef(true);
   const resultRef = useRef<HTMLElement>(null);
@@ -149,11 +195,15 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
 
   useEffect(() => {
     mounted.current = true;
+    exportMemory.listeners.add(setExportRecord);
+    setExportRecord(exportMemory.last); // an export that finished while the page was closed
     return () => {
-      mounted.current = false; // leaving the page: nothing is shown, stored or kept
+      mounted.current = false; // leaving the page: the inputs and the assessment result are not kept (an export outcome is, see above)
+      exportMemory.listeners.delete(setExportRecord);
       notify.current?.({ kind: "cleared" });
     };
   }, []);
+  const exportPending = exportRecord?.state.kind === "pending";
   useEffect(() => {
     if (view.kind === "shown" || view.kind === "error") resultRef.current?.focus();
   }, [view]);
@@ -162,13 +212,12 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
     set(value);
     seq.current += 1; // an answer that is still on its way belongs to the old inputs
     setView({ kind: "idle" }); // the screen never shows a result for inputs that are no longer in the boxes
-    setExp({ kind: "none" });
-    notify.current?.({ kind: "cleared" });
+    notify.current?.({ kind: "cleared" }); // a started export keeps its own, labeled outcome below
   };
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (pending || exp.kind === "pending") return;
+    if (pending || exportPending) return;
     const parsed = parseInput(sha.trim(), runId.trim(), attempt.trim());
     if (!parsed.ok) {
       setView({ kind: "invalid", field: parsed.field }); // nothing is sent
@@ -179,14 +228,14 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
     const asked = parsed.request;
     setPending(true);
     setView({ kind: "idle" });
-    setExp({ kind: "none" });
     notify.current?.({ kind: "started" });
     api.assessAtmCheckpoint(asked).then(
-      (report) => {
+      (answer) => {
         if (!mounted.current) return;
         setPending(false);
         if (mine !== seq.current) return; // the inputs changed meanwhile: this answer is not for them
-        setView({ kind: "shown", asked, view: describeReport(report, asked) });
+        const { assessmentId, report } = unwrapAssessed(answer);
+        setView({ kind: "shown", asked, assessmentId, view: describeReport(report, asked) });
         const obs = makeEceObservation(report, asked); // the only producer; null for an unrecognized answer
         notify.current?.(obs ? { kind: "result", obs } : { kind: "cleared" });
       },
@@ -201,18 +250,13 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
   };
 
   const doExport = () => {
-    if (pending || exp.kind === "pending" || view.kind !== "shown" || !view.view.recognized) return;
-    const mine = seq.current; // any edit or new submit bumps it: a late answer is then not shown
-    setExp({ kind: "pending" });
-    api.exportAtmCheckpointSnapshot(view.asked).then(
-      (r) => {
-        if (!mounted.current || mine !== seq.current) return;
-        setExp(recognizedExport(r) ? { kind: "done", result: r } : { kind: "unrecognized" });
-      },
-      (e: unknown) => {
-        if (!mounted.current || mine !== seq.current) return;
-        setExp({ kind: "error", error: toAppError(e) });
-      },
+    if (pending || exportPending || view.kind !== "shown" || !view.view.recognized || view.assessmentId === null) return;
+    const target = view.asked;
+    rememberExport({ target, state: { kind: "pending" } });
+    // The outcome is ALWAYS recorded, whatever happened on the page meanwhile (RT-01/2.2): a write is never hidden.
+    api.exportAtmCheckpointSnapshot({ ...target, assessmentId: view.assessmentId }).then(
+      (r) => rememberExport({ target, state: recognizedExport(r) ? { kind: "done", result: r } : { kind: "unrecognized" } }),
+      (e: unknown) => rememberExport({ target, state: { kind: "error", error: toAppError(e) } }),
     );
   };
 
@@ -263,7 +307,7 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
             aria-describedby={`${uid}-err`} onChange={(e) => edited(setAttempt)(e.target.value)} />
         </div>
         <p className="actions">
-          <button type="submit" disabled={pending || exp.kind === "pending"}>GitHub CI Kanıtını Denetle</button>
+          <button type="submit" disabled={pending || exportPending}>GitHub CI Kanıtını Denetle</button>
         </p>
       </form>
       <div id={`${uid}-err`} aria-live="polite">
@@ -279,8 +323,11 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
       {view.kind === "shown" && (
         <section ref={resultRef} tabIndex={-1} aria-label="GitHub CI denetim sonucu" className="cp-result">
           <Result view={view.view} />
-          {view.view.recognized && <ExportBlock state={exp} busy={pending || exp.kind === "pending"} onExport={doExport} />}
+          {view.view.recognized && view.assessmentId !== null && <ExportBlock busy={pending || exportPending} onExport={doExport} />}
         </section>
+      )}
+      {exportRecord !== null && (
+        <ExportOutcome record={exportRecord} forShown={view.kind === "shown" && sameTarget(view.asked, exportRecord.target)} />
       )}
     </section>
   );

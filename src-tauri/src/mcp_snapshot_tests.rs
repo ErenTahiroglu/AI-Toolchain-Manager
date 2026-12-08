@@ -802,7 +802,161 @@ fn a_read_back_mismatch_after_the_move_is_reported_without_a_rollback_claim() {
 fn displaced_kept_is_a_replacement_and_never_a_failure_or_a_rollback() {
     assert_eq!(outcome_of_replace(ReplaceOutcome::Done), WriteOutcome::Replaced);
     assert_eq!(outcome_of_replace(ReplaceOutcome::DisplacedKept), WriteOutcome::ReplacedOldKept);
-    // Windows never reports it (a replaced file is gone). The macOS path that can produce it is NOT_TESTED here.
+    // Both platforms can produce it since RT-03; see `rt03_a_kept_displaced_file_is_reported_and_survives_a_later_failure`.
+}
+
+// ---- RT-03: honest publication state -------------------------------------------------------------------------------------------
+
+/// Every byte string of every regular file in the folder (names are random; contents are what matters).
+fn contents(dir: &Path) -> Vec<Vec<u8>> {
+    let mut v: Vec<Vec<u8>> = fs::read_dir(dir).unwrap().map(|e| fs::read(e.unwrap().path()).unwrap()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn rt03_a_failed_first_stat_of_the_staging_file_reports_it_as_left_behind() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    fault::arm(fault::Fault::StageStat);
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    fault::clear();
+    assert_eq!(f.error, WriteError::Stage(FsError::Io));
+    assert_eq!(f.publication, snap::Publication::NotPublished);
+    assert!(f.staging_left_behind, "its identity is unknown, so it is not removed and it is reported");
+    assert_eq!(fs::read(destination(&b)).unwrap(), payload_a(), "nothing was moved");
+    let left: Vec<String> = names(&folder(&b)).into_iter().filter(|n| n != SNAPSHOT_FILE).collect();
+    assert_eq!(left.len(), 1);
+    assert!(left[0].starts_with("stage-"));
+}
+
+#[test]
+fn rt03_a_read_back_failure_after_publication_is_reported_as_published_and_unverified() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    fault::arm(fault::Fault::ReadBack);
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    fault::clear();
+    assert_eq!(f.error, WriteError::PublishedUnreadable(FsError::Io));
+    assert_eq!(f.publication, snap::Publication::Published);
+    assert!(!f.staging_left_behind);
+    assert_eq!(fs::read(destination(&b)).unwrap(), payload_b(), "the new file IS in place");
+}
+
+#[test]
+fn rt03_a_kept_displaced_file_is_reported_and_survives_a_later_failure() {
+    // success path: the displaced old file could not be deleted
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    hook::fail_once("remove-displaced");
+    let w = snap::write(&b.anchor, &payload_b()).unwrap();
+    hook::clear_failures();
+    assert_eq!(w.outcome, WriteOutcome::ReplacedOldKept);
+    assert_eq!(contents(&folder(&b)), {
+        let mut v = vec![payload_a(), payload_b()];
+        v.sort();
+        v
+    });
+    // failure path: the same, followed by a read-back failure: the warning is NOT lost
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    hook::fail_once("remove-displaced");
+    fault::arm(fault::Fault::ReadBack);
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    fault::clear();
+    hook::clear_failures();
+    assert_eq!(f.error, WriteError::PublishedUnreadable(FsError::Io));
+    assert_eq!(f.publication, snap::Publication::Published);
+    assert!(f.displaced_kept, "the kept old file is still reported");
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn rt03_a_file_substituted_at_the_name_during_a_replacement_is_never_displaced_or_deleted() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let dest = destination(&b);
+    let moved_away = folder(&b).join("moved-away.json");
+    let mut fired = false;
+    hook::set(move |stage| {
+        if stage == "before-rename" && !fired {
+            fired = true;
+            // another same-user process swaps the file at the name after ATM's identity check
+            fs::rename(&dest, &moved_away).unwrap();
+            fs::write(&dest, b"another program's file").unwrap();
+        }
+    });
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    hook::clear();
+    // the other program's file is untouched at the name, and nothing was deleted
+    assert_eq!(fs::read(destination(&b)).unwrap(), b"another program's file");
+    let all = contents(&folder(&b));
+    assert!(all.contains(&payload_a()), "the previous record still exists in the folder");
+    assert!(!all.contains(&payload_b()), "the new record was not published and its staging file was removed");
+    #[cfg(windows)]
+    {
+        // 4a moved exactly the checked old file (bound to its handle) aside; 4b was refused; moving it back was refused too
+        assert_eq!(f.publication, snap::Publication::PreviousDisplaced);
+        assert!(f.displaced_kept);
+        assert!(!f.staging_left_behind);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // the swap took the other file; the check saw it and swapped back
+        assert_eq!(f.publication, snap::Publication::NotPublished);
+        assert_eq!(f.error, WriteError::Publish(FsError::Changed));
+        assert!(!f.staging_left_behind);
+    }
+    let e = crate::mcp_export::write_error(f);
+    assert_ne!(e.code, "CI_EXPORT_PUBLISHED_UNVERIFIED");
+}
+
+/// Windows has no step after a rename: each rename is ONE system call bound to the verified handle (see `managed_fs_windows.rs`).
+/// Only macOS has the atomic exchange (`RENAME_SWAP`) this check follows.
+#[cfg(target_os = "macos")]
+#[test]
+fn rt03_a_metadata_failure_after_the_move_is_uncertain_never_not_written() {
+    for replace in [false, true] {
+        let b = bed();
+        if replace {
+            snap::write(&b.anchor, &payload_a()).unwrap();
+        }
+        hook::fail_once("post-move-stat");
+        let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+        hook::clear_failures();
+        assert_eq!(f.publication, snap::Publication::Uncertain, "replace={replace}");
+        assert!(f.staging_left_behind, "a file whose place is unknown is never removed by guess");
+        assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_STATE_UNCERTAIN");
+        // what really happened: the rename did take place
+        assert_eq!(fs::read(destination(&b)).unwrap(), payload_b(), "replace={replace}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rt03_a_failed_rollback_after_a_substitution_is_uncertain_and_deletes_nothing() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let dest = destination(&b);
+    let moved_away = folder(&b).join("moved-away.json");
+    let mut fired = false;
+    hook::set(move |stage| {
+        if stage == "before-rename" && !fired {
+            fired = true;
+            fs::rename(&dest, &moved_away).unwrap();
+            fs::write(&dest, b"another program's file").unwrap();
+        }
+    });
+    hook::fail_once("move-back");
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    hook::clear();
+    hook::clear_failures();
+    assert_eq!(f.publication, snap::Publication::Uncertain);
+    assert!(f.staging_left_behind);
+    assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_STATE_UNCERTAIN");
+    let all = contents(&folder(&b));
+    assert!(all.contains(&b"another program's file".to_vec()), "the other file still exists (under the staging name)");
+    assert!(all.contains(&payload_a()) && all.contains(&payload_b()), "nothing was deleted");
 }
 
 // ---- refusals: links, hard links, folders, permissions --------------------------------------------------------------------------

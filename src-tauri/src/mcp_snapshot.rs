@@ -23,24 +23,36 @@
 //! 3. A uniquely named staging file is created EXCLUSIVELY, written, flushed to stable storage and read back through the same handle.
 //!    The content must equal the input. The handle is then CLOSED (Windows refuses to rename a file that is open without delete share).
 //! 4. If the destination is absent, the staging file is moved there with an OS-checked no-clobber rename. If a plain single-link file
-//!    is there, that exact identity is replaced. Anything else (folder, link, hard-linked file) is refused and left untouched.
+//!    is there, exactly that identity is replaced (see THE RESERVED SLOT). Anything else (folder, link, hard-linked file) is refused and
+//!    left untouched.
 //! 5. The destination is read back once more and compared.
 //!
-//! WHAT FAILURE MEANS. A [`Failure`] says which step failed. After a failure in steps 1 to 4 the OS refused the move or the replace,
-//! so this module did not replace the destination; it does NOT re-verify the destination after such a failure. After
-//! [`WriteError::PublishedMismatch`] or [`WriteError::PublishedUnreadable`] the new file WAS moved into place and its content is not
-//! known to be the input: the module does not roll back. The staging file is removed only when its identity is still the one this call
-//! created; if that removal fails, `staging_left_behind` is true. This module never lists or removes any other file.
+//! THE RESERVED SLOT (RT-03). `mcp-evidence/ece-checkpoint.v1.json` is ATM's reserved slot: the folder is created owner-only by ATM and
+//! the name is fixed. A replacement acts only on the identity checked before it, never on "whatever has the name now":
+//! * macOS exchanges the two names atomically (`RENAME_SWAP`), then checks what was displaced and what moved in, and swaps back if
+//!   either is wrong. A reader always sees the old or the new file.
+//! * Windows cannot pin a destination against replacement (a file opened without delete sharing cannot be replaced). So ATM does NOT
+//!   use a name-based replace there. Step 4a moves the checked old file aside to a temporary name through the handle whose identity
+//!   was verified; step 4b moves the new file into the now free name with the no-clobber rename (the OS refuses if anything appeared);
+//!   step 4c deletes the moved-aside file by its verified identity. If 4b fails, the old file is moved back by identity. LIMIT: between
+//!   4a and 4b a reader can find no file for a moment (the MCP server then reports that nothing was exported). A file that another
+//!   process put at the name is never displaced and never deleted.
 //!
-//! WHAT IS NOT GUARANTEED. Atomicity means a reader sees the old file or the new file, not a mix. The directory entry is flushed only
-//! best effort (see [`Written::directory_flushed`]). A same-user process can change the destination in the microseconds between the
-//! identity check and the rename (documented for `managed_fs` on both platforms). On Windows a replaced file is gone; only macOS can
-//! keep the displaced old file ([`Written::ReplacedOldKept`], under its staging name).
+//! WHAT FAILURE MEANS. A [`Failure`] says which step failed and what is known about the slot ([`Publication`]): nothing changed; the
+//! previous record was moved aside and could not be put back; the new file is in place; or the final state is not known. A message
+//! that says "the previous record did not change" is used only for [`Publication::NotPublished`]. After [`WriteError::PublishedMismatch`]
+//! or [`WriteError::PublishedUnreadable`] the new file WAS moved into place and its content is not known to be the input: the module
+//! does not roll back. The staging file is removed only when its identity is known and is still the one this call created; when that is
+//! not possible (removal failed, identity never read, or the final state is uncertain), `staging_left_behind` is true. This module
+//! never lists the folder and never removes a file whose identity it did not check.
+//!
+//! WHAT IS NOT GUARANTEED. The directory entry is flushed only best effort (see [`Written::directory_flushed`]). The snapshot is not
+//! authenticated: a same-user process can write the same file.
 #![allow(dead_code)] // the test seam and some error payloads are read only by tests; S2-C1b (`mcp_export.rs`) is the one caller
 
 use crate::{
     ece_ci::CiEvidenceReport,
-    managed_fs::{Dir, Expect, FsError, Identity, Kind, ReplaceOutcome},
+    managed_fs::{Dir, Expect, FsError, Identity, Kind, MoveFailure, MoveState, ReplaceOutcome},
 };
 use serde::Serialize;
 
@@ -58,6 +70,9 @@ pub const SNAPSHOT_DIR: &str = "mcp-evidence";
 pub const SNAPSHOT_FILE: &str = "ece-checkpoint.v1.json";
 const STAGE_PREFIX: &str = "stage-";
 const STAGE_SUFFIX: &str = ".tmp";
+/// Windows only: the temporary name of the moved-aside previous record during a replacement (step 4a).
+#[cfg_attr(not(windows), allow(dead_code))]
+const ASIDE_PREFIX: &str = "previous-";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Part 1: the pure builder
@@ -122,11 +137,36 @@ pub enum WriteError {
     PublishedMismatch,
 }
 
+/// What is known about the snapshot name after a failure (RT-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Publication {
+    /// Nothing at the snapshot name was changed by this call.
+    NotPublished,
+    /// Windows only: the previous record was moved aside (step 4a), the new file could not be moved in, and moving the previous record
+    /// back failed. The previous record is in the folder under a temporary name; the snapshot name is empty or holds another item.
+    PreviousDisplaced,
+    /// The new file was moved into place (the failure came after the move).
+    Published,
+    /// A rename happened or may have happened and could not be verified or undone. The final state is not known.
+    Uncertain,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Failure {
     pub error: WriteError,
-    /// True when a staging file created by this call is still in the folder (its removal failed).
+    /// True when a staging file created by this call is, or may be, still in the folder.
     pub staging_left_behind: bool,
+    pub publication: Publication,
+    /// True when a previous record is kept in the folder under a temporary name (after [`Publication::PreviousDisplaced`], or after a
+    /// replacement whose displaced old file could not be removed and a later step failed).
+    pub displaced_kept: bool,
+}
+
+impl Failure {
+    /// A failure before anything was moved.
+    pub fn before_publication(error: WriteError, staging_left_behind: bool) -> Failure {
+        Failure { error, staging_left_behind, publication: Publication::NotPublished, displaced_kept: false }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +188,7 @@ pub struct Written {
 }
 
 /// What `DisplacedKept` means for the caller: the replacement DID happen. It is never reported as a failure or as a rollback.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn outcome_of_replace(r: ReplaceOutcome) -> WriteOutcome {
     match r {
         ReplaceOutcome::Done => WriteOutcome::Replaced,
@@ -158,26 +199,41 @@ pub fn outcome_of_replace(r: ReplaceOutcome) -> WriteOutcome {
 /// Stores `bytes` as the one snapshot file below `anchor`. See the module text for every step and every limit.
 pub fn write(anchor: &Dir, bytes: &[u8]) -> Result<Written, Failure> {
     if bytes.is_empty() || bytes.len() > MAX_SNAPSHOT_BYTES {
-        return Err(Failure { error: WriteError::InvalidInput, staging_left_behind: false });
+        return Err(Failure::before_publication(WriteError::InvalidInput, false));
     }
-    let folder = open_folder(anchor).map_err(|error| Failure { error, staging_left_behind: false })?;
+    let folder = open_folder(anchor).map_err(|error| Failure::before_publication(error, false))?;
     let stage_name = format!("{STAGE_PREFIX}{}{STAGE_SUFFIX}", uuid::Uuid::new_v4().simple());
 
     let staged = match stage_file(&folder, &stage_name, bytes) {
         Ok(identity) => identity,
-        Err((created, error)) => return Err(Failure { error, staging_left_behind: remove_own_stage(&folder, &stage_name, created) }),
+        Err((created, error)) => return Err(Failure::before_publication(error, remove_own_stage(&folder, &stage_name, created))),
     };
     let outcome = match publish(&folder, &stage_name, staged) {
         Ok(outcome) => outcome,
-        Err(error) => return Err(Failure { error, staging_left_behind: remove_own_stage(&folder, &stage_name, Some(staged)) }),
+        Err(PublishFailure { error, publication }) => {
+            let staging_left_behind = match publication {
+                // the staging file is still under its own name: remove exactly it
+                Publication::NotPublished | Publication::PreviousDisplaced => remove_own_stage(&folder, &stage_name, Staged::Known(staged)),
+                // not known where it is: never touch a file by guess
+                Publication::Published | Publication::Uncertain => true,
+            };
+            let displaced_kept = publication == Publication::PreviousDisplaced;
+            return Err(Failure { error, staging_left_behind, publication, displaced_kept });
+        }
     };
 
-    // The new file is in place. From here on there is no rollback.
-    let published = folder
-        .read_file(SNAPSHOT_FILE, MAX_SNAPSHOT_BYTES as u64)
-        .map_err(|e| Failure { error: WriteError::PublishedUnreadable(e), staging_left_behind: false })?;
+    // The new file is in place. From here on there is no rollback, and a kept old file stays reported.
+    let after = |error: WriteError| Failure {
+        error,
+        staging_left_behind: false,
+        publication: Publication::Published,
+        displaced_kept: outcome == WriteOutcome::ReplacedOldKept,
+    };
+    let published =
+        if fault::take(fault::Fault::ReadBack) { Err(FsError::Io) } else { folder.read_file(SNAPSHOT_FILE, MAX_SNAPSHOT_BYTES as u64) }
+            .map_err(|e| after(WriteError::PublishedUnreadable(e)))?;
     if published != bytes || fault::take(fault::Fault::PublishedMismatch) {
-        return Err(Failure { error: WriteError::PublishedMismatch, staging_left_behind: false });
+        return Err(after(WriteError::PublishedMismatch));
     }
     Ok(Written { outcome, directory_flushed: folder.sync() })
 }
@@ -194,12 +250,23 @@ fn open_folder(anchor: &Dir) -> Result<Dir, WriteError> {
     Ok(folder)
 }
 
-/// Creates, fills, flushes and verifies the staging file, then closes it. On failure the identity of the file this call created (if
-/// any) is returned too, so that exactly that file can be removed.
-fn stage_file(folder: &Dir, name: &str, bytes: &[u8]) -> Result<Identity, (Option<Identity>, WriteError)> {
-    let mut file = folder.create_file(name).map_err(|e| (None, WriteError::Stage(e)))?;
-    let identity = file.stat().map_err(|e| (None, WriteError::Stage(e)))?.identity;
-    let fail = |e: FsError| (Some(identity), WriteError::Stage(e));
+/// What this call knows about the staging file it tried to create.
+#[derive(Debug, Clone, Copy)]
+enum Staged {
+    /// Not created.
+    No,
+    /// Created, but its identity could not be read: it cannot be removed safely and is reported as left behind.
+    IdentityUnknown,
+    Known(Identity),
+}
+
+/// Creates, fills, flushes and verifies the staging file, then closes it. On failure, what is known about the file this call created
+/// is returned too, so that exactly that file (and nothing else) can be removed.
+fn stage_file(folder: &Dir, name: &str, bytes: &[u8]) -> Result<Identity, (Staged, WriteError)> {
+    let mut file = folder.create_file(name).map_err(|e| (Staged::No, WriteError::Stage(e)))?;
+    let stat = if fault::take(fault::Fault::StageStat) { Err(FsError::Io) } else { file.stat() };
+    let identity = stat.map_err(|e| (Staged::IdentityUnknown, WriteError::Stage(e)))?.identity;
+    let fail = |e: FsError| (Staged::Known(identity), WriteError::Stage(e));
 
     fault::check(fault::Fault::Write).map_err(fail)?;
     file.write_all(bytes).map_err(fail)?;
@@ -207,34 +274,79 @@ fn stage_file(folder: &Dir, name: &str, bytes: &[u8]) -> Result<Identity, (Optio
     file.sync_all().map_err(fail)?;
     let back = file.read_bounded(MAX_SNAPSHOT_BYTES as u64).map_err(fail)?;
     if back != bytes || fault::take(fault::Fault::StageMismatch) {
-        return Err((Some(identity), WriteError::StageMismatch));
+        return Err((Staged::Known(identity), WriteError::StageMismatch));
     }
     // `file` is dropped here: the handle is closed before any rename or removal.
     Ok(identity)
 }
 
-fn publish(folder: &Dir, stage_name: &str, staged: Identity) -> Result<WriteOutcome, WriteError> {
-    let current = folder.stat(SNAPSHOT_FILE).map_err(WriteError::DestinationRefused)?;
-    match current {
-        None => {
-            folder.move_file(stage_name, folder, SNAPSHOT_FILE, Some(staged)).map(|()| WriteOutcome::Created).map_err(WriteError::Publish)
-        }
-        Some(old) if old.kind == Kind::File && old.links == 1 => folder
-            .replace_owned_file(stage_name, folder, SNAPSHOT_FILE, staged, old.identity)
-            .map(outcome_of_replace)
-            .map_err(WriteError::Publish),
-        Some(old) => Err(WriteError::DestinationRefused(match (old.kind, old.links) {
-            (Kind::Link, _) => FsError::Link,
-            (Kind::File, _) => FsError::Changed,
-            _ => FsError::NotFile,
-        })),
+struct PublishFailure {
+    error: WriteError,
+    publication: Publication,
+}
+
+fn moved(f: MoveFailure) -> PublishFailure {
+    PublishFailure {
+        error: WriteError::Publish(f.error),
+        publication: match f.state {
+            MoveState::NotMoved => Publication::NotPublished,
+            MoveState::Uncertain => Publication::Uncertain,
+        },
     }
 }
 
-/// Removes the staging file this call created, if it is still exactly that file. Returns whether it is STILL there.
-fn remove_own_stage(folder: &Dir, name: &str, created: Option<Identity>) -> bool {
-    let Some(identity) = created else {
-        return false;
+fn publish(folder: &Dir, stage_name: &str, staged: Identity) -> Result<WriteOutcome, PublishFailure> {
+    let refused = |error: WriteError| PublishFailure { error, publication: Publication::NotPublished };
+    let current = folder.stat(SNAPSHOT_FILE).map_err(|e| refused(WriteError::DestinationRefused(e)))?;
+    match current {
+        None => folder.move_file_tracked(stage_name, folder, SNAPSHOT_FILE, Some(staged)).map(|()| WriteOutcome::Created).map_err(moved),
+        Some(old) if old.kind == Kind::File && old.links == 1 => replace_checked(folder, stage_name, staged, old.identity),
+        Some(old) => Err(refused(WriteError::DestinationRefused(match (old.kind, old.links) {
+            (Kind::Link, _) => FsError::Link,
+            (Kind::File, _) => FsError::Changed,
+            _ => FsError::NotFile,
+        }))),
+    }
+}
+
+/// macOS (and other non-Windows builds): one atomic exchange of the names, verified afterwards and swapped back when wrong.
+#[cfg(not(windows))]
+fn replace_checked(folder: &Dir, stage_name: &str, staged: Identity, old: Identity) -> Result<WriteOutcome, PublishFailure> {
+    folder.replace_owned_file_tracked(stage_name, folder, SNAPSHOT_FILE, staged, old).map(outcome_of_replace).map_err(moved)
+}
+
+/// Windows: steps 4a to 4c of the module text. Every rename is bound to a handle whose identity was checked; no name is replaced.
+#[cfg(windows)]
+fn replace_checked(folder: &Dir, stage_name: &str, staged: Identity, old: Identity) -> Result<WriteOutcome, PublishFailure> {
+    let aside = format!("{ASIDE_PREFIX}{}{STAGE_SUFFIX}", uuid::Uuid::new_v4().simple());
+    // 4a: exactly the checked old file leaves the name (a different file there now is refused, not moved)
+    folder.move_file_tracked(SNAPSHOT_FILE, folder, &aside, Some(old)).map_err(moved)?;
+    // 4b: the new file takes the free name; the OS refuses atomically if anything appeared there meanwhile
+    if let Err(f) = folder.move_file_tracked(stage_name, folder, SNAPSHOT_FILE, Some(staged)) {
+        let failed = moved(f);
+        if failed.publication == Publication::Uncertain {
+            return Err(failed);
+        }
+        // put exactly the old file back; if the name is taken now, keep it aside and say so
+        let back = folder.move_file_tracked(&aside, folder, SNAPSHOT_FILE, Some(old));
+        let publication = if back.is_ok() { Publication::NotPublished } else { Publication::PreviousDisplaced };
+        return Err(PublishFailure { error: failed.error, publication });
+    }
+    // 4c: delete the moved-aside old file by its verified identity; if that fails it stays and the outcome says so
+    let expect = Expect { identity: Some(old), size: None, sha256: None };
+    if crate::managed_fs::hook::fails("remove-displaced") || folder.remove_file_verified(&aside, &expect).is_err() {
+        Ok(WriteOutcome::ReplacedOldKept)
+    } else {
+        Ok(WriteOutcome::Replaced)
+    }
+}
+
+/// Removes the staging file this call created, if it is still exactly that file. Returns whether it is (or may be) STILL there.
+fn remove_own_stage(folder: &Dir, name: &str, created: Staged) -> bool {
+    let identity = match created {
+        Staged::No => return false,
+        Staged::IdentityUnknown => return true,
+        Staged::Known(identity) => identity,
     };
     match folder.remove_file_verified(name, &Expect { identity: Some(identity), size: None, sha256: None }) {
         Ok(()) | Err(FsError::NotFound) => false,
@@ -258,6 +370,10 @@ pub(crate) mod fault {
         Sync,
         StageMismatch,
         PublishedMismatch,
+        /// The first `stat` of the new staging file fails (its identity is then unknown).
+        StageStat,
+        /// The read-back after publication fails.
+        ReadBack,
     }
 
     thread_local! {
@@ -302,6 +418,8 @@ mod fault {
         Sync,
         StageMismatch,
         PublishedMismatch,
+        StageStat,
+        ReadBack,
     }
 
     #[inline(always)]

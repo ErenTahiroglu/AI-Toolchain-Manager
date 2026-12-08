@@ -72,7 +72,9 @@ const fill = (sha = SHA, run = RUN, attempt = "1") => {
   fireEvent.change(runBox(), { target: { value: run } });
   fireEvent.change(attemptBox(), { target: { value: attempt } });
 };
-const resolveWith = async (i: number, report: unknown) => act(async () => assessCalls[i].resolve(report));
+/** RT-01: the native answer is `{ assessmentId, report }`. */
+const AID = "0123456789abcdef0123456789abcdef";
+const resolveWith = async (i: number, report: unknown) => act(async () => assessCalls[i].resolve({ assessmentId: AID, report }));
 
 /** Types claims into one card's session-only form and applies them. */
 const claim = async (name: string, v: { repo?: string; accepted?: string; head?: string; review?: boolean; auth?: boolean; blockers?: string }) => {

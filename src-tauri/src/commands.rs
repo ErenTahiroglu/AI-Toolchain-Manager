@@ -419,12 +419,13 @@ pub fn report_ui_error(state: State<'_, AppState>, message: String) -> AppResult
 /// anonymous client is constructed (no token, no Authorization header); one assessment runs at a time, on a worker thread. The
 /// answer is the closed `CiEvidenceReport`: a machine CI observation, never an acceptance, a review or an authorization. Nothing is
 /// stored on disk; the last completed result is kept in memory only, for the explicit S2-C1b export. A network or provider failure is
-/// reported as such, never as a failed CI. See `ece_ci_live.rs` for the limits.
+/// reported as such, never as a failed CI. See `ece_ci_live.rs` for the limits. RT-01: the answer carries an opaque random
+/// `assessmentId` that names exactly this completed report; the export requires it.
 #[tauri::command]
 pub async fn assess_atm_checkpoint(
     state: State<'_, AppState>,
     request: crate::ece_ci_live::AssessAtmCheckpointRequest,
-) -> AppResult<crate::ece_ci::CiEvidenceReport> {
+) -> AppResult<crate::mcp_export::AssessedCheckpoint> {
     let validated = crate::ece_ci_live::validate(&request).map_err(|e| e.app_error())?;
     let token = crate::ece_ci_live::InFlight::try_acquire(&state.ci_assess_in_flight)
         .ok_or_else(|| AppError::new("CI_ASSESS_BUSY", "Bir GitHub CI denetimi zaten sürüyor; bitmesini bekleyin."))?;
@@ -435,22 +436,23 @@ pub async fn assess_atm_checkpoint(
         let _held = token; // declared first, dropped last: the result is recorded before the token is released
         let report = crate::ece_ci_live::assess_live(&validated, crate::ece_ci_live::anonymous_provider);
         // Memory only: the assessment writes nothing to disk.
-        recorder.record(validated, report.clone(), chrono::Utc::now().timestamp());
-        report
+        let assessment_id = recorder.record(validated, report.clone(), chrono::Utc::now().timestamp());
+        crate::mcp_export::AssessedCheckpoint { assessment_id, report }
     })
     .await
     .map_err(|_| AppError::new("CI_ASSESS_TASK_FAILED", "Denetim arka planda beklenmedik biçimde sonlandı; sonucu geçerli saymayın."))
 }
 
-/// ATM MCP #60 S2-C1b: ONE explicit, user-requested export of the LAST COMPLETED assessment, for exactly the commit, run and attempt
-/// the page shows, as the one fixed MCP snapshot file. The request carries those three values and nothing else (no path, no report, no
-/// time). Refused while an assessment runs, while another export runs, for another or an older result and after one hour. The snapshot
+/// ATM MCP #60 S2-C1b: ONE explicit, user-requested export of the LAST COMPLETED assessment, for exactly the assessment the page shows
+/// (its opaque `assessmentId`, RT-01) and its commit, run and attempt, as the one fixed MCP snapshot file. The request carries those four
+/// values and nothing else (no path, no report, no time). Refused while an assessment runs, while another export runs, for another or an
+/// older result -- also an older result of the SAME checkpoint -- and after one hour. The snapshot
 /// time is the assessment completion time. The record is `DESKTOP_REPORTED_UNATTESTED`: not a human acceptance, not an installation
 /// authorization. See `mcp_export.rs` and `docs/mcp60/C1B_C2_STORAGE_AND_TRUST_CONTRACT.md`.
 #[tauri::command]
 pub async fn export_atm_checkpoint_snapshot(
     state: State<'_, AppState>,
-    request: crate::ece_ci_live::AssessAtmCheckpointRequest,
+    request: crate::mcp_export::ExportCheckpointRequest,
 ) -> AppResult<crate::mcp_export::ExportResult> {
     crate::mcp_export::check_input(&request)?;
     // The SAME single-flight token as the assessment: no assessment can start or run during an export, and no second export.

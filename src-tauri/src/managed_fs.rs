@@ -99,6 +99,29 @@ impl FsError {
     }
 }
 
+/// RT-03: what a FAILED move or replace may have done to the names. The plain [`Dir::move_file`] / [`Dir::replace_owned_file`] keep
+/// their old error-only results for the existing callers; the `_tracked` forms return this, so that a caller that must report
+/// publication honestly can tell "nothing moved" from "it may have moved".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveState {
+    /// The operating system refused the rename, or this call verified a wrong result and moved it back exactly.
+    NotMoved,
+    /// The rename happened (or may have happened) and could not be verified or undone. The final names are not known.
+    Uncertain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveFailure {
+    pub error: FsError,
+    pub state: MoveState,
+}
+
+impl MoveFailure {
+    pub(crate) fn not_moved(error: FsError) -> MoveFailure {
+        MoveFailure { error, state: MoveState::NotMoved }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplaceOutcome {
     Done,
@@ -184,6 +207,34 @@ pub(crate) mod hook {
             HOOK.with(|h| *h.borrow_mut() = Some(f));
         }
     }
+
+    thread_local! {
+        static FAIL: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// RT-03 fault points (test builds only): the named step fails ONCE with `FsError::Io`. Names: `post-move-stat` (the check
+    /// after a successful rename on macOS), `move-back` (the undo of a wrong rename on macOS), `remove-displaced` (the deletion of
+    /// the displaced old file after a replacement).
+    pub fn fail_once(point: &'static str) {
+        FAIL.with(|f| f.borrow_mut().push(point));
+    }
+
+    pub fn clear_failures() {
+        FAIL.with(|f| f.borrow_mut().clear());
+    }
+
+    pub fn fails(point: &str) -> bool {
+        FAIL.with(|f| {
+            let mut v = f.borrow_mut();
+            match v.iter().position(|p| *p == point) {
+                Some(i) => {
+                    v.remove(i);
+                    true
+                }
+                None => false,
+            }
+        })
+    }
 }
 
 #[cfg(not(test))]
@@ -200,6 +251,11 @@ pub(crate) mod hook {
 
     #[inline(always)]
     pub fn unsupported() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn fails(_point: &str) -> bool {
         false
     }
 }
@@ -444,18 +500,49 @@ impl Dir {
     /// names atomically (`RENAME_SWAP`), verifies what was displaced and, if it is not `dest`, swaps back. The displaced old file is
     /// then removed with a verified deletion; if that fails it stays where it is and [`ReplaceOutcome::DisplacedKept`] says so.
     pub fn replace_owned_file(&self, from: &str, to_dir: &Dir, to: &str, src: Identity, dest: Identity) -> Result<ReplaceOutcome, FsError> {
+        self.replace_owned_file_tracked(from, to_dir, to, src, dest).map_err(|f| f.error)
+    }
+
+    /// [`Dir::move_file`] with an honest failure state (RT-03). On Windows the rename is ONE system call bound to the handle whose
+    /// identity was checked, so every failure is [`MoveState::NotMoved`]. On macOS a failure after the rename is
+    /// [`MoveState::Uncertain`] unless this call verified the wrong result and moved it back.
+    pub fn move_file_tracked(&self, from: &str, to_dir: &Dir, to: &str, expect: Option<Identity>) -> Result<(), MoveFailure> {
         if !valid_name(from) || !valid_name(to) {
-            return Err(FsError::InvalidName);
+            return Err(MoveFailure::not_moved(FsError::InvalidName));
         }
         if hook::unsupported() {
-            return Err(FsError::Unsupported);
+            return Err(MoveFailure::not_moved(FsError::Unsupported));
         }
         if hook::volume_of(self.imp.identity) != hook::volume_of(to_dir.imp.identity) {
-            return Err(FsError::CrossDevice);
+            return Err(MoveFailure::not_moved(FsError::CrossDevice));
         }
-        let remains = self.imp.rename_file(from, &to_dir.imp, to, imp::Mode::Replace { dest }, Some(src))?;
+        self.imp.rename_file_tracked(from, &to_dir.imp, to, imp::Mode::NoReplace, expect).map(|_| ())
+    }
+
+    /// [`Dir::replace_owned_file`] with an honest failure state (RT-03); the same rules and the same success values.
+    pub fn replace_owned_file_tracked(
+        &self,
+        from: &str,
+        to_dir: &Dir,
+        to: &str,
+        src: Identity,
+        dest: Identity,
+    ) -> Result<ReplaceOutcome, MoveFailure> {
+        if !valid_name(from) || !valid_name(to) {
+            return Err(MoveFailure::not_moved(FsError::InvalidName));
+        }
+        if hook::unsupported() {
+            return Err(MoveFailure::not_moved(FsError::Unsupported));
+        }
+        if hook::volume_of(self.imp.identity) != hook::volume_of(to_dir.imp.identity) {
+            return Err(MoveFailure::not_moved(FsError::CrossDevice));
+        }
+        let remains = self.imp.rename_file_tracked(from, &to_dir.imp, to, imp::Mode::Replace { dest }, Some(src))?;
         if !remains {
             return Ok(ReplaceOutcome::Done);
+        }
+        if hook::fails("remove-displaced") {
+            return Ok(ReplaceOutcome::DisplacedKept);
         }
         match self.remove_file_verified(from, &Expect { identity: Some(dest), size: None, sha256: None }) {
             Ok(()) => Ok(ReplaceOutcome::Done),

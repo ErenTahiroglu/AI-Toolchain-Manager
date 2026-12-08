@@ -3,11 +3,13 @@
 //! Contract: `docs/mcp60/C1B_C2_STORAGE_AND_TRUST_CONTRACT.md`, sections 2 and 3.
 //!
 //! WHAT THIS IS.
-//! * [`ExportService`] keeps, in memory only, the last COMPLETED assessment (its request, its report and the backend UTC time at which
-//!   it completed). `assess_atm_checkpoint` clears it when a new assessment starts and records it when that assessment ends.
-//! * [`ExportService::prepare`] decides, without touching the disk, whether the requested commit/run/attempt is exactly that record,
+//! * [`ExportService`] keeps, in memory only, the last COMPLETED assessment (its request, its report, the backend UTC time at which
+//!   it completed and an opaque random assessment id). `assess_atm_checkpoint` clears it when a new assessment starts, records it when
+//!   that assessment ends and returns the id together with the report that the page displays.
+//! * [`ExportService::prepare`] decides, without touching the disk, whether the requested assessment id is EXACTLY that record (RT-01:
+//!   the commit/run/attempt alone cannot tell two assessments of the same checkpoint apart), whether the commit/run/attempt also match,
 //!   whether it is younger than one hour, and builds the snapshot bytes with the C1a serializer. The snapshot time is the assessment
-//!   completion time, never the export time.
+//!   completion time, never the export time. The WebView never sends a report: only the id and the three values.
 //! * [`write_prepared`] opens the fixed anchor folder (no link followed) and calls the C1a writer. The names are C1a constants.
 //!
 //! WHAT THIS IS NOT. Not automatic (only `export_atm_checkpoint_snapshot`, an explicit command, calls it). Not a second verifier (the report
@@ -19,9 +21,9 @@ use crate::{
     ece_ci_live::{validate, AssessAtmCheckpointRequest, InputError},
     error::AppError,
     managed_fs::Dir,
-    mcp_snapshot::{self, Failure, WriteError, WriteOutcome, Written},
+    mcp_snapshot::{self, Failure, Publication, WriteError, WriteOutcome, Written},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -34,9 +36,40 @@ pub const VALIDITY_SECONDS: i64 = 3600;
 /// The last completed assessment. Memory only; never persisted.
 #[derive(Debug, Clone)]
 pub struct LastAssessment {
+    /// Opaque, random, 32 lowercase hexadecimal characters (one UUIDv4, 122 random bits). It names exactly this completed report.
+    pub id: String,
     pub request: CiEvidenceRequest,
     pub report: CiEvidenceReport,
     pub completed_at_unix: i64,
+}
+
+/// What `assess_atm_checkpoint` returns: the closed ECE report the page displays and the id that names exactly that result.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssessedCheckpoint {
+    pub assessment_id: String,
+    pub report: CiEvidenceReport,
+}
+
+/// The whole input of the export command (RT-01). Unknown fields are refused; no report, path or time can be sent.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportCheckpointRequest {
+    pub assessment_id: String,
+    pub commit_sha: String,
+    pub run_id: u64,
+    pub run_attempt: u32,
+}
+
+impl ExportCheckpointRequest {
+    pub fn checkpoint(&self) -> AssessAtmCheckpointRequest {
+        AssessAtmCheckpointRequest { commit_sha: self.commit_sha.clone(), run_id: self.run_id, run_attempt: self.run_attempt }
+    }
+}
+
+/// 32 lowercase hexadecimal characters.
+pub fn valid_assessment_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Bytes ready to write, plus the times shown to the person.
@@ -79,11 +112,13 @@ pub struct ExportService {
 pub struct Recorder(Arc<Mutex<Option<LastAssessment>>>);
 
 impl Recorder {
-    /// The assessment ended with a report at `completed_at_unix` (backend UTC clock, `chrono::Utc::now`).
-    pub fn record(&self, request: CiEvidenceRequest, report: CiEvidenceReport, completed_at_unix: i64) {
+    /// The assessment ended with a report at `completed_at_unix` (backend UTC clock, `chrono::Utc::now`). Returns the new opaque id.
+    pub fn record(&self, request: CiEvidenceRequest, report: CiEvidenceReport, completed_at_unix: i64) -> String {
+        let id = uuid::Uuid::new_v4().simple().to_string();
         if let Ok(mut g) = self.0.lock() {
-            *g = Some(LastAssessment { request, report, completed_at_unix });
+            *g = Some(LastAssessment { id: id.clone(), request, report, completed_at_unix });
         }
+        id
     }
 }
 
@@ -99,9 +134,13 @@ fn input_error(e: InputError) -> AppError {
     }
 }
 
-/// Step 1 of the contract: the same input rules as the assessment, with export error codes.
-pub fn check_input(request: &AssessAtmCheckpointRequest) -> Result<(), AppError> {
-    validate(request).map(|_| ()).map_err(input_error)
+/// Step 1 of the contract: the same input rules as the assessment, with export error codes, and a well-formed assessment id.
+pub fn check_input(request: &ExportCheckpointRequest) -> Result<(), AppError> {
+    validate(&request.checkpoint()).map_err(input_error)?;
+    if !valid_assessment_id(&request.assessment_id) {
+        return Err(err("CI_EXPORT_INVALID_ASSESSMENT_ID", "Denetim kimliği geçersiz; gösterilen sonucu yeniden denetleyin."));
+    }
+    Ok(())
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ`; `None` outside the range C0 can read.
@@ -133,18 +172,20 @@ impl ExportService {
     }
 
     /// Steps 1 and 3 to 6 of the contract (the caller holds the shared single-flight token, step 2). No disk access.
-    pub fn prepare(&self, request: &AssessAtmCheckpointRequest, now_unix: i64) -> Result<Prepared, AppError> {
-        let wanted = validate(request).map_err(input_error)?;
+    pub fn prepare(&self, request: &ExportCheckpointRequest, now_unix: i64) -> Result<Prepared, AppError> {
+        check_input(request)?;
+        let wanted = validate(&request.checkpoint()).map_err(input_error)?;
         let last = self
             .last
             .lock()
             .map_err(|_| err("CI_EXPORT_INTERNAL", "Uygulama içi durum okunamadı; hiçbir şey yazılmadı."))?
             .clone()
             .ok_or_else(|| err("CI_EXPORT_NO_RESULT", "Dışa aktarılacak tamamlanmış bir denetim sonucu yok; önce denetimi çalıştırın."))?;
-        if last.request != wanted {
+        // RT-01: the id names exactly the displayed result; a newer result of the same checkpoint has another id.
+        if last.id != request.assessment_id || last.request != wanted {
             return Err(err(
                 "CI_EXPORT_SUPERSEDED",
-                "İstenen commit, çalıştırma ve deneme, son tamamlanan denetimle aynı değil; eski ya da başka bir sonuç dışa aktarılmaz.",
+                "Gösterilen sonuç, son tamamlanan denetim değil; eski ya da başka bir sonuç dışa aktarılmaz. Yeniden denetleyin.",
             ));
         }
         let age = now_unix.checked_sub(last.completed_at_unix);
@@ -184,29 +225,46 @@ pub fn result_of(written: Written, recorded_at_unix: i64) -> Result<ExportResult
 }
 
 const STAGING_NOTE: &str = " Kanıt klasöründe geçici bir dosya kalmış olabilir; ATM onu silmez.";
+const DISPLACED_NOTE: &str = " Önceki kayıt kanıt klasöründe geçici bir adla duruyor; ATM onu silmez.";
 
-/// Closed mapping of every C1a failure. No OS text, no path.
+/// Closed mapping of every C1a failure. No OS text, no path. RT-03: "nothing changed" is said ONLY when the writer knows that the
+/// snapshot name was not changed ([`Publication::NotPublished`]).
 pub fn write_error(f: Failure) -> AppError {
-    let (code, base): (&'static str, &'static str) = match f.error {
-        WriteError::Folder(_) | WriteError::FolderNotOwnerOnly => (
-            "CI_EXPORT_FOLDER_REFUSED",
-            "Kanıt klasörü güvenli biçimde kullanılamıyor (bağlantı ya da yalnızca size ait olmayan izinler); hiçbir şey yazılmadı.",
+    let (code, base): (&'static str, &'static str) = match (f.publication, f.error) {
+        (Publication::Uncertain, _) => (
+            "CI_EXPORT_STATE_UNCERTAIN",
+            "Kaydın yerine konup konmadığı doğrulanamadı; son durum bilinmiyor. Kanıt klasöründeki kayda güvenmeyin ve yeniden dışa aktarın.",
         ),
-        WriteError::Stage(_) | WriteError::StageMismatch | WriteError::Publish(_) => {
-            ("CI_EXPORT_NOT_WRITTEN", "Kayıt yazılamadı; varsa önceki kayıt değiştirilmedi.")
-        }
-        WriteError::DestinationRefused(_) => {
-            ("CI_EXPORT_DESTINATION_REFUSED", "Hedefteki öğe tek bağlantılı düz bir dosya değil; dokunulmadı ve hiçbir şey yazılmadı.")
-        }
-        WriteError::PublishedUnreadable(_) | WriteError::PublishedMismatch => (
+        (Publication::PreviousDisplaced, _) => (
+            "CI_EXPORT_PREVIOUS_DISPLACED",
+            "Yeni kayıt yerine konamadı ve önceki kayıt eski yerine geri konamadı. Kayıt yerinde değil ya da orada başka bir öğe var; yeniden dışa aktarın.",
+        ),
+        (_, WriteError::PublishedUnreadable(_) | WriteError::PublishedMismatch) => (
             "CI_EXPORT_PUBLISHED_UNVERIFIED",
             "Yeni kayıt yerine kondu ancak geri okunarak doğrulanamadı. Geri alma yapılmadı; bu kayda güvenmeyin ve yeniden dışa aktarın.",
         ),
-        WriteError::InvalidInput => ("CI_EXPORT_INTERNAL", "Kayıt boyutu geçersiz; hiçbir şey yazılmadı."),
+        (Publication::Published, _) => (
+            "CI_EXPORT_PUBLISHED_UNVERIFIED",
+            "Yeni kayıt yerine kondu ancak sonraki bir adım başarısız oldu. Geri alma yapılmadı; bu kayda güvenmeyin ve yeniden dışa aktarın.",
+        ),
+        (Publication::NotPublished, WriteError::Folder(_) | WriteError::FolderNotOwnerOnly) => (
+            "CI_EXPORT_FOLDER_REFUSED",
+            "Kanıt klasörü güvenli biçimde kullanılamıyor (bağlantı ya da yalnızca size ait olmayan izinler); hiçbir şey yazılmadı.",
+        ),
+        (Publication::NotPublished, WriteError::Stage(_) | WriteError::StageMismatch | WriteError::Publish(_)) => {
+            ("CI_EXPORT_NOT_WRITTEN", "Kayıt yazılamadı; varsa önceki kayıt değiştirilmedi.")
+        }
+        (Publication::NotPublished, WriteError::DestinationRefused(_)) => {
+            ("CI_EXPORT_DESTINATION_REFUSED", "Hedefteki öğe tek bağlantılı düz bir dosya değil; dokunulmadı ve hiçbir şey yazılmadı.")
+        }
+        (Publication::NotPublished, WriteError::InvalidInput) => ("CI_EXPORT_INTERNAL", "Kayıt boyutu geçersiz; hiçbir şey yazılmadı."),
     };
-    if f.staging_left_behind {
-        AppError::new(code, format!("{base}{STAGING_NOTE}"))
-    } else {
-        AppError::new(code, base)
+    let mut message = base.to_string();
+    if f.displaced_kept {
+        message.push_str(DISPLACED_NOTE);
     }
+    if f.staging_left_behind {
+        message.push_str(STAGING_NOTE);
+    }
+    AppError::new(code, message)
 }

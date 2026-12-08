@@ -4,7 +4,7 @@
 //! macOS has no "delete exactly this inode" call: `remove_file_verified` confirms `(st_dev, st_ino)` of the name with `fstatat`
 //! right before `unlinkat`; that window of microseconds is documented, not hidden.
 
-use super::{hook, FsError, Identity, Kind, Stat};
+use super::{hook, FsError, Identity, Kind, MoveFailure, MoveState, Stat};
 use std::{
     ffi::CString,
     os::unix::{
@@ -389,52 +389,85 @@ impl DirImp {
 
     /// Returns whether the displaced destination still exists under the source name (after a swap it does).
     pub fn rename_file(&self, from: &str, to_dir: &DirImp, to: &str, mode: Mode, expect: Option<Identity>) -> Result<bool, FsError> {
-        let (cf, ct) = (cname(from)?, cname(to)?);
-        let src = match self.stat_name(from)? {
-            None => return Err(FsError::NotFound),
-            Some(s) if s.kind == Kind::Link => return Err(FsError::Link),
-            Some(s) if s.kind != Kind::File => return Err(FsError::NotFile),
-            Some(s) if expect.is_some_and(|i| i != s.identity) => return Err(FsError::Changed),
+        self.rename_file_tracked(from, to_dir, to, mode, expect).map_err(|f| f.error)
+    }
+
+    /// The rename with an honest failure state (RT-03). Every check BEFORE the rename and a refused rename are `NotMoved`. After a
+    /// successful rename the result is verified by name; a wrong result is moved back. A failed check after the rename, or a failed
+    /// move back, is `Uncertain`: this function then does not know which file is under which name.
+    pub fn rename_file_tracked(
+        &self,
+        from: &str,
+        to_dir: &DirImp,
+        to: &str,
+        mode: Mode,
+        expect: Option<Identity>,
+    ) -> Result<bool, MoveFailure> {
+        let nm = MoveFailure::not_moved;
+        let uncertain = |error: FsError| MoveFailure { error, state: MoveState::Uncertain };
+        let (cf, ct) = (cname(from).map_err(nm)?, cname(to).map_err(nm)?);
+        let src = match self.stat_name(from).map_err(nm)? {
+            None => return Err(nm(FsError::NotFound)),
+            Some(s) if s.kind == Kind::Link => return Err(nm(FsError::Link)),
+            Some(s) if s.kind != Kind::File => return Err(nm(FsError::NotFile)),
+            Some(s) if expect.is_some_and(|i| i != s.identity) => return Err(nm(FsError::Changed)),
             Some(s) => s,
         };
         #[cfg(target_os = "macos")]
         let (excl, swap) = (libc::RENAME_EXCL, libc::RENAME_SWAP);
         #[cfg(not(target_os = "macos"))]
         let (excl, swap) = (0, 0);
+        // test-only fault points (`hook::fails` is always false in a release build)
+        fn post_stat(dir: &DirImp, name: &str) -> Result<Option<Stat>, FsError> {
+            if hook::fails("post-move-stat") {
+                Err(FsError::Io)
+            } else {
+                dir.stat_name(name)
+            }
+        }
+        fn move_back(a: &DirImp, fa: &CString, b: &DirImp, fb: &CString, flags: libc::c_uint) -> Result<(), FsError> {
+            if hook::fails("move-back") {
+                Err(FsError::Io)
+            } else {
+                a.exchange(fa, b, fb, flags)
+            }
+        }
         match mode {
             Mode::NoReplace => {
                 // an early, cheap refusal; the atomic authority is the exclusive rename below
-                if to_dir.stat_name(to)?.is_some() {
-                    return Err(FsError::Exists);
+                if to_dir.stat_name(to).map_err(nm)?.is_some() {
+                    return Err(nm(FsError::Exists));
                 }
                 hook::fire("before-rename");
-                self.exchange(&cf, to_dir, &ct, excl)?;
-                // the source was verified by name before the move; verify what actually moved, and put it back if it was swapped
-                match to_dir.stat_name(to)? {
+                self.exchange(&cf, to_dir, &ct, excl).map_err(nm)?;
+                // the source was verified by name before the move; verify what actually moved, and put it back if it was wrong
+                match post_stat(to_dir, to).map_err(uncertain)? {
                     Some(m) if m.identity == src.identity => Ok(false),
-                    _ => {
-                        let _ = to_dir.exchange(&ct, self, &cf, excl);
-                        Err(FsError::Changed)
-                    }
+                    _ => match move_back(to_dir, &ct, self, &cf, excl) {
+                        Ok(()) => Err(nm(FsError::Changed)),
+                        Err(_) => Err(uncertain(FsError::Changed)),
+                    },
                 }
             }
             Mode::Replace { dest } => {
-                match to_dir.stat_name(to)? {
-                    None => return Err(FsError::NotFound),
-                    Some(d) if d.kind == Kind::Link => return Err(FsError::Link),
-                    Some(d) if d.kind != Kind::File || d.links != 1 || d.identity != dest => return Err(FsError::Changed),
+                match to_dir.stat_name(to).map_err(nm)? {
+                    None => return Err(nm(FsError::NotFound)),
+                    Some(d) if d.kind == Kind::Link => return Err(nm(FsError::Link)),
+                    Some(d) if d.kind != Kind::File || d.links != 1 || d.identity != dest => return Err(nm(FsError::Changed)),
                     Some(_) => {}
                 }
                 hook::fire("before-rename");
                 // atomic exchange of the two names; then verify what was displaced and what moved in, and swap back otherwise
-                self.exchange(&cf, to_dir, &ct, swap)?;
-                let displaced = self.stat_name(from)?;
-                let moved_in = to_dir.stat_name(to)?;
+                self.exchange(&cf, to_dir, &ct, swap).map_err(nm)?;
+                let displaced = post_stat(self, from).map_err(uncertain)?;
+                let moved_in = to_dir.stat_name(to).map_err(uncertain)?;
                 let ok = displaced.is_some_and(|d| d.identity == dest && d.kind == Kind::File)
                     && moved_in.is_some_and(|m| m.identity == src.identity);
                 if !ok {
-                    let _ = self.exchange(&cf, to_dir, &ct, swap);
-                    return Err(FsError::Changed);
+                    return match move_back(self, &cf, to_dir, &ct, swap) {
+                        Ok(()) => Err(nm(FsError::Changed)),
+                        Err(_) => Err(uncertain(FsError::Changed)),
+                    };
                 }
                 Ok(true)
             }

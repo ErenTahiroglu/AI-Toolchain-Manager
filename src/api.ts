@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppError, AppInfo, AuditEvent, CatalogEntry, ChainReport, Dashboard, DiagnosticRow, Evaluation, ExecutionBlock, HealthReport,
   CleanupPlan, InstallAction, InstalledDetails, InstallPlan, InstallPreview, InstallResult, Inventory, PlanRequest, PreferenceView, ProjectView,
-  AssessAtmCheckpointRequest, CiAssessmentReport, ExportCheckpointResult, PromptSourceRow, ReadMcpConfigRequest, ReadMcpConfigResult, RecoverySummary, ScanRequest, ScanSummary, Scenario, Settings, StartupState, TaskInput, ToolState, UrlPreview,
+  AssessAtmCheckpointRequest, AssessedCheckpoint, ExportCheckpointRequest, ExportCheckpointResult, PromptSourceRow, ReadMcpConfigRequest, ReadMcpConfigResult, RecoverySummary, ScanRequest, ScanSummary, Scenario, Settings, StartupState, TaskInput, ToolState, UrlPreview,
 } from "./types";
 
 /** Normalises whatever the IPC layer throws into the AppError shape the UI renders. */
@@ -93,10 +93,10 @@ export const api = {
   // ATM-GOV-02 P2B: ONE explicit, user-initiated, read-only look at the public CI evidence of ONE run of THIS repository, judged by the ECE
   // verifier in Rust. The only inputs are a commit SHA, a run ID and an attempt; repository, workflow, jobs and policy are fixed natively.
   // It must be called only from an explicit submit handler: never from an effect, a mount, a timer or navigation.
-  assessAtmCheckpoint: (request: AssessAtmCheckpointRequest) => call<CiAssessmentReport>("assess_atm_checkpoint", { request }),
+  assessAtmCheckpoint: (request: AssessAtmCheckpointRequest) => call<AssessedCheckpoint>("assess_atm_checkpoint", { request }),
   // MCP #60 S2-C1b: ONE explicit export of the LAST completed assessment, for exactly the displayed commit, run and attempt, as the one fixed
   // snapshot file for the local MCP server. No path, no report and no time is sent: Rust binds, stamps and writes. Click handler only.
-  exportAtmCheckpointSnapshot: (request: AssessAtmCheckpointRequest) => call<ExportCheckpointResult>("export_atm_checkpoint_snapshot", { request }),
+  exportAtmCheckpointSnapshot: (request: ExportCheckpointRequest) => call<ExportCheckpointResult>("export_atm_checkpoint_snapshot", { request }),
 };
 
 /** Best effort: reporting an error must never throw a second one. */

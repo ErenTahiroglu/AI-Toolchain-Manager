@@ -60,7 +60,8 @@ first start; on macOS the start-up code creates the data folder.
 ### 3.1 Backend state
 
 `AppState` gains one field `ci_export: mcp_export::ExportService { last: Arc<Mutex<Option<LastAssessment>>>, anchor: Option<PathBuf> }`.
-`LastAssessment { request: CiEvidenceRequest, report: CiEvidenceReport, completed_at_unix: i64 }`. The anchor is resolved once in
+`LastAssessment { id: String, request: CiEvidenceRequest, report: CiEvidenceReport, completed_at_unix: i64 }`. `id` is an opaque
+assessment id (RT-01): a new random UUIDv4 in "simple" form (32 lowercase hex characters) for every completed assessment. The anchor is resolved once in
 `setup` by `resolve_evidence_anchor` (section 2); no command argument can name it.
 
 Serialization rule (review finding R1): assessment and export share ONE single-flight token, `AppState::ci_assess_in_flight`
@@ -71,17 +72,23 @@ returns `CI_EXPORT_BUSY`.
 * INSIDE the blocking work, before the token is released, a `Recorder` stores `LastAssessment` with `completed_at_unix = chrono::Utc::now().timestamp()`.
   An older record can therefore never overwrite a newer assessment's state.
 * A task failure (`CI_ASSESS_TASK_FAILED`) leaves the record empty (it was cleared at the start and never written).
-* Nothing is written to disk by the assessment. `assess_atm_checkpoint` keeps its accepted input and return contract.
+* Nothing is written to disk by the assessment. `assess_atm_checkpoint` keeps its accepted input. RT-01 changes its answer to
+  `{ assessmentId, report }` (`mcp_export::AssessedCheckpoint`): the id the `Recorder` stored with exactly that report. The UI shows
+  the report and keeps the id with it; an answer without a well-formed id is shown as "not recognized" and cannot be exported.
 
 ### 3.2 Export command
 
-`export_atm_checkpoint_snapshot(request: { commitSha, runId, runAttempt })` — `deny_unknown_fields`, the same validation as the
-assessment input. No path, no report JSON, no time is accepted from the UI. Checks, in order (first failure ends the call):
+`export_atm_checkpoint_snapshot(request: { assessmentId, commitSha, runId, runAttempt })` (`mcp_export::ExportCheckpointRequest`) —
+`deny_unknown_fields`, the same validation as the assessment input plus the id format. No path, no report JSON, no time is accepted from
+the UI. Checks, in order (first failure ends the call):
 
-1. Input valid (`mcp_export::check_input`), else `CI_EXPORT_INVALID_COMMIT` / `CI_EXPORT_INVALID_RUN_ID` / `CI_EXPORT_INVALID_ATTEMPT`.
+1. Input valid (`mcp_export::check_input`), else `CI_EXPORT_INVALID_ASSESSMENT_ID` / `CI_EXPORT_INVALID_COMMIT` /
+   `CI_EXPORT_INVALID_RUN_ID` / `CI_EXPORT_INVALID_ATTEMPT`.
 2. The shared single-flight token is acquired, else `CI_EXPORT_BUSY`. It is held until step 8 ends.
 3. The record is `Some`, else `CI_EXPORT_NO_RESULT`.
-4. The record's request equals the requested commit, run and attempt exactly, else `CI_EXPORT_SUPERSEDED`.
+4. The record's id equals `assessmentId` AND its request equals the requested commit, run and attempt exactly, else
+   `CI_EXPORT_SUPERSEDED` (RT-01: a newer assessment of the SAME commit, run and attempt has a different id, so its report is never
+   written in the name of the result the page displays).
 5. Backend clock `now` (`chrono::Utc::now`): `0 <= now - completed_at_unix <= 3600`, else `CI_EXPORT_EXPIRED` (also for a clock that moved backwards).
 6. `mcp_snapshot::build(report, completed_at_unix)` — the snapshot time is the assessment completion time, never the export time. A time
    outside 2026..2100 → `CI_EXPORT_INTERNAL`. Steps 3-6 are `ExportService::prepare(request, now)` (pure, testable).
@@ -91,27 +98,41 @@ assessment input. No path, no report JSON, no time is accepted from the UI. Chec
 Every report outcome may be exported, including `NOT_ASSESSED` and provider failures: the person exports the result they see, and it
 replaces any earlier snapshot. An export near the end of the hour produces a snapshot that goes stale soon; the UI shows `validUntil`.
 
-The binding is "the latest completed assessment, for exactly this commit, run and attempt, younger than one hour, with no newer
-assessment running" (enforced by the shared token). The UI shows a result only for its latest submission and clears it on any edit (existing panel rules), and the
-backend clears its record when any new assessment starts, so the exported report is the displayed one. An IPC call is not proof of a
-human; the export is not a human acceptance.
+The binding is "exactly the assessment whose id the page received with the displayed report, if it is still the latest completed one,
+for exactly this commit, run and attempt, younger than one hour, with no newer assessment running" (enforced by the id and the shared
+token). The id is not a secret and not an authentication: it names a result, it does not prove a human. The export is not a human
+acceptance.
 
 ### 3.3 Export result (closed)
 
 Success: `{ schema: "atm.ci-export.v1", outcome: "CREATED" | "REPLACED" | "REPLACED_OLD_KEPT", directoryFlushed: bool, recordedAt, validUntil }`
 (UTC `YYYY-MM-DDTHH:MM:SSZ`, `validUntil = recordedAt + 3600 s`). No path.
 
-Write failures map to closed `AppError` codes with Turkish text and no OS text or path:
+Write failures map to closed `AppError` codes with Turkish text and no OS text or path. RT-03: a failure carries the publication state
+`mcp_snapshot::Publication` (`NotPublished`, `PreviousDisplaced`, `Published`, `Uncertain`). The state decides first; the old codes are
+used only for `NotPublished`, so "the previous record did not change" is never said when it may have changed:
 
-| C1a result | Code | Meaning shown |
-|---|---|---|
-| `Folder`, `FolderNotOwnerOnly` | `CI_EXPORT_FOLDER_REFUSED` | The evidence folder is not usable; nothing written. |
-| `Stage`, `StageMismatch`, `Publish` | `CI_EXPORT_NOT_WRITTEN` | The old snapshot (if any) was not replaced. |
-| `DestinationRefused` | `CI_EXPORT_DESTINATION_REFUSED` | The existing entry is not a plain single-link file; untouched. |
-| `PublishedUnreadable`, `PublishedMismatch` | `CI_EXPORT_PUBLISHED_UNVERIFIED` | The new file WAS put in place but could not be confirmed. No rollback. Do not trust it. |
-| `InvalidInput`, build `TooLarge`/`Serialize`/`TimestampInvalid` | `CI_EXPORT_INTERNAL` | Nothing written. |
+| Publication | C1a result | Code | Meaning shown |
+|---|---|---|---|
+| `Uncertain` | any | `CI_EXPORT_STATE_UNCERTAIN` | A rename happened or may have happened and could not be verified or undone. The final state is not known. |
+| `PreviousDisplaced` | any | `CI_EXPORT_PREVIOUS_DISPLACED` | Windows: the previous record was moved aside, the new file could not be moved in, and moving it back failed. |
+| `Published` | `PublishedUnreadable`, `PublishedMismatch` | `CI_EXPORT_PUBLISHED_UNVERIFIED` | The new file WAS put in place but could not be confirmed. No rollback. Do not trust it. |
+| `NotPublished` | `Folder`, `FolderNotOwnerOnly` | `CI_EXPORT_FOLDER_REFUSED` | The evidence folder is not usable; nothing written. |
+| `NotPublished` | `Stage`, `StageMismatch`, `Publish` | `CI_EXPORT_NOT_WRITTEN` | The old snapshot (if any) was not replaced. |
+| `NotPublished` | `DestinationRefused` | `CI_EXPORT_DESTINATION_REFUSED` | The existing entry is not a plain single-link file; untouched. |
+| `NotPublished` | `InvalidInput`, build `TooLarge`/`Serialize`/`TimestampInvalid` | `CI_EXPORT_INTERNAL` | Nothing written. |
 
-`staging_left_behind = true` adds the fixed sentence that a temporary file may remain in the evidence folder.
+`staging_left_behind = true` adds the fixed sentence that a temporary file may remain in the evidence folder. `displaced_kept = true`
+adds the fixed sentence that the previous record is in the evidence folder under a temporary name and that ATM does not delete it.
+A staging file whose identity was never read, or whose place is uncertain, is never removed by guess; it is reported as left behind.
+
+Replacement (RT-03, "the reserved slot", see the module text of `mcp_snapshot.rs`): macOS exchanges the names atomically
+(`RENAME_SWAP`), verifies both sides and swaps back when either is wrong. Windows moves the checked old file aside through the handle
+whose identity was verified (4a), moves the new file in with the no-clobber rename (4b) and deletes the moved-aside file by identity
+(4c); a failed 4b moves the old file back. LIMIT (Windows): between 4a and 4b a reader can find no file for a moment; the MCP server then
+reports that nothing was exported. A file that another process put at the name is never displaced or deleted. Deterministic tests:
+`mcp_snapshot_tests.rs` `rt03_*` (fault points `post-move-stat`, `move-back`, `remove-displaced`, `Fault::StageStat`, `Fault::ReadBack`,
+and a substitution at `before-rename`).
 
 ### 3.4 UI (Turkish)
 
@@ -120,7 +141,13 @@ the assessment still writes nothing; only the separate export button writes one 
 sentence that the old snapshot remains in the evidence folder under a temporary name.
 
 
-The export block appears only under a recognized displayed result and only while no assessment is pending. It states: what is written
+RT-01/2.2: an export that was started is never hidden. Its outcome (pending, success, unrecognized answer, refusal or uncertain state)
+is kept in the panel module's memory, not in browser storage, together with the commit, run and attempt it belongs to, in a separate
+region "Son dışa aktarma sonucu". Edits, a new assessment and leaving and reopening the page do not remove it; when it does not belong to
+the displayed result, the region says so. LIMIT: a WebView reload loses the displayed outcome (the file itself is not changed by that).
+While an export is pending, no new assessment can be submitted, also after the page is reopened.
+
+The export block appears only under a recognized displayed result that carries an assessment id and only while no assessment is pending. It states: what is written
 (one file, the result shown above, with its assessment time), what it replaces (the previous ATM snapshot only), the one-hour validity,
 that the record is unattested (any program of the same user can write that file), and that it is neither a human acceptance nor an
 installation authorization. One button, no automatic export.

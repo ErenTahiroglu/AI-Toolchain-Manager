@@ -4,7 +4,7 @@
 //! The NT entry points are declared here (raw-dylib against `ntdll.dll`) so that the exact flags are visible and reviewed in
 //! one place.
 
-use super::{hook, FsError, Identity, Kind, Stat};
+use super::{hook, FsError, Identity, Kind, MoveFailure, Stat};
 use std::{
     ffi::c_void,
     os::windows::io::{AsRawHandle, FromRawHandle},
@@ -573,6 +573,19 @@ impl DirImp {
     }
 
     /// Returns whether the displaced destination still exists under the source name (never on Windows: a replaced file is gone).
+    /// RT-03: on Windows the rename is ONE `NtSetInformationFile` call on the handle whose identity was checked; when it fails, the
+    /// operating system moved nothing. Every failure is therefore `NotMoved`.
+    pub fn rename_file_tracked(
+        &self,
+        from: &str,
+        to_dir: &DirImp,
+        to: &str,
+        mode: Mode,
+        expect: Option<Identity>,
+    ) -> Result<bool, MoveFailure> {
+        self.rename_file(from, to_dir, to, mode, expect).map_err(MoveFailure::not_moved)
+    }
+
     pub fn rename_file(&self, from: &str, to_dir: &DirImp, to: &str, mode: Mode, expect: Option<Identity>) -> Result<bool, FsError> {
         let h = nt_open(
             self.h,

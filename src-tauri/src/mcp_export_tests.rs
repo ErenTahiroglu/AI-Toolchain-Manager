@@ -4,25 +4,30 @@
 //! that the CI workflow runs explicitly with `ATM_E2E_SNAPSHOT_ANCHOR` set to the runner's own local application folder.
 
 use crate::ece_ci::CiEvidenceRequest;
-use crate::ece_ci_live::AssessAtmCheckpointRequest;
 use crate::managed_fs::{Dir, FsError};
-use crate::mcp_export::{result_of, utc_text, write_error, write_prepared, ExportOutcome, ExportService, RESULT_SCHEMA, VALIDITY_SECONDS};
-use crate::mcp_snapshot::{build, Failure, WriteError, WriteOutcome, Written, SNAPSHOT_DIR, SNAPSHOT_FILE};
+use crate::mcp_export::{
+    result_of, utc_text, valid_assessment_id, write_error, write_prepared, ExportCheckpointRequest, ExportOutcome, ExportService,
+    RESULT_SCHEMA, VALIDITY_SECONDS,
+};
+use crate::mcp_snapshot::{build, Failure, Publication, WriteError, WriteOutcome, Written, SNAPSHOT_DIR, SNAPSHOT_FILE};
 use crate::mcp_snapshot_tests::{failed_extra_job, failed_job, not_assessed_report, passed, provider_failure, request, COMMIT, RUN_ID, T0};
 use std::{fs, path::PathBuf};
 
-fn ask(commit: &str, run_id: u64, run_attempt: u32) -> AssessAtmCheckpointRequest {
-    AssessAtmCheckpointRequest { commit_sha: commit.to_string(), run_id, run_attempt }
+/// A well-formed id that no recorder issued.
+const ID0: &str = "00000000000000000000000000000000";
+
+fn ask(id: &str, commit: &str, run_id: u64, run_attempt: u32) -> ExportCheckpointRequest {
+    ExportCheckpointRequest { assessment_id: id.to_string(), commit_sha: commit.to_string(), run_id, run_attempt }
 }
 
-fn shown() -> AssessAtmCheckpointRequest {
-    ask(COMMIT, RUN_ID, 1)
+fn shown(id: &str) -> ExportCheckpointRequest {
+    ask(id, COMMIT, RUN_ID, 1)
 }
 
-fn service_with_passed_at(t: i64) -> ExportService {
+fn service_with_passed_at(t: i64) -> (ExportService, String) {
     let s = ExportService::new(None);
-    s.recorder().record(request(), passed(), t);
-    s
+    let id = s.recorder().record(request(), passed(), t);
+    (s, id)
 }
 
 fn temp_anchor() -> (tempfile::TempDir, PathBuf) {
@@ -46,60 +51,66 @@ fn listing(dir: &std::path::Path) -> Vec<String> {
 #[test]
 fn without_a_completed_assessment_nothing_is_exported() {
     let s = ExportService::new(None);
-    assert_eq!(s.prepare(&shown(), T0).unwrap_err().code, "CI_EXPORT_NO_RESULT");
+    assert_eq!(s.prepare(&shown(ID0), T0).unwrap_err().code, "CI_EXPORT_NO_RESULT");
 }
 
 #[test]
 fn a_new_assessment_clears_the_record_so_an_old_result_is_never_exported_as_the_new_one() {
-    let s = service_with_passed_at(T0);
-    assert!(s.prepare(&shown(), T0 + 1).is_ok());
+    let (s, id) = service_with_passed_at(T0);
+    assert!(s.prepare(&shown(&id), T0 + 1).is_ok());
     s.begin_assessment();
-    assert_eq!(s.prepare(&shown(), T0 + 1).unwrap_err().code, "CI_EXPORT_NO_RESULT");
+    assert_eq!(s.prepare(&shown(&id), T0 + 1).unwrap_err().code, "CI_EXPORT_NO_RESULT");
 }
 
 #[test]
 fn another_commit_run_or_attempt_is_superseded() {
-    let s = service_with_passed_at(T0);
-    for other in [ask(&"a".repeat(40), RUN_ID, 1), ask(COMMIT, RUN_ID + 1, 1), ask(COMMIT, RUN_ID, 2)] {
+    let (s, id) = service_with_passed_at(T0);
+    for other in [ask(&id, &"a".repeat(40), RUN_ID, 1), ask(&id, COMMIT, RUN_ID + 1, 1), ask(&id, COMMIT, RUN_ID, 2)] {
         assert_eq!(s.prepare(&other, T0 + 1).unwrap_err().code, "CI_EXPORT_SUPERSEDED");
     }
 }
 
 #[test]
 fn a_later_record_replaces_the_earlier_one() {
-    let s = service_with_passed_at(T0);
+    let (s, id) = service_with_passed_at(T0);
     let later = CiEvidenceRequest::new(COMMIT, RUN_ID, 2).unwrap();
-    s.recorder().record(later, failed_job(), T0 + 10);
-    assert_eq!(s.prepare(&shown(), T0 + 20).unwrap_err().code, "CI_EXPORT_SUPERSEDED");
-    assert!(s.prepare(&ask(COMMIT, RUN_ID, 2), T0 + 20).is_ok());
+    let later_id = s.recorder().record(later, failed_job(), T0 + 10);
+    assert_eq!(s.prepare(&shown(&id), T0 + 20).unwrap_err().code, "CI_EXPORT_SUPERSEDED");
+    assert_eq!(s.prepare(&ask(&id, COMMIT, RUN_ID, 2), T0 + 20).unwrap_err().code, "CI_EXPORT_SUPERSEDED", "old id, new tuple");
+    assert!(s.prepare(&ask(&later_id, COMMIT, RUN_ID, 2), T0 + 20).is_ok());
 }
 
 #[test]
 fn invalid_input_is_refused_with_export_codes_before_anything_else() {
     let s = ExportService::new(None); // no record: an invalid input must still be reported as invalid input first
-    assert_eq!(s.prepare(&ask("ABC", RUN_ID, 1), T0).unwrap_err().code, "CI_EXPORT_INVALID_COMMIT");
-    assert_eq!(s.prepare(&ask(COMMIT, 0, 1), T0).unwrap_err().code, "CI_EXPORT_INVALID_RUN_ID");
-    assert_eq!(s.prepare(&ask(COMMIT, 9_007_199_254_740_992, 1), T0).unwrap_err().code, "CI_EXPORT_INVALID_RUN_ID");
-    assert_eq!(s.prepare(&ask(COMMIT, RUN_ID, 0), T0).unwrap_err().code, "CI_EXPORT_INVALID_ATTEMPT");
-    assert_eq!(s.prepare(&ask(COMMIT, RUN_ID, 1001), T0).unwrap_err().code, "CI_EXPORT_INVALID_ATTEMPT");
-    assert_eq!(crate::mcp_export::check_input(&ask("ABC", RUN_ID, 1)).unwrap_err().code, "CI_EXPORT_INVALID_COMMIT");
-    assert!(crate::mcp_export::check_input(&shown()).is_ok());
+    assert_eq!(s.prepare(&ask(ID0, "ABC", RUN_ID, 1), T0).unwrap_err().code, "CI_EXPORT_INVALID_COMMIT");
+    assert_eq!(s.prepare(&ask(ID0, COMMIT, 0, 1), T0).unwrap_err().code, "CI_EXPORT_INVALID_RUN_ID");
+    assert_eq!(s.prepare(&ask(ID0, COMMIT, 9_007_199_254_740_992, 1), T0).unwrap_err().code, "CI_EXPORT_INVALID_RUN_ID");
+    assert_eq!(s.prepare(&ask(ID0, COMMIT, RUN_ID, 0), T0).unwrap_err().code, "CI_EXPORT_INVALID_ATTEMPT");
+    assert_eq!(s.prepare(&ask(ID0, COMMIT, RUN_ID, 1001), T0).unwrap_err().code, "CI_EXPORT_INVALID_ATTEMPT");
+    let bads =
+        [String::new(), "0".to_string(), "0".repeat(31), "0".repeat(33), "A".repeat(32), "g".repeat(32), format!("{}\n", "0".repeat(31))];
+    for bad in bads {
+        assert_eq!(s.prepare(&shown(&bad), T0).unwrap_err().code, "CI_EXPORT_INVALID_ASSESSMENT_ID", "{bad:?}");
+    }
+    assert_eq!(crate::mcp_export::check_input(&ask(ID0, "ABC", RUN_ID, 1)).unwrap_err().code, "CI_EXPORT_INVALID_COMMIT");
+    assert!(crate::mcp_export::check_input(&shown(ID0)).is_ok());
 }
 
 #[test]
 fn the_validity_window_is_one_hour_from_assessment_completion_and_a_backwards_clock_is_refused() {
-    let s = service_with_passed_at(T0);
-    assert!(s.prepare(&shown(), T0).is_ok());
-    assert!(s.prepare(&shown(), T0 + VALIDITY_SECONDS).is_ok());
-    assert_eq!(s.prepare(&shown(), T0 + VALIDITY_SECONDS + 1).unwrap_err().code, "CI_EXPORT_EXPIRED");
-    assert_eq!(s.prepare(&shown(), T0 - 1).unwrap_err().code, "CI_EXPORT_EXPIRED");
-    assert_eq!(s.prepare(&shown(), i64::MIN).unwrap_err().code, "CI_EXPORT_EXPIRED");
+    let (s, id) = service_with_passed_at(T0);
+    assert!(s.prepare(&shown(&id), T0).is_ok());
+    assert!(s.prepare(&shown(&id), T0 + VALIDITY_SECONDS).is_ok());
+    assert_eq!(s.prepare(&shown(&id), T0 + VALIDITY_SECONDS + 1).unwrap_err().code, "CI_EXPORT_EXPIRED");
+    assert_eq!(s.prepare(&shown(&id), T0 - 1).unwrap_err().code, "CI_EXPORT_EXPIRED");
+    assert_eq!(s.prepare(&shown(&id), i64::MIN).unwrap_err().code, "CI_EXPORT_EXPIRED");
 }
 
 #[test]
 fn the_snapshot_time_is_the_assessment_completion_time_not_the_export_time() {
-    let s = service_with_passed_at(T0);
-    let p = s.prepare(&shown(), T0 + 1800).unwrap();
+    let (s, id) = service_with_passed_at(T0);
+    let p = s.prepare(&shown(&id), T0 + 1800).unwrap();
     assert_eq!(p.recorded_at_unix, T0);
     assert_eq!(p.bytes, build(&passed(), T0).unwrap());
     let v: serde_json::Value = serde_json::from_slice(&p.bytes).unwrap();
@@ -110,23 +121,23 @@ fn the_snapshot_time_is_the_assessment_completion_time_not_the_export_time() {
 fn every_report_class_is_exported_with_its_own_values() {
     for report in [passed(), failed_extra_job(), failed_job(), not_assessed_report(), provider_failure(None)] {
         let s = ExportService::new(None);
-        s.recorder().record(request(), report.clone(), T0);
-        assert_eq!(s.prepare(&shown(), T0 + 5).unwrap().bytes, build(&report, T0).unwrap());
+        let id = s.recorder().record(request(), report.clone(), T0);
+        assert_eq!(s.prepare(&shown(&id), T0 + 5).unwrap().bytes, build(&report, T0).unwrap());
     }
 }
 
 #[test]
 fn a_completion_time_before_2026_cannot_be_exported() {
-    let s = service_with_passed_at(1_700_000_000);
-    assert_eq!(s.prepare(&shown(), 1_700_000_010).unwrap_err().code, "CI_EXPORT_INTERNAL");
+    let (s, id) = service_with_passed_at(1_700_000_000);
+    assert_eq!(s.prepare(&shown(&id), 1_700_000_010).unwrap_err().code, "CI_EXPORT_INTERNAL");
 }
 
 #[test]
 fn recording_and_preparing_write_nothing() {
     let (_tmp, base) = temp_anchor();
     let s = ExportService::new(Some(base.clone()));
-    s.recorder().record(request(), passed(), T0);
-    s.prepare(&shown(), T0 + 1).unwrap();
+    let id = s.recorder().record(request(), passed(), T0);
+    s.prepare(&shown(&id), T0 + 1).unwrap();
     assert!(listing(&base).is_empty(), "no automatic disk write");
 }
 
@@ -138,8 +149,8 @@ fn recording_and_preparing_write_nothing() {
 fn the_first_export_creates_the_snapshot_and_the_second_replaces_it() {
     let (_tmp, base) = temp_anchor();
     let s = ExportService::new(Some(base.clone()));
-    s.recorder().record(request(), passed(), T0);
-    let p = s.prepare(&shown(), T0 + 1).unwrap();
+    let id = s.recorder().record(request(), passed(), T0);
+    let p = s.prepare(&shown(&id), T0 + 1).unwrap();
     let r = write_prepared(s.anchor(), &p).unwrap();
     assert_eq!(r.schema, RESULT_SCHEMA);
     assert_eq!(r.outcome, ExportOutcome::Created);
@@ -148,8 +159,8 @@ fn the_first_export_creates_the_snapshot_and_the_second_replaces_it() {
     let file = base.join(SNAPSHOT_DIR).join(SNAPSHOT_FILE);
     assert_eq!(fs::read(&file).unwrap(), p.bytes);
 
-    s.recorder().record(request(), failed_job(), T0 + 60);
-    let p2 = s.prepare(&shown(), T0 + 61).unwrap();
+    let id = s.recorder().record(request(), failed_job(), T0 + 60);
+    let p2 = s.prepare(&shown(&id), T0 + 61).unwrap();
     let r2 = write_prepared(s.anchor(), &p2).unwrap();
     assert!(matches!(r2.outcome, ExportOutcome::Replaced | ExportOutcome::ReplacedOldKept));
     assert_eq!(fs::read(&file).unwrap(), p2.bytes);
@@ -158,8 +169,8 @@ fn the_first_export_creates_the_snapshot_and_the_second_replaces_it() {
 
 #[test]
 fn no_anchor_or_a_missing_anchor_fails_closed_and_creates_nothing() {
-    let s = service_with_passed_at(T0);
-    let p = s.prepare(&shown(), T0 + 1).unwrap();
+    let (s, id) = service_with_passed_at(T0);
+    let p = s.prepare(&shown(&id), T0 + 1).unwrap();
     assert_eq!(write_prepared(None, &p).unwrap_err().code, "CI_EXPORT_FOLDER_UNAVAILABLE");
     let (_tmp, base) = temp_anchor();
     let missing = base.join("not-there");
@@ -172,8 +183,8 @@ fn no_anchor_or_a_missing_anchor_fails_closed_and_creates_nothing() {
 fn a_destination_that_is_a_folder_is_refused_and_untouched() {
     let (_tmp, base) = temp_anchor();
     let s = ExportService::new(Some(base.clone()));
-    s.recorder().record(request(), passed(), T0);
-    let p = s.prepare(&shown(), T0 + 1).unwrap();
+    let id = s.recorder().record(request(), passed(), T0);
+    let p = s.prepare(&shown(&id), T0 + 1).unwrap();
     write_prepared(s.anchor(), &p).unwrap();
     let file = base.join(SNAPSHOT_DIR).join(SNAPSHOT_FILE);
     fs::remove_file(&file).unwrap();
@@ -199,8 +210,8 @@ fn the_export_anchor_is_opened_without_following_links() {
         println!("NOT_RUN: symbolic link creation is not permitted here; this test made no assertion");
         return;
     }
-    let s = service_with_passed_at(T0);
-    let p = s.prepare(&shown(), T0 + 1).unwrap();
+    let (s, id) = service_with_passed_at(T0);
+    let p = s.prepare(&shown(&id), T0 + 1).unwrap();
     assert_eq!(write_prepared(Some(link.as_path()), &p).unwrap_err().code, "CI_EXPORT_FOLDER_UNAVAILABLE");
     assert!(listing(&real).is_empty(), "nothing written through the link");
     assert!(Dir::open_anchor(&link).is_err());
@@ -224,14 +235,21 @@ fn every_write_failure_maps_to_a_closed_code_without_paths_or_os_text() {
         (WriteError::InvalidInput, "CI_EXPORT_INTERNAL"),
     ];
     for (error, code) in cases {
+        // a published-after failure is never reported with the before-publication codes, and vice versa
+        let publication = if code == "CI_EXPORT_PUBLISHED_UNVERIFIED" { Publication::Published } else { Publication::NotPublished };
         for staging_left_behind in [false, true] {
-            let e = write_error(Failure { error, staging_left_behind });
+            let e = write_error(Failure { error, staging_left_behind, publication, displaced_kept: false });
             assert_eq!(e.code, code);
             assert_eq!(e.message.contains("geçici bir dosya"), staging_left_behind, "{code}");
             assert!(!e.message.contains('\\') && !e.message.contains('/') && !e.message.contains("os error"), "{code}: {}", e.message);
         }
     }
-    let unverified = write_error(Failure { error: WriteError::PublishedMismatch, staging_left_behind: false });
+    let unverified = write_error(Failure {
+        error: WriteError::PublishedMismatch,
+        staging_left_behind: false,
+        publication: Publication::Published,
+        displaced_kept: false,
+    });
     assert!(unverified.message.contains("Geri alma yapılmadı"), "never a rollback claim after publication");
 }
 
@@ -255,6 +273,92 @@ fn written_outcomes_map_one_to_one_and_times_are_exact_utc() {
     );
     assert_eq!(utc_text(T0).as_deref(), Some("2026-11-22T12:00:00Z"));
     assert_eq!(utc_text(1_700_000_000), None);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// RT-01: the export names exactly the displayed assessment
+// ---------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn rt01_two_reports_for_the_same_checkpoint_have_different_ids_and_only_the_named_one_is_exported() {
+    let s = ExportService::new(None);
+    // the page displays A (a pass) ...
+    let id_a = s.recorder().record(request(), passed(), T0);
+    // ... then another assessment of the SAME commit, run and attempt completes with B (a provider failure)
+    let id_b = s.recorder().record(request(), provider_failure(None), T0 + 5);
+    assert_ne!(id_a, id_b);
+    assert!(valid_assessment_id(&id_a) && valid_assessment_id(&id_b));
+    // exporting what the page shows (A) is refused: B is never written in A's name
+    assert_eq!(s.prepare(&shown(&id_a), T0 + 6).unwrap_err().code, "CI_EXPORT_SUPERSEDED");
+    // only B's own id exports B, with B's bytes
+    assert_eq!(s.prepare(&shown(&id_b), T0 + 6).unwrap().bytes, build(&provider_failure(None), T0 + 5).unwrap());
+    // a new assessment clears the record: even the latest id is then refused
+    s.begin_assessment();
+    assert_eq!(s.prepare(&shown(&id_b), T0 + 7).unwrap_err().code, "CI_EXPORT_NO_RESULT");
+}
+
+#[test]
+fn rt01_ids_are_opaque_and_unique_and_an_unknown_well_formed_id_is_superseded() {
+    let s = ExportService::new(None);
+    let ids: std::collections::HashSet<String> = (0..64).map(|i| s.recorder().record(request(), passed(), T0 + i)).collect();
+    assert_eq!(ids.len(), 64);
+    assert!(ids.iter().all(|id| valid_assessment_id(id)));
+    assert_eq!(s.prepare(&shown(ID0), T0 + 64).unwrap_err().code, "CI_EXPORT_SUPERSEDED");
+}
+
+#[test]
+fn rt01_the_export_request_is_closed_and_carries_no_report() {
+    let ok = format!(r#"{{"assessmentId":"{ID0}","commitSha":"{COMMIT}","runId":{RUN_ID},"runAttempt":1}}"#);
+    assert!(serde_json::from_str::<ExportCheckpointRequest>(&ok).is_ok());
+    let with_report = format!(r#"{{"assessmentId":"{ID0}","commitSha":"{COMMIT}","runId":{RUN_ID},"runAttempt":1,"report":{{}}}}"#);
+    assert!(serde_json::from_str::<ExportCheckpointRequest>(&with_report).is_err(), "a report from the WebView is refused");
+    let without_id = format!(r#"{{"commitSha":"{COMMIT}","runId":{RUN_ID},"runAttempt":1}}"#);
+    assert!(serde_json::from_str::<ExportCheckpointRequest>(&without_id).is_err(), "the id is required");
+}
+
+#[test]
+fn rt01_the_assessment_answer_carries_the_id_with_the_report() {
+    let commands = include_str!("commands.rs");
+    let assess = commands
+        .split("pub async fn assess_atm_checkpoint")
+        .nth(1)
+        .unwrap()
+        .split("pub async fn export_atm_checkpoint_snapshot")
+        .next()
+        .unwrap();
+    assert!(assess.contains("AppResult<crate::mcp_export::AssessedCheckpoint>"));
+    assert!(assess.contains("let assessment_id = recorder.record("));
+    let export = commands.split("pub async fn export_atm_checkpoint_snapshot").nth(1).unwrap();
+    assert!(export.contains("request: crate::mcp_export::ExportCheckpointRequest"));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// RT-03: the message never says "unchanged" when the slot may have changed
+// ---------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn rt03_uncertain_and_displaced_states_have_their_own_codes() {
+    let f = |error, publication, displaced_kept, staging_left_behind| {
+        write_error(Failure { error, staging_left_behind, publication, displaced_kept })
+    };
+    for error in [WriteError::Publish(FsError::Io), WriteError::Publish(FsError::Changed), WriteError::Stage(FsError::Io)] {
+        let e = f(error, Publication::Uncertain, false, true);
+        assert_eq!(e.code, "CI_EXPORT_STATE_UNCERTAIN");
+        assert!(!e.message.contains("değiştirilmedi") && !e.message.contains("hiçbir şey yazılmadı"), "{}", e.message);
+        assert!(e.message.contains("geçici bir dosya"));
+    }
+    let d = f(WriteError::Publish(FsError::Exists), Publication::PreviousDisplaced, true, false);
+    assert_eq!(d.code, "CI_EXPORT_PREVIOUS_DISPLACED");
+    assert!(d.message.contains("Önceki kayıt kanıt klasöründe geçici bir adla duruyor"));
+    assert!(!d.message.contains("değiştirilmedi"));
+    // a read-back failure after a replacement that kept the displaced old file keeps that warning
+    let r = f(WriteError::PublishedUnreadable(FsError::Io), Publication::Published, true, false);
+    assert_eq!(r.code, "CI_EXPORT_PUBLISHED_UNVERIFIED");
+    assert!(r.message.contains("Önceki kayıt kanıt klasöründe geçici bir adla duruyor"));
+    // only NotPublished may say that the previous record did not change
+    let n = f(WriteError::Publish(FsError::Exists), Publication::NotPublished, false, false);
+    assert_eq!(n.code, "CI_EXPORT_NOT_WRITTEN");
+    assert!(n.message.contains("değiştirilmedi"));
 }
 
 #[test]
@@ -286,8 +390,8 @@ fn e2e_export_writes_the_snapshot_for_the_mcp_reader() {
     let anchor = PathBuf::from(std::env::var_os("ATM_E2E_SNAPSHOT_ANCHOR").expect("ATM_E2E_SNAPSHOT_ANCHOR must be set for this step"));
     let now = chrono::Utc::now().timestamp();
     let s = ExportService::new(Some(anchor));
-    s.recorder().record(request(), passed(), now);
-    let p = s.prepare(&shown(), now).unwrap();
+    let id = s.recorder().record(request(), passed(), now);
+    let p = s.prepare(&shown(&id), now).unwrap();
     let r = write_prepared(s.anchor(), &p).expect("export into the runner's local application folder");
     println!(
         "E2E_EXPORT outcome={:?} recordedAt={} commit={COMMIT} run={RUN_ID} attempt=1 bytes={}",
