@@ -58,13 +58,108 @@ fn t22c_no_forbidden_apis_in_the_package_source() {
         "rusqlite",
         "tauri",
     ];
+    // S2-C2: the ONE reader file may use the read-side file API, environment, OS extensions and FFI; every other token stays forbidden
+    // there too, and `reader_file_is_read_only_and_every_unsafe_has_a_safety_comment` pins what it may do.
+    let reader_exempt = ["std::fs", "std::env::", "std::os::", "File::", "OpenOptions", "unsafe"];
     for (name, src) in sources() {
         let c = code(&src).replace("std::process::exit", "EXIT_ONLY");
         for f in forbidden {
+            if name == "snapshot_reader.rs" && reader_exempt.contains(&f) {
+                continue;
+            }
             assert!(!c.contains(f), "{name} contains forbidden API {f:?}");
         }
         assert!(!c.contains("std::process"), "{name} uses std::process beyond exit");
     }
+}
+
+/// S2-C2: only `snapshot_reader.rs` may touch the file system, and only to read one fixed file.
+#[test]
+fn reader_file_is_read_only_and_every_unsafe_has_a_safety_comment() {
+    let files = sources();
+    for (name, src) in &files {
+        if name != "snapshot_reader.rs" {
+            let c = code(src);
+            for token in ["std::fs", "std::env::", "std::os::", "OpenOptions", "unsafe", "extern \"", "#[link"] {
+                assert!(!c.contains(token), "{name} contains {token:?}; only snapshot_reader.rs may");
+            }
+        }
+    }
+    let reader = &files.iter().find(|(n, _)| n == "snapshot_reader.rs").expect("reader exists").1;
+    let c = code(reader);
+    for token in [
+        ".write(",
+        "write_all",
+        ".create(",
+        "create_new",
+        "rename",
+        "remove_",
+        "set_permissions",
+        "set_len",
+        "truncate",
+        ".append(",
+        "read_dir",
+        "hard_link",
+        "::symlink(",
+        "symlink_dir(",
+        "symlink_file(",
+        "fs::copy",
+        "fs::write",
+        "set_var",
+        "Command",
+        "spawn",
+        "std::net",
+        "CreateFile",
+        "DeleteFile",
+        "MoveFile",
+        "SetFile",
+        "RegOpen",
+        "fork",
+        "exec",
+    ] {
+        assert!(!c.contains(token), "snapshot_reader.rs contains {token:?}");
+    }
+    // exactly one environment read: HOME, macOS only
+    assert_eq!(c.matches("std::env::").count(), 1, "one environment access");
+    assert_eq!(c.matches("std::env::var_os(\"HOME\")").count(), 1, "the only environment variable is HOME");
+    // every unsafe block has a SAFETY comment on one of the two lines above it
+    let lines: Vec<&str> = reader.lines().collect();
+    let mut blocks = 0;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("//") || !line.contains("unsafe") {
+            continue;
+        }
+        blocks += 1;
+        let above = &lines[i.saturating_sub(2)..i];
+        assert!(above.iter().any(|l| l.contains("SAFETY:")), "unsafe without SAFETY comment at line {}", i + 1);
+    }
+    assert!(blocks >= 10, "the FFI calls are all inside unsafe blocks ({blocks})");
+    // the FFI surface is exactly the reviewed list
+    for decl in [
+        "fn SHGetKnownFolderPath(",
+        "fn CoTaskMemFree(",
+        "fn GetFileInformationByHandle(",
+        "fn GetFinalPathNameByHandleW(",
+        "fn LocalFree(",
+        "fn GetSecurityInfo(",
+        "fn ConvertSecurityDescriptorToStringSecurityDescriptorW(",
+        "fn geteuid(",
+        "fn fcntl(",
+    ] {
+        assert_eq!(c.matches(decl).count(), 1, "FFI declaration {decl}");
+    }
+    let declared = c
+        .matches(
+            "
+        fn ",
+        )
+        .count()
+        - c.matches(
+            "
+        fn drop(",
+        )
+        .count();
+    assert_eq!(declared, 9, "no other foreign function is declared");
 }
 
 #[test]

@@ -311,6 +311,21 @@ fn status_build_target_requires_windows_x64_msvc() {
 }
 
 #[test]
+fn status_v2_states_the_one_file_read_and_nothing_else() {
+    let s = run(tools::T_STATUS, json!({})).unwrap();
+    assert_eq!(s["schema"], "atm.mcp.runtime_status.v2");
+    let c = &s["capabilities"];
+    assert_eq!(c["tools"], 5);
+    assert_eq!(c["fileRead"], "ONE_FIXED_SNAPSHOT_FILE_READ_ONLY");
+    assert_eq!(c["fileWrite"], "NONE_BY_DESIGN");
+    assert_eq!(c["network"], "NONE_BY_DESIGN");
+    assert_eq!(c["childProcesses"], "NONE_BY_DESIGN");
+    assert_eq!(c["environmentRead"], "HOME_ON_MACOS_ONLY");
+    assert_eq!(c["eceCheckpoint"], "DESKTOP_EXPORTED_SNAPSHOT_UNATTESTED");
+    assert!(tools::dispatch("atm_runtime_status_v1", &Map::new()).is_none(), "v1 status is retired (D-C2-01)");
+}
+
+#[test]
 fn status_reports_no_machine_specific_value() {
     let s = run(tools::T_STATUS, json!({})).unwrap().to_string();
     for needle in ["\\\\", "C:", "/home", "/Users", "USERNAME", "localhost", "127.0.0.1", "pid"] {
@@ -322,7 +337,7 @@ fn status_reports_no_machine_specific_value() {
 #[test]
 fn tool_definitions_are_closed_and_strict() {
     let defs = tools::definitions();
-    assert_eq!(defs.len(), 4);
+    assert_eq!(defs.len(), 5);
     for (name, _, input, output) in &defs {
         assert!(tools::TOOL_NAMES.contains(name));
         assert_eq!(input["type"], "object");
@@ -403,6 +418,21 @@ fn pattern_ok(pat: &str, s: &str) -> bool {
         tools::PAT_SPDX => {
             (1..=64).contains(&b.len())
                 && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'+' | b'-' | b' ' | b'(' | b')'))
+        }
+        tools::PAT_CODE => {
+            (1..=64).contains(&b.len())
+                && b[0].is_ascii_uppercase()
+                && b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+        }
+        tools::PAT_UTC => {
+            b.len() == 20
+                && b.iter().enumerate().all(|(i, c)| match i {
+                    4 | 7 => *c == b'-',
+                    10 => *c == b'T',
+                    13 | 16 => *c == b':',
+                    19 => *c == b'Z',
+                    _ => c.is_ascii_digit(),
+                })
         }
         other => panic!("validator does not implement pattern {other}"),
     }
@@ -547,7 +577,103 @@ fn real_outputs() -> Vec<(&'static str, Value)> {
     for e in &cat.entries {
         out.push((tools::T_GET, run(tools::T_GET, json!({"id": e.id})).unwrap()));
     }
+    out.extend(v2_outputs().into_iter().map(|v| (tools::T_CHECKPOINT_V2, v)));
     out
+}
+
+/// S2-C2: v2 outputs for every reader reason, the clock reason, C0 refusals and reported reports (passing, policy failure with blocking,
+/// provider failure with and without a kind, not assessed). Synthetic bytes; nothing here is an ECE verification.
+fn v2_outputs() -> Vec<Value> {
+    use atm_mcp::snapshot::{REPORT_SCHEMA_VERSION, SNAPSHOT_SCHEMA, SOURCE_LABEL};
+    use atm_mcp::snapshot_reader::{ReadFailure, READ_FAILURES};
+    const RECORDED_UNIX: i64 = 1_795_348_800; // 2026-11-22T12:00:00Z
+    let report = |f: [&str; 6], limitations: &[&str], blocking: &[&str], error: Option<&str>, kind: Option<&str>| {
+        json!({"schemaVersion": REPORT_SCHEMA_VERSION,
+            "provenance": {"eceRevision": tools::ECE_REVISION, "policyId": tools::POLICY_ID, "policyFileSha256": tools::POLICY_FILE_SHA256,
+                "repository": tools::REPOSITORY_FULL_NAME, "repositoryId": tools::REPOSITORY_ID, "workflowPath": tools::WORKFLOW_PATH,
+                "commitSha": SHA, "runId": 7, "runAttempt": 1},
+            "outcome": f[0], "ci": f[1], "availability": f[2], "review": f[3], "authorization": f[4], "freshness": f[5],
+            "limitations": limitations, "blocking": blocking, "error": error, "providerFailure": kind})
+    };
+    let l3 = ["NO_INDEPENDENT_REVIEW", "NO_HUMAN_AUTHORIZATION", "NOT_CURRENT_HEAD_ATTESTATION"];
+    let six = [
+        "NO_INDEPENDENT_REVIEW",
+        "NO_HUMAN_AUTHORIZATION",
+        "NOT_CURRENT_HEAD_ATTESTATION",
+        "STANDALONE_RUN_ASSESSMENT",
+        "COMMIT_SIGNATURE_NOT_VERIFIED",
+        "HOSTED_RUNNERS_ONLY",
+    ];
+    let pending = "AUTHORIZATION_PENDING";
+    let reports = [
+        report(
+            ["ASSESSED_LIMITATIONS", "VERIFIED_PASS", "NOT_PROVIDED", "UNREVIEWED", pending, "HISTORICAL_BASELINE"],
+            &six,
+            &[],
+            None,
+            None,
+        ),
+        report(
+            ["INSUFFICIENT_EVIDENCE", "UNVERIFIED_RUN", "UNREACHABLE", "NOT_EVALUATED", pending, "NOT_EVALUATED"],
+            &l3,
+            &[],
+            Some("PROVIDER_FAILURE"),
+            Some("RATE_LIMITED"),
+        ),
+        report(
+            ["INSUFFICIENT_EVIDENCE", "UNVERIFIED_RUN", "UNREACHABLE", "NOT_EVALUATED", pending, "NOT_EVALUATED"],
+            &l3,
+            &[],
+            Some("PROVIDER_FAILURE"),
+            None,
+        ),
+        report(
+            ["NOT_ASSESSED", "NOT_EVALUATED", "NOT_EVALUATED", "NOT_EVALUATED", pending, "NOT_EVALUATED"],
+            &l3,
+            &[],
+            Some("BINDING_MISMATCH"),
+            None,
+        ),
+    ];
+    let args = json!({"commitSha": SHA, "runId": 7, "runAttempt": 1});
+    let args = args.as_object().unwrap();
+    let mut out = Vec::new();
+    for r in reports {
+        let snap = json!({"schema": SNAPSHOT_SCHEMA, "source": SOURCE_LABEL, "recordedAt": "2026-11-22T12:00:00Z", "report": r});
+        let bytes = serde_json::to_vec(&snap).unwrap();
+        out.push(tools::checkpoint_v2(args, || Ok(bytes.clone()), Some(RECORDED_UNIX + 60)).unwrap());
+        out.push(tools::checkpoint_v2(args, || Ok(bytes), Some(RECORDED_UNIX + 4000)).unwrap());
+        // stale
+    }
+    for f in READ_FAILURES {
+        out.push(tools::checkpoint_v2(args, move || Err::<Vec<u8>, ReadFailure>(f), Some(RECORDED_UNIX)).unwrap());
+    }
+    out.push(tools::checkpoint_v2(args, || Ok(Vec::new()), None).unwrap());
+    out
+}
+
+#[test]
+fn v2_outputs_cover_both_statuses_and_keep_status_reason_and_observation_consistent() {
+    let outs = v2_outputs();
+    let reported = outs.iter().filter(|v| v["snapshotStatus"] == "DESKTOP_REPORTED").count();
+    assert!(reported >= 4, "the provider-failure and not-assessed reports are reported too ({reported})");
+    for v in &outs {
+        let is_reported = v["snapshotStatus"] == "DESKTOP_REPORTED";
+        assert_eq!(v["reason"].is_null(), is_reported, "{v}");
+        assert_eq!(v["observation"].is_object(), is_reported, "{v}");
+        assert_eq!(v["layers"]["machineObservation"] == "DESKTOP_REPORTED_UNATTESTED", is_reported, "{v}");
+        assert_eq!(v["layers"]["humanDecision"], "NOT_RECORDED");
+        // the top level never states a positive trust value; only the copied report may carry ECE values such as VERIFIED_PASS
+        let mut top = v.clone();
+        top["observation"] = Value::Null;
+        let mut strings = Vec::new();
+        walk(&top, &mut strings);
+        for s in strings {
+            for token in ["ACCEPTED", "INSTALLED", "VERIFIED", "REVIEWED", "AUTHORIZED", "PASS", "PASSED", "SAFE", "TRUSTED", "APPROVED"] {
+                assert!(!s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == token), "positive token {token} in {s}");
+            }
+        }
+    }
 }
 
 #[test]

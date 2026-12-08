@@ -112,6 +112,10 @@ jobs:
           cargo test --locked --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/mcp-tests.log"
           tr -d '\r' < "$RUNNER_TEMP/mcp-tests.log" | grep -E '^test result:' | awk '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "MCP_SUITE_TOTAL binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", n, p, f, i, x}'
           tr -d '\r' < "$RUNNER_TEMP/mcp-tests.log" | grep -E ' \.\.\. ignored' || echo "no ignored atm-mcp test"
+          # S2-C2 reader evidence with visible output: a NOT_RUN marker (missing link privilege) is not a pass.
+          cargo test --locked --target "$TARGET" --test reader --test known_folder_env -- --show-output 2>&1 | tee "$RUNNER_TEMP/mcp-reader.log"
+          tr -d '\r' < "$RUNNER_TEMP/mcp-reader.log" | grep -E 'KNOWN_FOLDER_ENV' || echo "KNOWN_FOLDER_ENV not applicable on this OS"
+          if tr -d '\r' < "$RUNNER_TEMP/mcp-reader.log" | grep -q 'NOT_RUN'; then tr -d '\r' < "$RUNNER_TEMP/mcp-reader.log" | grep 'NOT_RUN'; echo "NOT_RUN markers present: not a pass"; exit 1; fi
 
       - name: src-tauri strict Clippy (all targets, deny warnings)
         working-directory: src-tauri
@@ -124,6 +128,22 @@ jobs:
           tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -E '^test result:' | awk '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "DESKTOP_SUITE_TOTAL binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", n, p, f, i, x}'
           tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -E ' \.\.\. ignored' || echo "no ignored desktop test"
           if tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -q 'NOT_RUN'; then tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -B2 'NOT_RUN'; echo "NOT_RUN markers present: not a pass"; exit 1; fi
+
+      - name: End-to-end desktop export then MCP v2 read (this runner's own application folder)
+        run: |
+          # The ephemeral runner never ran the desktop app, so its application folder does not exist yet: create it like WebView2 would.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            APP_UNIX="$(cygpath -u "$LOCALAPPDATA")/com.erentahiroglu.aitoolchainmanager"
+            mkdir -p "$APP_UNIX"
+            ANCHOR="$(cygpath -w "$APP_UNIX")"
+          else
+            ANCHOR="$HOME/Library/Application Support/com.erentahiroglu.aitoolchainmanager"
+            mkdir -p "$ANCHOR"
+          fi
+          (cd src-tauri && ATM_E2E_SNAPSHOT_ANCHOR="$ANCHOR" cargo test --locked --target "$TARGET" --lib e2e_export_writes_the_snapshot_for_the_mcp_reader -- --ignored --show-output) 2>&1 | tee "$RUNNER_TEMP/e2e-export.log"
+          tr -d '\r' < "$RUNNER_TEMP/e2e-export.log" | grep -E '^E2E_EXPORT outcome=Created ' || { echo "E2E export did not create the snapshot"; exit 1; }
+          (cd atm-mcp && cargo test --locked --target "$TARGET" --test e2e -- --ignored --show-output) 2>&1 | tee "$RUNNER_TEMP/e2e-mcp.log"
+          tr -d '\r' < "$RUNNER_TEMP/e2e-mcp.log" | grep -E '^E2E_MCP snapshotStatus=DESKTOP_REPORTED ' || { echo "the MCP server did not report the exported snapshot"; exit 1; }
 
       - name: Existing Python contract checks
         run: |

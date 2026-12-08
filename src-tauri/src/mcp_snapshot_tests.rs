@@ -933,7 +933,8 @@ fn only_the_explicit_export_module_reaches_the_snapshot_module() {
     assert!(!manifest_file("tauri.conf.json").contains("snapshot"));
     // the start-up code builds the service with the resolved anchor and never writes, assesses or exports
     let setup = lib.split("fn setup").nth(1).unwrap().split("pub fn run").next().unwrap();
-    for needle in ["write_prepared", "prepare(", "begin_assessment", "record(", "export_atm"] {
+    // method-call forms: `health::run_and_record(` in the same function is not the export recorder (CI run 48072253991)
+    for needle in ["write_prepared(", ".prepare(", ".begin_assessment(", ".recorder(", ".record(", "export_atm"] {
         assert!(!setup.contains(needle), "startup reaches {needle}");
     }
 }
@@ -962,4 +963,49 @@ fn the_module_reads_no_clock_environment_network_or_process_and_uses_only_the_ma
         assert!(!production.contains(needle), "mcp_snapshot.rs mentions {needle}");
     }
     assert!(production.contains("managed_fs::"));
+}
+
+// ---- S2-C2 cross-crate fixtures ------------------------------------------------------------------------------------------------------
+/// The bytes the MCP server's C0 validator is tested with (`atm-mcp/tests/c1a_fixtures.rs`) are exactly what this serializer produces.
+/// On any difference the test prints every real output, so the manifest can be re-pinned from the CI log.
+#[test]
+fn c1a_fixtures_equal_the_real_serializer_output() {
+    let manifest: Value = serde_json::from_str(include_str!("../../atm-mcp/tests/fixtures/c1a/MANIFEST.json")).expect("manifest");
+    assert_eq!(manifest["commitSha"], COMMIT);
+    assert_eq!(manifest["runId"], RUN_ID);
+    assert_eq!(manifest["runAttempt"], 1);
+    assert_eq!(manifest["recordedAtUnix"], T0);
+    let mut cases: Vec<(String, CiEvidenceReport)> = vec![
+        ("passed".into(), passed()),
+        ("failed_extra_job".into(), failed_extra_job()),
+        ("failed_job".into(), failed_job()),
+        ("not_assessed".into(), not_assessed_report()),
+        ("provider_failure_no_kind".into(), provider_failure(None)),
+    ];
+    for kind in [
+        ProviderFailureKind::RateLimited,
+        ProviderFailureKind::NetworkUnavailable,
+        ProviderFailureKind::Timeout,
+        ProviderFailureKind::Forbidden,
+        ProviderFailureKind::NotFound,
+        ProviderFailureKind::HttpError,
+        ProviderFailureKind::InvalidResponse,
+        ProviderFailureKind::ResponseTooLarge,
+        ProviderFailureKind::IncompleteResponse,
+    ] {
+        let name = serde_json::to_value(kind).unwrap().as_str().unwrap().to_ascii_lowercase();
+        cases.push((format!("provider_failure_{name}"), provider_failure(Some(kind))));
+    }
+    let pinned = manifest["cases"].as_array().expect("cases");
+    assert_eq!(pinned.len(), cases.len(), "one pinned fixture per case");
+    let mut actual = String::new();
+    let mut differ = Vec::new();
+    for (i, (name, report)) in cases.iter().enumerate() {
+        let text = String::from_utf8(build(report, T0).expect("build")).expect("utf-8");
+        actual.push_str(&format!("FIXTURE {name} {text}\n"));
+        if pinned[i]["name"] != name.as_str() || pinned[i]["bytes"] != text.as_str() {
+            differ.push(name.clone());
+        }
+    }
+    assert!(differ.is_empty(), "fixtures differ for {differ:?}; real serializer output:\n{actual}");
 }

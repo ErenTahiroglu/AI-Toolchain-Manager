@@ -6,6 +6,7 @@ use atm_mcp::snapshot::{
     evaluate_snapshot, Authorization, CheckpointRequest, Ci, MachineCiSummary, Outcome, Reason, Reported, Review, Verdict,
     MAX_SNAPSHOT_BYTES, SNAPSHOT_SCHEMA, SOURCE_LABEL,
 };
+use atm_mcp::snapshot_reader::{ReadFailure, READ_FAILURES};
 use atm_mcp::tools::{self, ECE_REVISION, POLICY_FILE_SHA256, POLICY_ID, REPOSITORY_FULL_NAME, REPOSITORY_ID, WORKFLOW_PATH};
 use serde_json::{json, Value};
 
@@ -930,9 +931,12 @@ fn no_prefix_and_no_single_byte_change_of_a_valid_snapshot_panics_or_is_wrongly_
 }
 
 #[test]
-fn the_v1_checkpoint_tool_and_the_tool_list_are_unchanged() {
-    assert_eq!(tools::TOOL_NAMES, ["atm_catalog_search_v1", "atm_catalog_get_v1", "atm_runtime_status_v1", "atm_checkpoint_summary_v1"]);
-    assert_eq!(tools::definitions().len(), 4);
+fn the_v1_checkpoint_tool_is_unchanged_and_v2_is_added() {
+    assert_eq!(
+        tools::TOOL_NAMES,
+        ["atm_catalog_search_v1", "atm_catalog_get_v1", "atm_runtime_status_v2", "atm_checkpoint_summary_v1", "atm_checkpoint_summary_v2"]
+    );
+    assert_eq!(tools::definitions().len(), 5);
     let args = json!({"commitSha": SHA, "runId": 5, "runAttempt": 1});
     let map = args.as_object().expect("object");
     match tools::dispatch(tools::T_CHECKPOINT, map) {
@@ -942,5 +946,118 @@ fn the_v1_checkpoint_tool_and_the_tool_list_are_unchanged() {
             assert_eq!(v["error"], "LIVE_VERIFICATION_NOT_AVAILABLE_IN_MCP_V1");
         }
         _ => panic!("the v1 checkpoint tool changed"),
+    }
+}
+
+// ---- S2-C2: atm_checkpoint_summary_v2 on the unchanged C0 core ------------------------------------------------------------------------
+
+fn v2_args(sha: &str, run: u64, attempt: u64) -> serde_json::Map<String, Value> {
+    json!({"commitSha": sha, "runId": run, "runAttempt": attempt}).as_object().cloned().expect("object")
+}
+
+fn v2(bytes: Result<Vec<u8>, ReadFailure>, now: Option<i64>) -> Value {
+    tools::checkpoint_v2(&v2_args(SHA, RUN, 1), move || bytes, now).expect("v2 result")
+}
+
+fn not_assessed_with(v: &Value, want: &str) {
+    assert_eq!(v["schema"], "atm.mcp.checkpoint_summary.v2");
+    assert_eq!(v["snapshotStatus"], "NOT_ASSESSED", "{v}");
+    assert_eq!(v["reason"], want, "{v}");
+    assert!(v["observation"].is_null());
+    assert_eq!(v["layers"], json!({"sourceDeclaration": "PRESENT", "machineObservation": "NOT_OBSERVED", "humanDecision": "NOT_RECORDED"}));
+    assert_eq!(v["limitations"], json!(tools::V2_LIMITATIONS));
+    assert_eq!(v["humanPath"], "ATM_DESKTOP_ASSESS_THEN_EXPORT");
+}
+
+#[test]
+fn v2_reports_every_valid_case_with_the_report_copied_unchanged() {
+    for case in valid_cases() {
+        let snap = snapshot(case.report.clone());
+        let v = v2(Ok(bytes(&snap)), Some(NOW));
+        assert_eq!(v["snapshotStatus"], "DESKTOP_REPORTED", "{}: {v}", case.name);
+        assert!(v["reason"].is_null());
+        let o = &v["observation"];
+        assert_eq!(o["report"], case.report, "{}: the report is copied unchanged", case.name);
+        assert_eq!(o["source"], SOURCE_LABEL);
+        assert_eq!(o["recordedAt"], RECORDED);
+        assert_eq!(o["ageSeconds"], 5);
+        let summary = if case.summary == MachineCiSummary::ReportedPass { "REPORTED_PASS" } else { "NOT_REPORTED_PASS" };
+        assert_eq!(o["machineCiSummary"], summary, "{}", case.name);
+        assert_eq!(v["layers"]["machineObservation"], SOURCE_LABEL);
+        assert_eq!(v["layers"]["humanDecision"], "NOT_RECORDED");
+        assert_eq!(v["limitations"], json!(tools::V2_LIMITATIONS));
+        assert_eq!(v["binding"]["commitSha"], SHA);
+        let size = serde_json::to_vec(&v).unwrap().len();
+        assert!(size <= tools::CAP_CHECKPOINT_V2, "{}: {size} bytes", case.name);
+    }
+}
+
+#[test]
+fn v2_maps_every_reader_failure_to_its_closed_reason() {
+    for f in READ_FAILURES {
+        let v = v2(Err(f), Some(NOW));
+        not_assessed_with(&v, f.as_str());
+    }
+    // a missing file is C0's NO_SNAPSHOT
+    not_assessed_with(&v2(Err(ReadFailure::Missing), Some(NOW)), "NO_SNAPSHOT");
+}
+
+#[test]
+fn v2_passes_c0_refusals_through() {
+    not_assessed_with(&v2(Ok(bytes(&base())), Some(RECORDED_UNIX + 3601)), "SNAPSHOT_STALE");
+    not_assessed_with(&v2(Ok(bytes(&base())), Some(RECORDED_UNIX - 1)), "SNAPSHOT_FUTURE");
+    not_assessed_with(&v2(Ok(b"not json".to_vec()), Some(NOW)), "SNAPSHOT_NOT_JSON");
+    let other = tools::checkpoint_v2(&v2_args(OTHER_SHA, RUN, 1), || Ok(bytes(&base())), Some(NOW)).unwrap();
+    not_assessed_with(&other, "SNAPSHOT_REQUEST_MISMATCH");
+    assert_eq!(other["binding"]["commitSha"], OTHER_SHA);
+}
+
+#[test]
+fn v2_without_a_clock_or_with_bad_arguments_never_reads() {
+    let v = tools::checkpoint_v2(&v2_args(SHA, RUN, 1), || panic!("the reader must not run without a clock"), None).unwrap();
+    not_assessed_with(&v, "CLOCK_UNAVAILABLE");
+    for bad in [json!({"commitSha": "x", "runId": 1, "runAttempt": 1}), json!({"commitSha": SHA, "runId": 0, "runAttempt": 1}), json!({})] {
+        let r = tools::checkpoint_v2(bad.as_object().unwrap(), || panic!("the reader must not run for invalid arguments"), Some(NOW));
+        assert_eq!(r.unwrap_err().code, "ATM_INPUT_INVALID");
+    }
+}
+
+#[test]
+fn v2_reason_list_is_closed_and_complete() {
+    let c0 = [
+        Reason::NoSnapshot,
+        Reason::TooLarge,
+        Reason::NotJson,
+        Reason::DuplicateKey,
+        Reason::ShapeInvalid,
+        Reason::SchemaUnsupported,
+        Reason::SourceUnsupported,
+        Reason::TargetMismatch,
+        Reason::RequestMismatch,
+        Reason::TimeInvalid,
+        Reason::Future,
+        Reason::Stale,
+        Reason::Inconsistent,
+    ];
+    let mut all: Vec<&str> = c0.iter().map(|r| r.as_str()).collect();
+    all.extend(READ_FAILURES.iter().map(|f| f.as_str()));
+    all.push("CLOCK_UNAVAILABLE");
+    all.sort_unstable();
+    all.dedup();
+    let mut listed: Vec<&str> = tools::V2_REASONS.to_vec();
+    listed.sort_unstable();
+    assert_eq!(all, listed, "V2_REASONS is exactly the reader + clock + C0 reasons");
+}
+
+#[test]
+fn v2_dispatch_on_this_machine_is_closed() {
+    let args = v2_args(SHA, 41, 2);
+    match tools::dispatch(tools::T_CHECKPOINT_V2, &args) {
+        Some(Ok((v, cap))) => {
+            assert_eq!(cap, tools::CAP_CHECKPOINT_V2);
+            assert_eq!(v["snapshotStatus"], "NOT_ASSESSED", "nobody exported this made-up commit: {v}");
+            assert!(tools::V2_REASONS.contains(&v["reason"].as_str().unwrap()));
+        }
+        other => panic!("unexpected {other:?}"),
     }
 }

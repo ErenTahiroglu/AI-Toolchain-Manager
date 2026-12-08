@@ -14,11 +14,12 @@ fn t19_environment_secret_and_working_paths_never_appear_in_output() {
     let mut s = Session::start(&p, &[("ATM_FAKE_TOKEN", SECRET), ("GITHUB_TOKEN", SECRET), ("ANTHROPIC_API_KEY", SECRET)]);
     let mut id = 0;
     let mut calls = vec![
-        ("atm_runtime_status_v1", json!({})),
+        ("atm_runtime_status_v2", json!({})),
         ("atm_catalog_search_v1", json!({"query": "kod"})),
         ("atm_catalog_get_v1", json!({"id": "gitleaks"})),
         ("atm_catalog_get_v1", json!({"id": "nope"})),
         ("atm_checkpoint_summary_v1", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 3, "runAttempt": 1})),
+        ("atm_checkpoint_summary_v2", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 3, "runAttempt": 1})),
     ];
     calls.push(("atm_catalog_search_v1", json!({"query": "../../secret"})));
     for (name, args) in calls {
@@ -31,7 +32,17 @@ fn t19_environment_secret_and_working_paths_never_appear_in_output() {
     assert!(!all.contains(&p.name()), "unique working-directory name leaked");
     let user = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default();
     if user.len() > 3 {
-        assert!(!all.to_lowercase().contains(&user.to_lowercase()), "user name leaked");
+        let (lower, name) = (all.to_lowercase(), user.to_lowercase());
+        // A user name as a path segment never appears.
+        assert!(!lower.contains(&format!("/{name}")) && !lower.contains(&format!("\\{name}")), "user name leaked as a path segment");
+        // The bare name is checked only when it is not an ordinary word of the embedded public catalog: the macOS CI user is "runner",
+        // and the public catalog says "test runner" (first atm-mcp run on macOS, review run 48072253991).
+        let public = std::iter::once(atm_mcp::catalog::SEED_JSON)
+            .chain(atm_mcp::catalog::CANDIDATE_FILES.iter().map(|(_, t)| *t))
+            .any(|t| t.to_lowercase().contains(&name));
+        if !public {
+            assert!(!lower.contains(&name), "user name leaked");
+        }
     }
     for needle in ["C:\\", "C:/", "\\\\", "/home/", "/Users/", "AppData"] {
         assert!(!all.contains(needle), "path fragment {needle:?} leaked");
@@ -114,7 +125,7 @@ fn t21c_repeated_requests_are_all_answered_identically() {
     let mut s = Session::start(&p, &[]);
     let mut first: Option<Value> = None;
     for i in 1..=60 {
-        let r = s.call(modern_call(i, "atm_runtime_status_v1", json!({})), i);
+        let r = s.call(modern_call(i, "atm_runtime_status_v2", json!({})), i);
         let v = structured(&r).clone();
         match &first {
             None => first = Some(v),
@@ -130,7 +141,7 @@ fn t21d_cancellation_notification_is_harmless() {
     // unknown id neither crashes nor produces a second message for the id (weak evidence, stated as such in the README).
     let p = Probe::new();
     let mut s = Session::start(&p, &[]);
-    let r = s.call(modern_call(1, "atm_runtime_status_v1", json!({})), 1);
+    let r = s.call(modern_call(1, "atm_runtime_status_v2", json!({})), 1);
     assert!(r.get("result").is_some());
     for rid in [1, 999] {
         s.send(
@@ -166,10 +177,11 @@ fn t22_server_writes_nothing_under_home_appdata_data_dir_temp_or_cwd() {
     let mut s = Session::start(&p, &[]);
     let _ = s.call(discover(1), 1);
     for (i, (name, args)) in [
-        ("atm_runtime_status_v1", json!({})),
+        ("atm_runtime_status_v2", json!({})),
         ("atm_catalog_search_v1", json!({"query": "tool"})),
         ("atm_catalog_get_v1", json!({"id": "graphify"})),
         ("atm_checkpoint_summary_v1", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 9, "runAttempt": 2})),
+        ("atm_checkpoint_summary_v2", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 9, "runAttempt": 2})),
     ]
     .into_iter()
     .enumerate()
@@ -213,4 +225,41 @@ fn utf8_turkish_query_travels_over_the_pipe_intact_and_is_not_echoed() {
     s.send_bytes(b"\xEF\xBB\xBF{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"0\"}}}}\r");
     assert!(s.recv_id(&json!(4), 10_000).map(|m| m.get("result").is_some()).unwrap_or(false));
     assert!(s.finish().success);
+}
+
+// ---- S2-C2 v2 on the BUILT process ---------------------------------------------------------------------------------------------------
+/// The real process reads the real location of this machine (the probe changes HOME on macOS, so there the answer is NO_SNAPSHOT; on
+/// Windows the known-folder API ignores the environment). Any closed v2 answer is allowed; a commit nobody exported is never reported.
+#[test]
+fn v2_on_the_built_process_gives_a_closed_not_assessed_answer_for_an_unexported_commit() {
+    let p = Probe::new();
+    let mut s = Session::start(&p, &[]);
+    let r = s.call(
+        modern_call(
+            1,
+            "atm_checkpoint_summary_v2",
+            json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 77, "runAttempt": 3}),
+        ),
+        1,
+    );
+    let v = r.pointer("/result/structuredContent").cloned().expect("structured result");
+    assert_eq!(v["schema"], "atm.mcp.checkpoint_summary.v2");
+    assert_eq!(v["snapshotStatus"], "NOT_ASSESSED", "{v}");
+    let reason = v["reason"].as_str().expect("reason");
+    assert!(atm_mcp::tools::V2_REASONS.contains(&reason), "{reason}");
+    assert!(v["observation"].is_null());
+    let f = s.finish();
+    assert!(p.listing().is_empty(), "the server wrote nothing");
+    let all = format!(
+        "{}
+{}",
+        f.stdout_lines.join(
+            "
+"
+        ),
+        f.stderr
+    );
+    for needle in ["C:\\", "/Users/", "AppData", "Application Support", "mcp-evidence", "ece-checkpoint"] {
+        assert!(!all.contains(needle), "path fragment {needle:?} leaked");
+    }
 }

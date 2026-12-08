@@ -37,7 +37,10 @@ fn t02_modern_list_and_call_without_discover() {
     let list = s.call(modern(1, "tools/list", json!({})), 1);
     let tools = list.pointer("/result/tools").and_then(Value::as_array).expect("tools");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names, ["atm_catalog_search_v1", "atm_catalog_get_v1", "atm_runtime_status_v1", "atm_checkpoint_summary_v1"]);
+    assert_eq!(
+        names,
+        ["atm_catalog_search_v1", "atm_catalog_get_v1", "atm_runtime_status_v2", "atm_checkpoint_summary_v1", "atm_checkpoint_summary_v2"]
+    );
     assert_eq!(list.pointer("/result/resultType").and_then(Value::as_str), Some("complete"));
     assert!(list.pointer("/result/ttlMs").is_some() && list.pointer("/result/cacheScope").is_some());
     for t in tools {
@@ -66,8 +69,8 @@ fn legacy_flow(version: &str) {
     let list = s.call(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).to_string(), 2);
     assert_eq!(list.pointer("/result/tools").and_then(Value::as_array).map(Vec::len), Some(4));
     assert!(list.pointer("/result/resultType").is_none(), "legacy peers must not receive resultType (SDK strips it)");
-    let call = s.call(legacy_call(3, "atm_runtime_status_v1", json!({})), 3);
-    assert_eq!(structured(&call)["schema"], "atm.mcp.runtime_status.v1");
+    let call = s.call(legacy_call(3, "atm_runtime_status_v2", json!({})), 3);
+    assert_eq!(structured(&call)["schema"], "atm.mcp.runtime_status.v2");
     assert!(call.pointer("/result/resultType").is_none());
     assert!(s.finish().success);
 }
@@ -123,7 +126,7 @@ fn t07_modern_request_with_missing_or_partial_meta_is_invalid_params() {
     let r = s.call(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).to_string(), 1);
     assert_eq!(error_code(&r), Some(-32602));
     assert!(r.get("result").is_none());
-    let partial = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "atm_runtime_status_v1", "arguments": {},
+    let partial = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "atm_runtime_status_v2", "arguments": {},
         "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}});
     let r = s.call(partial.to_string(), 2);
     assert_eq!(error_code(&r), Some(-32602));
@@ -142,7 +145,7 @@ fn t08a_discover_then_initialize_then_call() {
     let init = s.call(legacy_initialize(2, "2025-06-18"), 2);
     assert_eq!(init.pointer("/result/protocolVersion").and_then(Value::as_str), Some("2025-06-18"));
     s.send(INITIALIZED);
-    let call = s.call(legacy_call(3, "atm_runtime_status_v1", json!({})), 3);
+    let call = s.call(legacy_call(3, "atm_runtime_status_v2", json!({})), 3);
     assert!(call.pointer("/result/resultType").is_none(), "after initialize the session is legacy");
     assert!(s.finish().success);
 }
@@ -157,17 +160,17 @@ fn t08a_discover_then_initialize_then_call() {
 fn t08b_modern_request_then_initialize_then_requests() {
     let p = Probe::new();
     let mut s = Session::start(&p, &[]);
-    let first = s.call(modern_call(1, "atm_runtime_status_v1", json!({})), 1);
+    let first = s.call(modern_call(1, "atm_runtime_status_v2", json!({})), 1);
     assert_eq!(first.pointer("/result/resultType").and_then(Value::as_str), Some("complete"));
     let init = s.call(legacy_initialize(2, "2025-06-18"), 2);
     assert_eq!(init.pointer("/result/protocolVersion").and_then(Value::as_str), Some("2025-06-18"), "{init}");
     assert!(init.get("error").is_none());
     s.send(INITIALIZED);
-    let no_meta = s.call(legacy_call(3, "atm_runtime_status_v1", json!({})), 3);
+    let no_meta = s.call(legacy_call(3, "atm_runtime_status_v2", json!({})), 3);
     assert_eq!(error_code(&no_meta), Some(-32602), "{no_meta}");
     assert!(no_meta.get("result").is_none());
-    let with_meta = s.call(modern_call(4, "atm_runtime_status_v1", json!({})), 4);
-    assert_eq!(structured(&with_meta)["schema"], "atm.mcp.runtime_status.v1");
+    let with_meta = s.call(modern_call(4, "atm_runtime_status_v2", json!({})), 4);
+    assert_eq!(structured(&with_meta)["schema"], "atm.mcp.runtime_status.v2");
     assert!(s.finish().success);
 }
 
@@ -180,9 +183,9 @@ fn t08c_initialize_then_modern_request_with_complete_and_partial_meta() {
     let init = s.call(legacy_initialize(1, "2025-06-18"), 1);
     assert_eq!(init.pointer("/result/protocolVersion").and_then(Value::as_str), Some("2025-06-18"));
     s.send(INITIALIZED);
-    let ok = s.call(modern_call(2, "atm_runtime_status_v1", json!({})), 2);
-    assert_eq!(structured(&ok)["schema"], "atm.mcp.runtime_status.v1", "{ok}");
-    let partial = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "atm_runtime_status_v1", "arguments": {},
+    let ok = s.call(modern_call(2, "atm_runtime_status_v2", json!({})), 2);
+    assert_eq!(structured(&ok)["schema"], "atm.mcp.runtime_status.v2", "{ok}");
+    let partial = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "atm_runtime_status_v2", "arguments": {},
         "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}});
     let r = s.call(partial.to_string(), 3);
     assert_eq!(error_code(&r), Some(-32602), "{r}");

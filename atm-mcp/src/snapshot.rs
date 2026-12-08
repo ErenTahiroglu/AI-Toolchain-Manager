@@ -1,7 +1,8 @@
 //! S2-C0: a pure, fail-closed validator for ONE desktop-reported ECE checkpoint snapshot.
 //!
 //! It takes bytes, a request and a clock value and returns a verdict. It reads no file, no environment variable, no clock and no network,
-//! it registers no tool and it has no wire output. `atm_checkpoint_summary_v1` is unchanged.
+//! and it registers no tool. Since S2-C2 its verdict is the core of `atm_checkpoint_summary_v2` (`tools.rs`), which supplies the bytes
+//! (`snapshot_reader.rs`) and the clock. `atm_checkpoint_summary_v1` is unchanged.
 //!
 //! ORDER OF DEFECTS. The checks run in the order of the `Reason` list. A snapshot with several defects gets the reason of the FIRST check
 //! that fails, and later defects are not reported. Inside the typed parse, serde stops at its first shape error; every such error is
@@ -13,6 +14,9 @@
 //! It is never a cryptographic source proof, an independent acceptance or a human authorization. The validator copies the report; it
 //! never raises any value of it.
 //!
+//! S2-C2 adds `Serialize` to the report types only so that `atm_checkpoint_summary_v2` can copy a validated report unchanged (same
+//! `SCREAMING_SNAKE_CASE` / `camelCase` names as the input). The validation logic is unchanged.
+//!
 //! The value sets and rules below follow `src-tauri/src/ece_ci.rs` (baseline 0fa04d8d): `not_assessed`, `provider_unavailable`,
 //! the provider-failure branch of `project` and the assessed branch of `project`.
 
@@ -20,7 +24,7 @@ use crate::guard::{check_frame, Reject};
 use crate::tools::{
     ECE_REVISION, MAX_RUN_ATTEMPT, MAX_SAFE_RUN_ID, POLICY_FILE_SHA256, POLICY_ID, REPOSITORY_FULL_NAME, REPOSITORY_ID, WORKFLOW_PATH,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const SNAPSHOT_SCHEMA: &str = "atm.ece-checkpoint-snapshot.v1";
@@ -58,7 +62,7 @@ const PROVENANCE_KEYS: [&str; 9] =
 // Closed enums (the value sets of `ece_ci.rs`, copied by hand; a later checkpoint must prove they still match)
 // ---------------------------------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Outcome {
     AssessedLimitations,
@@ -67,7 +71,7 @@ pub enum Outcome {
     NotAssessed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Ci {
     VerifiedPass,
@@ -78,7 +82,7 @@ pub enum Ci {
     NotEvaluated,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Availability {
     NotProvided,
@@ -89,27 +93,27 @@ pub enum Availability {
     NotEvaluated,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Review {
     Unreviewed,
     NotEvaluated,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Authorization {
     AuthorizationPending,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Freshness {
     HistoricalBaseline,
     NotEvaluated,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Limitation {
     NoIndependentReview,
@@ -120,7 +124,7 @@ pub enum Limitation {
     HostedRunnersOnly,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Blocking {
     RepositoryIdentityMismatch,
@@ -135,7 +139,7 @@ pub enum Blocking {
     Unclassified,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorClass {
     PolicyIntegrity,
@@ -151,7 +155,7 @@ pub enum ErrorClass {
     ClientInitFailure,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ProviderFailureKind {
     RateLimited,
@@ -169,7 +173,7 @@ pub enum ProviderFailureKind {
 // The input: one closed object. Unknown keys are refused by serde; missing keys are refused by the exact key-set check below.
 // ---------------------------------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Provenance {
     pub ece_revision: String,
@@ -183,7 +187,7 @@ pub struct Provenance {
     pub run_attempt: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Report {
     pub schema_version: String,
@@ -284,7 +288,8 @@ impl Reason {
 
 /// Mirrors `CiEvidenceReport::machine_ci_verified()` in `ece_ci.rs`: a pass only when the outcome is a limitations outcome, the CI
 /// dimension passed, nothing blocks and there is no error. A policy failure whose `ci` is `VERIFIED_PASS` is `NOT_REPORTED_PASS`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MachineCiSummary {
     ReportedPass,
     NotReportedPass,

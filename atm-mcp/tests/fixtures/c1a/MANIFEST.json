@@ -1,0 +1,80 @@
+{
+ "_note": "Exact bytes of src-tauri mcp_snapshot::build for the desktop test reports at T0. Pinned by src-tauri mcp_snapshot_tests.rs (c1a_fixtures_equal_the_real_serializer_output) and evaluated by atm-mcp tests/c1a_fixtures.rs. Synthetic reports; not an ECE verification.",
+ "commitSha": "dd37b04f730569c3a8ad1b929ee6b80052ef22e2",
+ "runId": 41217731446,
+ "runAttempt": 1,
+ "recordedAtUnix": 1795348800,
+ "evaluateAtUnix": 1795348860,
+ "cases": [
+  {
+   "name": "passed",
+   "machineCiSummary": "REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "failed_extra_job",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "failed_job",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "not_assessed",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "provider_failure_no_kind",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "provider_failure_rate_limited",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "provider_failure_network_unavailable",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "provider_failure_timeout",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "provider_failure_forbidden",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "provider_failure_not_found",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "provider_failure_http_error",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "provider_failure_invalid_response",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "provider_failure_response_too_large",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  },
+  {
+   "name": "provider_failure_incomplete_response",
+   "machineCiSummary": "NOT_REPORTED_PASS",
+   "bytes": "PENDING_FROM_CI"
+  }
+ ]
+}

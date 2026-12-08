@@ -1,0 +1,275 @@
+//! S2-C2 reader tests on real folders. Author fixtures: they run only where cargo runs (CI; local Rust builds are blocked by Smart App
+//! Control on the author machine). A case that needs a privilege the runner lacks prints `NOT_RUN <case>` and returns; the CI log is the record.
+//! Not covered deterministically: a file swapped between the reads (`SNAPSHOT_CHANGED_DURING_READ`) — that needs a race hook the read-only
+//! reader does not have.
+
+use atm_mcp::snapshot::MAX_SNAPSHOT_BYTES;
+use atm_mcp::snapshot_reader::{
+    now_unix, read_snapshot, read_under, ReadFailure, APP_FOLDER, OWNER_ONLY_SDDL, READ_FAILURES, SNAPSHOT_DIR, SNAPSHOT_FILE,
+};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static N: AtomicUsize = AtomicUsize::new(0);
+
+/// A unique base folder under the canonical temp folder (no link on the way; `\\?\` removed on Windows).
+struct Base(PathBuf);
+
+impl Base {
+    fn new() -> Base {
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).expect("temp dir");
+        let text = tmp.to_string_lossy().to_string();
+        let tmp = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let p = tmp.join(format!("atm-reader-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir(&p).expect("base");
+        Base(p)
+    }
+    fn app(&self) -> PathBuf {
+        self.0.join(APP_FOLDER)
+    }
+    fn folder(&self) -> PathBuf {
+        self.app().join(SNAPSHOT_DIR)
+    }
+    fn file(&self) -> PathBuf {
+        self.folder().join(SNAPSHOT_FILE)
+    }
+    /// app folder + owner-only evidence folder, as the desktop creates them.
+    fn ready(&self) -> &Base {
+        std::fs::create_dir(self.app()).expect("app folder");
+        create_owner_only(&self.folder());
+        self
+    }
+    fn with_file(&self, bytes: &[u8]) -> &Base {
+        self.ready();
+        std::fs::write(self.file(), bytes).expect("snapshot");
+        self
+    }
+    fn read(&self) -> Result<Vec<u8>, ReadFailure> {
+        read_under(&self.0)
+    }
+}
+
+impl Drop for Base {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn create_owner_only(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir(path).expect("folder");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("0700");
+}
+
+#[cfg(windows)]
+fn create_owner_only(path: &Path) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: *mut c_void,
+        inherit: i32,
+    }
+    #[link(name = "advapi32", kind = "raw-dylib")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(s: *const u16, rev: u32, sd: *mut *mut c_void, size: *mut u32) -> i32;
+    }
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn CreateDirectoryW(path: *const u16, sa: *const SecurityAttributes) -> i32;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+    let sddl: Vec<u16> = OWNER_ONLY_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    // SAFETY: NUL-terminated inputs; `sd` receives a LocalAlloc'd descriptor that is freed below.
+    unsafe {
+        assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()), 0);
+        let sa = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32, descriptor: sd, inherit: 0 };
+        let ok = CreateDirectoryW(wide.as_ptr(), &sa);
+        LocalFree(sd);
+        assert_ne!(ok, 0, "CreateDirectoryW");
+    }
+}
+
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) -> bool {
+    std::os::windows::fs::symlink_dir(target, link).is_ok()
+}
+#[cfg(unix)]
+fn link_file(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+#[cfg(windows)]
+fn link_file(target: &Path, link: &Path) -> bool {
+    std::os::windows::fs::symlink_file(target, link).is_ok()
+}
+
+const GOOD: &[u8] = br#"{"schema":"atm.ece-checkpoint-snapshot.v1"}"#;
+
+#[test]
+fn the_names_are_the_desktop_names() {
+    assert_eq!(APP_FOLDER, "com.erentahiroglu.aitoolchainmanager");
+    assert_eq!(SNAPSHOT_DIR, "mcp-evidence");
+    assert_eq!(SNAPSHOT_FILE, "ece-checkpoint.v1.json");
+    assert_eq!(OWNER_ONLY_SDDL, "D:P(A;OICI;FA;;;OW)");
+}
+
+#[test]
+fn every_missing_part_is_no_snapshot() {
+    let b = Base::new();
+    assert_eq!(b.read(), Err(ReadFailure::Missing), "no app folder");
+    std::fs::create_dir(b.app()).unwrap();
+    assert_eq!(b.read(), Err(ReadFailure::Missing), "no evidence folder");
+    create_owner_only(&b.folder());
+    assert_eq!(b.read(), Err(ReadFailure::Missing), "no file");
+    let gone = Base::new();
+    let missing_base = gone.0.join("not-there");
+    assert_eq!(read_under(&missing_base), Err(ReadFailure::Missing), "no base");
+}
+
+#[test]
+fn a_good_file_is_read_exactly_and_nothing_is_changed() {
+    let b = Base::new();
+    b.with_file(GOOD);
+    assert_eq!(b.read().as_deref(), Ok(GOOD));
+    assert_eq!(b.read().as_deref(), Ok(GOOD), "a second read gives the same bytes");
+    assert_eq!(std::fs::read(b.file()).unwrap(), GOOD, "the file is unchanged");
+    let names: Vec<_> = std::fs::read_dir(b.folder()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names.len(), 1, "no file was created next to it");
+}
+
+#[test]
+fn the_size_limit_is_exact() {
+    let b = Base::new();
+    b.with_file(&vec![b'x'; MAX_SNAPSHOT_BYTES]);
+    assert_eq!(b.read().map(|v| v.len()), Ok(MAX_SNAPSHOT_BYTES));
+    std::fs::write(b.file(), vec![b'x'; MAX_SNAPSHOT_BYTES + 1]).unwrap();
+    assert_eq!(b.read(), Err(ReadFailure::TooLarge));
+    std::fs::write(b.file(), vec![b'x'; 1 << 20]).unwrap();
+    assert_eq!(b.read(), Err(ReadFailure::TooLarge));
+    std::fs::write(b.file(), b"").unwrap();
+    assert_eq!(b.read(), Err(ReadFailure::Empty));
+}
+
+#[test]
+fn a_folder_at_the_file_name_is_not_a_regular_file() {
+    let b = Base::new();
+    b.ready();
+    std::fs::create_dir(b.file()).unwrap();
+    assert_eq!(b.read(), Err(ReadFailure::NotRegularFile));
+}
+
+#[test]
+fn a_hard_linked_file_is_refused() {
+    let b = Base::new();
+    b.with_file(GOOD);
+    if std::fs::hard_link(b.file(), b.0.join("second-name")).is_err() {
+        println!("NOT_RUN a_hard_linked_file_is_refused (hard link not possible here)");
+        return;
+    }
+    assert_eq!(b.read(), Err(ReadFailure::HardLinked));
+}
+
+#[test]
+fn an_evidence_folder_that_is_not_owner_only_is_refused() {
+    let b = Base::new();
+    std::fs::create_dir(b.app()).unwrap();
+    std::fs::create_dir(b.folder()).unwrap(); // inherited ACL / umask mode: not owner-only
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(b.folder(), std::fs::Permissions::from_mode(0o750)).unwrap();
+    }
+    std::fs::write(b.file(), GOOD).unwrap();
+    assert_eq!(b.read(), Err(ReadFailure::FolderNotOwnerOnly));
+}
+
+#[test]
+fn a_linked_component_is_refused() {
+    // 1. the evidence folder is a link to a real owner-only folder elsewhere
+    let b = Base::new();
+    let elsewhere = Base::new();
+    elsewhere.with_file(GOOD);
+    std::fs::create_dir(b.app()).unwrap();
+    if !link_dir(&elsewhere.folder(), &b.folder()) {
+        println!("NOT_RUN a_linked_component_is_refused (symbolic links not permitted here)");
+        return;
+    }
+    assert_eq!(b.read(), Err(ReadFailure::PathRefused), "linked evidence folder");
+
+    // 2. the application folder is a link
+    let c = Base::new();
+    assert!(link_dir(&elsewhere.app(), &c.app()));
+    assert_eq!(c.read(), Err(ReadFailure::PathRefused), "linked application folder");
+
+    // 3. the file is a link to a good file
+    let d = Base::new();
+    d.ready();
+    assert!(link_file(&elsewhere.file(), &d.file()));
+    assert_eq!(d.read(), Err(ReadFailure::PathRefused), "linked file");
+
+    // 4. a dangling link at the file name
+    let e = Base::new();
+    e.ready();
+    assert!(link_file(&e.0.join("nowhere.json"), &e.file()));
+    assert_eq!(e.read(), Err(ReadFailure::PathRefused), "dangling link");
+}
+
+#[test]
+fn a_relative_or_network_base_is_unavailable() {
+    assert_eq!(read_under(Path::new("relative/base")), Err(ReadFailure::LocationUnavailable));
+    #[cfg(windows)]
+    assert_eq!(read_under(Path::new(r"\\server\share\base")), Err(ReadFailure::LocationUnavailable));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_fifo_is_refused_without_blocking() {
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn mkfifo(path: *const std::ffi::c_char, mode: u16) -> i32;
+    }
+    let b = Base::new();
+    b.ready();
+    let c = std::ffi::CString::new(b.file().as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { mkfifo(c.as_ptr(), 0o600) }, 0);
+    let started = std::time::Instant::now();
+    assert_eq!(b.read(), Err(ReadFailure::NotRegularFile));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn reasons_are_closed_distinct_and_named() {
+    let names: Vec<&str> = READ_FAILURES.iter().map(|r| r.as_str()).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), names.len());
+    for n in names {
+        assert!(n == "NO_SNAPSHOT" || n.starts_with("SNAPSHOT_"), "{n}");
+    }
+}
+
+#[test]
+fn the_clock_is_after_2026() {
+    assert!(now_unix().expect("clock") > 1_767_225_600);
+}
+
+/// The production location on this machine: any result is allowed, but it must be closed and must not panic.
+#[test]
+fn the_production_read_returns_a_closed_result() {
+    match read_snapshot() {
+        Ok(bytes) => assert!(!bytes.is_empty() && bytes.len() <= MAX_SNAPSHOT_BYTES),
+        Err(r) => assert!(READ_FAILURES.contains(&r)),
+    }
+}

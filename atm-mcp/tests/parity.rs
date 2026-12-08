@@ -155,3 +155,23 @@ fn t23_every_entry_matches_an_independent_reading_of_the_raw_data() {
         assert_eq!(e.purpose, catalog::sanitize_text(&x.5), "{}", x.0);
     }
 }
+
+/// S2-C2: the reader's fixed location is the desktop writer's location (identifier, folder, file, owner-only DACL, base folder API).
+#[test]
+fn c2_reader_location_matches_the_desktop_writer() {
+    use atm_mcp::snapshot_reader as r;
+    const TAURI_CONF: &str = include_str!("../../src-tauri/tauri.conf.json");
+    const GUI_SNAPSHOT: &str = include_str!("../../src-tauri/src/mcp_snapshot.rs");
+    const GUI_FS_WINDOWS: &str = include_str!("../../src-tauri/src/managed_fs_windows.rs");
+    const GUI_LIB: &str = include_str!("../../src-tauri/src/lib.rs");
+    let conf: Value = serde_json::from_str(TAURI_CONF).expect("tauri.conf.json");
+    assert_eq!(conf["identifier"].as_str(), Some(r::APP_FOLDER));
+    assert!(!TAURI_CONF.contains("appDirectoriesOverride"), "no data-folder override in the desktop config");
+    assert_eq!(quoted(const_line(GUI_SNAPSHOT, "SNAPSHOT_DIR")), [r::SNAPSHOT_DIR]);
+    assert_eq!(quoted(const_line(GUI_SNAPSHOT, "SNAPSHOT_FILE")), [r::SNAPSHOT_FILE]);
+    assert_eq!(quoted(const_line(GUI_FS_WINDOWS, "OWNER_ONLY_SDDL")), [r::OWNER_ONLY_SDDL]);
+    // The desktop anchor is Tauri's app_local_data_dir (LocalAppData / Application Support + identifier) unless ATM_DATA_DIR isolates it.
+    let resolve = GUI_LIB.split("fn resolve_evidence_anchor").nth(1).expect("resolve_evidence_anchor").split("\n}").next().unwrap();
+    assert!(resolve.contains("app_local_data_dir()"));
+    assert!(resolve.contains("ATM_DATA_DIR"));
+}
