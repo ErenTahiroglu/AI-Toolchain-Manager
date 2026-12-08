@@ -1391,3 +1391,94 @@ fn mcp_bridge_the_release_supply_refuses_every_real_entry_even_with_a_matching_p
     }
     assert_eq!(l.svc.book.live_count(), 0);
 }
+
+// =====================================================================================================================================
+// RT-09: `audit_recorded` says what happened to the answer's own audit row
+// =====================================================================================================================================
+
+const BLOCK_APPLY_ROWS: &str = "CREATE TRIGGER rt09_block_apply BEFORE INSERT ON audit_events
+     WHEN json_extract(NEW.record_json, '$.checkId') = 'install-apply' BEGIN SELECT RAISE(ABORT, 'rt09 test'); END;";
+
+fn approval_reference(l: &Lab) -> Value {
+    let ev = l.events();
+    let approval = ev.iter().find(|e| e["eventType"] == "approve" && e["outcome"] == "passed").expect("the approval row is on record");
+    approval["approvalReference"].clone()
+}
+
+fn outcome_rows(l: &Lab, reference: &Value) -> Vec<Value> {
+    l.events()
+        .into_iter()
+        .filter(|e| (e["eventType"] == "install" || e["eventType"] == "uninstall") && e["approvalReference"] == *reference)
+        .collect()
+}
+
+#[test]
+fn rt09_a_refusal_claims_no_audit_row_by_default() {
+    for code in ["busy", "database_unavailable", "needs_attention", "not_available"] {
+        assert!(!InstallService::refuse(code, Some(Action::Install), Some(HELLO)).audit_recorded, "{code}");
+    }
+}
+
+#[test]
+fn rt09_a_database_lost_after_the_offer_was_consumed_reports_no_audit_row() {
+    let l = lab();
+    let p = l.preview(HELLO, Action::Install);
+    let parked = l.db.lock().unwrap().take();
+    let r = l.confirm(&p);
+    assert_eq!((r.outcome.as_str(), code(&r)), ("refused", "database_unavailable"), "{r:?}");
+    assert!(!r.audit_recorded, "nothing could be written: {r:?}");
+    *l.db.lock().unwrap() = parked;
+    assert_eq!(code(&l.confirm(&p)), "consent_already_used", "the offer was consumed");
+}
+
+#[test]
+fn rt09_a_managed_root_refusal_after_the_recorded_approval_writes_its_terminal_row() {
+    let l = lab();
+    let p = l.preview(HELLO, Action::Install);
+    // the manager's container name is taken by a plain file: the folder cannot be established after the approval row
+    fs::write(l.data.join("atm-managed"), b"not a folder").unwrap();
+    let r = l.confirm(&p);
+    assert_eq!(r.outcome, "refused", "{r:?}");
+    assert!(r.audit_recorded, "{r:?}");
+    let reference = approval_reference(&l);
+    let rows = outcome_rows(&l, &reference);
+    assert_eq!(rows.len(), 1, "exactly one terminal row is tied to the approval: {rows:?}");
+    assert_eq!(rows[0]["outcome"], "blocked");
+    assert_eq!(rows[0]["checkId"], "install-apply");
+    assert_eq!(rows[0]["toolId"], HELLO);
+    assert_eq!(fs::read(l.data.join("atm-managed")).unwrap(), b"not a folder", "the file is never touched");
+}
+
+#[test]
+fn rt09_a_terminal_row_that_cannot_be_written_is_reported_and_recovery_names_the_approval_without_inventing_one() {
+    let l = lab();
+    let p = l.preview(HELLO, Action::Install);
+    fs::write(l.data.join("atm-managed"), b"not a folder").unwrap();
+    l.with(|c| c.execute_batch(BLOCK_APPLY_ROWS)).unwrap();
+    let r = l.confirm(&p);
+    assert_eq!(r.outcome, "refused", "{r:?}");
+    assert!(!r.audit_recorded, "{r:?}");
+    assert!(r.message.contains("YAZILAMADI") && r.message.contains("Onay kaydı yazılmıştı"), "{r:?}");
+    let reference = approval_reference(&l);
+    assert!(outcome_rows(&l, &reference).is_empty());
+    l.with(|c| c.execute_batch("DROP TRIGGER rt09_block_apply")).unwrap();
+    let before = l.events().len();
+    let rec = l.with(|c| l.svc.recover(c)).unwrap();
+    assert_eq!(rec.approvals_without_outcome, 1, "{rec:?}");
+    assert!(rec.notes.iter().any(|n| n.contains("sonucu kaydedilmemiş") && n.contains("uydurulmadı")), "{rec:?}");
+    assert!(outcome_rows(&l, &reference).is_empty(), "recovery never fabricates an outcome row");
+    assert!(l.events().len() <= before + 1, "at most the recovery's own row");
+}
+
+#[test]
+fn rt09_a_normal_install_and_removal_leave_no_approval_without_outcome() {
+    let l = lab();
+    let installed = l.install();
+    assert_eq!(installed.outcome, "completed", "{installed:?}");
+    assert!(installed.audit_recorded);
+    let removed = l.remove();
+    assert_eq!(removed.outcome, "completed", "{removed:?}");
+    assert!(removed.audit_recorded);
+    let rec = l.with(|c| l.svc.recover(c)).unwrap();
+    assert_eq!(rec.approvals_without_outcome, 0, "{rec:?}");
+}

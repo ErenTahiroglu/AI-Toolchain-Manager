@@ -141,7 +141,7 @@ export function installCommand(b: { entries: { entryId: string; removedAt: strin
     }
     case "recover_installations": {
       for (const [id, s] of m.states) if (s.status === "failed_needs_attention") m.states.set(id, toolState(id, "available"));
-      return { handled: true, value: { examined: true, auditReconciled: m.auditReconciled, auditUnreconciled: 0, rolledBack: 1, rolledForward: 0, needsAttention: 0, notes: [] } };
+      return { handled: true, value: { examined: true, auditReconciled: m.auditReconciled, auditUnreconciled: 0, approvalsWithoutOutcome: 0, rolledBack: 1, rolledForward: 0, needsAttention: 0, notes: [] } };
     }
     default: return { handled: false };
   }

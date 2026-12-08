@@ -304,7 +304,7 @@ export function InstallPanel({ entryId, state, onChanged }: { entryId: string; s
       const r = await api.recoverInstallations();
       setRecovery(
         r.examined
-          ? `Denetlendi: ${r.rolledBack} işlem geri alındı, ${r.rolledForward} işlem tamamlandı, ${r.needsAttention} işlem hâlâ dikkat gerektiriyor; ${r.auditReconciled} eksik denetim kaydı makbuzdan yeniden kuruldu, ${r.auditUnreconciled} kayıt kurulamadı.${r.notes.length ? " " + r.notes.join(" ") : ""}`
+          ? `Denetlendi: ${r.rolledBack} işlem geri alındı, ${r.rolledForward} işlem tamamlandı, ${r.needsAttention} işlem hâlâ dikkat gerektiriyor; ${r.auditReconciled} eksik denetim kaydı makbuzdan yeniden kuruldu, ${r.auditUnreconciled} kayıt kurulamadı; ${r.approvalsWithoutOutcome} onayın sonucu kaydedilmemiş.${r.notes.length ? " " + r.notes.join(" ") : ""}`
           : "Denetlenecek bir şey yoktu.",
       );
     } catch (e) {

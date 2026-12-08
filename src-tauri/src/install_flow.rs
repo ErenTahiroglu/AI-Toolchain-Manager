@@ -387,6 +387,9 @@ pub struct RecoverySummary {
     pub audit_reconciled: u32,
     /// Committed operations whose audit row is still missing and could not be reconstructed.
     pub audit_unreconciled: u32,
+    /// RT-09: confirmations on record (`approve`/`passed`) with NO outcome row and NO committed receipt. The audit trail cannot say
+    /// whether anything happened; nothing is fabricated, each one is reported.
+    pub approvals_without_outcome: u32,
     pub rolled_back: u32,
     pub rolled_forward: u32,
     pub needs_attention: u32,
@@ -894,6 +897,52 @@ impl InstallService {
         Ok(gap)
     }
 
+    /// RT-09: `(approval reference, tool)` of every recorded confirmation that has no `install`/`uninstall` row with the same approval
+    /// reference. `Err` = the audit trail itself cannot be read.
+    fn approvals_without_outcome(conn: &Connection) -> Result<Vec<(String, String)>, ()> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT json_extract(a.record_json, '$.approvalReference'), json_extract(a.record_json, '$.toolId') FROM audit_events a
+                  WHERE json_extract(a.record_json, '$.eventType') = 'approve' AND json_extract(a.record_json, '$.outcome') = 'passed'
+                    AND json_extract(a.record_json, '$.checkId') IN ('install-confirmation', 'install-confirmation-mcp-proposal')
+                    AND json_extract(a.record_json, '$.approvalReference') IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM audit_events o
+                          WHERE json_extract(o.record_json, '$.eventType') IN ('install', 'uninstall')
+                            AND json_extract(o.record_json, '$.approvalReference') = json_extract(a.record_json, '$.approvalReference'))
+                  ORDER BY a.rowid",
+            )
+            .map_err(|_| ())?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default())))
+            .map_err(|_| ())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|_| ())
+    }
+
+    /// RT-09: reports each confirmation without an outcome row. One with a committed receipt is left to the receipt-based reconciliation;
+    /// `with_receipt == None` means the receipts could not be read, so every one is reported. A tool that this process is working on now
+    /// is skipped (its outcome row is not written yet).
+    fn note_approvals_without_outcome(
+        &self,
+        pending: &Result<Vec<(String, String)>, ()>,
+        with_receipt: Option<&HashSet<String>>,
+        s: &mut RecoverySummary,
+    ) {
+        match pending {
+            Err(()) => s.notes.push(reason_text("audit_unavailable")),
+            Ok(list) => {
+                for (approval, tool) in list {
+                    if with_receipt.is_some_and(|set| set.contains(approval)) || self.is_busy_here(tool) {
+                        continue;
+                    }
+                    s.approvals_without_outcome += 1;
+                    s.notes.push(format!(
+                        "{tool}: bir onay kayıtlı, ancak sonucu kaydedilmemiş. İşlemin yapılıp yapılmadığı denetim kaydından bilinemez; yeni kayıt uydurulmadı."
+                    ));
+                }
+            }
+        }
+    }
+
     fn is_busy_here(&self, tool: &str) -> bool {
         self.busy.lock().map(|s| s.contains(tool)).unwrap_or(false)
     }
@@ -1211,19 +1260,21 @@ impl InstallService {
         sha256_hex(&canonical_json(&serde_json::to_value(content).unwrap_or(serde_json::Value::Null)))
     }
 
-    /// Marks an answer whose own audit row could not be written, in plain words (the answer itself stands).
-    fn unrecorded(mut r: InstallResult, recorded: bool) -> InstallResult {
+    /// RT-09: sets `audit_recorded` to what really happened to the answer's own audit row, and says it in plain words when the row
+    /// could not be written (the answer itself stands).
+    fn with_row(mut r: InstallResult, recorded: bool) -> InstallResult {
+        r.audit_recorded = recorded;
         if !recorded {
-            r.audit_recorded = false;
             r.message.push_str(" Bu cevabın denetim kaydı YAZILAMADI.");
         }
         r
     }
 
+    /// A refusal. RT-09: it claims NO audit row (`audit_recorded: false`); a caller that writes the row says so through [`Self::with_row`].
     fn refuse(code: &str, action: Option<Action>, entry: Option<&str>) -> InstallResult {
         InstallResult {
             outcome: "refused".to_string(),
-            audit_recorded: true,
+            audit_recorded: false,
             action,
             entry_id: entry.map(str::to_string),
             version: None,
@@ -1369,16 +1420,27 @@ impl InstallService {
                     )
                 })
                 .unwrap_or(false);
-                return Self::unrecorded(Self::refuse(code, None, None), recorded);
+                return Self::with_row(Self::refuse(code, None, None), recorded);
             }
         };
         let b = grant.binding().clone();
         let tool = b.tool_id.clone();
         // 2. one working request per tool in this process; a second one is refused before it touches anything
+        let busy_refusal = || {
+            // RT-09: the offer is already consumed; the refusal is on record when the database is available
+            let recorded = Self::with_conn(db, |c| {
+                Self::audit(c, NewEvent::plain("approve", "blocked", "install-confirmation", Some("BUSY"), "not-applicable", "adapter"))
+            });
+            match recorded {
+                Some(recorded) => Self::with_row(Self::refuse("busy", Some(b.action), Some(&tool)), recorded),
+                None => Self::refuse("busy", Some(b.action), Some(&tool)),
+            }
+        };
         let _busy = {
-            let Ok(mut set) = self.busy.lock() else { return Self::refuse("busy", Some(b.action), Some(&tool)) };
+            let Ok(mut set) = self.busy.lock() else { return busy_refusal() };
             if !set.insert(tool.clone()) {
-                return Self::refuse("busy", Some(b.action), Some(&tool));
+                drop(set);
+                return busy_refusal();
             }
             BusyGuard { set: &self.busy, tool: tool.clone() }
         };
@@ -1395,7 +1457,7 @@ impl InstallService {
         });
         let p = match prepared {
             Some(Ok(p)) => p,
-            Some(Err((code, recorded))) => return Self::unrecorded(Self::refuse(code, Some(b.action), Some(&tool)), recorded),
+            Some(Err((code, recorded))) => return Self::with_row(Self::refuse(code, Some(b.action), Some(&tool)), recorded),
             None => return Self::refuse("database_unavailable", Some(b.action), Some(&tool)),
         };
         // 4. apply (no database lock is held while the adapter works)
@@ -1516,10 +1578,45 @@ impl InstallService {
         Ok(Prepared { resolved: r, verified, bytes, grant, computer })
     }
 
+    /// RT-09: an exit AFTER the approval row was committed and BEFORE the transaction ran. Writes the terminal `blocked` outcome row
+    /// tied to that approval (when the database is available) and reports exactly whether it was written.
+    fn refuse_after_approval(
+        db: &Mutex<Option<Connection>>,
+        code: &str,
+        action: Action,
+        rec: &recipe::Recipe,
+        approval_id: &str,
+    ) -> InstallResult {
+        let event_type = if action == Action::Install { "install" } else { "uninstall" };
+        let ctx = EventContext {
+            recipe_id: Some(rec.recipe_id.clone()),
+            tool_version: Some(rec.version.clone()),
+            approval_reference: Some(approval_id.to_string()),
+            approved_recipe_digest: None,
+            artifact_digest: Some(rec.artifact.sha256.clone()),
+            evidence_digest: None,
+        };
+        let recorded = Self::with_conn(db, |conn| {
+            Self::audit(
+                conn,
+                NewEvent::plain(event_type, "blocked", "install-apply", Some(leak(upper(code))), "not-applicable", "adapter")
+                    .for_tool(&rec.tool_id, ctx),
+            )
+        })
+        .unwrap_or(false);
+        let mut r = Self::with_row(Self::refuse(code, Some(action), Some(&rec.tool_id)), recorded);
+        if !recorded {
+            r.message
+                .push_str(" Onay kaydı yazılmıştı; bu sonucun kaydı eksik. Kurtarma bunu 'sonucu kaydedilmemiş onay' olarak gösterir.");
+        }
+        r
+    }
+
     fn apply(&self, db: &Mutex<Option<Connection>>, p: Prepared, b: &Binding) -> InstallResult {
         let Prepared { resolved: r, verified, bytes, grant, computer } = p;
         let rec = r.valid.recipe().clone();
         let action = b.action;
+        let approved = verified.approval().approval_id.clone();
         // the manager's folder (created on the first installation)
         let opened = Self::with_conn(db, |conn| {
             if action == Action::Install {
@@ -1530,13 +1627,13 @@ impl InstallService {
         });
         let root = match opened {
             Some(Ok(root)) => root,
-            Some(Err(e)) => return Self::refuse(e.code(), Some(action), Some(&rec.tool_id)),
-            None => return Self::refuse("database_unavailable", Some(action), Some(&rec.tool_id)),
+            Some(Err(e)) => return Self::refuse_after_approval(db, e.code(), action, &rec, &approved),
+            None => return Self::refuse_after_approval(db, "database_unavailable", action, &rec, &approved),
         };
         let clock = &*self.clock;
         let adapter = match self.adapter(&root, &r.refs, &r.platform, clock) {
             Ok(a) => a,
-            Err(code) => return Self::refuse(code, Some(action), Some(&rec.tool_id)),
+            Err(code) => return Self::refuse_after_approval(db, code, action, &rec, &approved),
         };
         // the one-time rule (Phase 3D-5): the ONE installation is reserved, durably and atomically, right before the transaction starts (after the
         // mandatory approval row, after the folder is open): exactly one caller can win, and anything that does not end in a verified result keeps it
@@ -1551,7 +1648,7 @@ impl InstallService {
                     && pilot_allowance::reserve(conn, &sc, &verified.approval().approval_id).is_ok()
             });
             if won != Some(true) {
-                return Self::refuse("pilot_allowance_unavailable", Some(action), Some(&rec.tool_id));
+                return Self::refuse_after_approval(db, "pilot_allowance_unavailable", action, &rec, &approved);
             }
             reserved = true;
         }
@@ -1559,7 +1656,7 @@ impl InstallService {
         let outcome = match action {
             Action::Install => adapter.install_with_consent(&authority, grant, bytes.as_deref().unwrap_or(&[])),
             Action::Uninstall => adapter.uninstall_with_consent(&authority, grant),
-            Action::Update => return Self::refuse("not_available", Some(action), Some(&rec.tool_id)),
+            Action::Update => return Self::refuse_after_approval(db, "not_available", action, &rec, &approved),
         };
         let notices = self.sources.notices_for(&rec.tool_id, &rec.version).map(|n| n.digest());
         let ctx = |approval: &str| EventContext {
@@ -1723,8 +1820,9 @@ impl InstallService {
             }
             _ => {}
         }
+        // RT-09: the flag says what happened to THIS answer's outcome row, for successes and refusals alike
+        result.audit_recorded = recorded;
         if !recorded {
-            result.audit_recorded = false;
             if result.outcome == "completed" {
                 // the operation HAPPENED and is verified; only its audit outcome is missing: say exactly that, never "fully audited"
                 result.outcome = "needs_attention".to_string();
@@ -1919,12 +2017,15 @@ impl InstallService {
             examined: false,
             audit_reconciled: 0,
             audit_unreconciled: 0,
+            approvals_without_outcome: 0,
             rolled_back: 0,
             rolled_forward: 0,
             needs_attention: 0,
             notes: vec![],
         };
+        let pending = Self::approvals_without_outcome(conn);
         if Self::root_row(conn, &computer)?.is_none() {
+            self.note_approvals_without_outcome(&pending, None, &mut s);
             return Ok(s);
         }
         let root = match self.open_root(conn, &computer) {
@@ -1932,6 +2033,7 @@ impl InstallService {
             Err(e) => {
                 s.notes.push(reason_text(e.code()));
                 s.needs_attention += 1;
+                self.note_approvals_without_outcome(&pending, None, &mut s);
                 return Ok(s);
             }
         };
@@ -1940,7 +2042,10 @@ impl InstallService {
         let clock = &*self.clock;
         let adapter = match self.adapter(&root, &refs, &platform, clock) {
             Ok(a) => a,
-            Err(_) => return Ok(s),
+            Err(_) => {
+                self.note_approvals_without_outcome(&pending, None, &mut s);
+                return Ok(s);
+            }
         };
         s.examined = true;
         match adapter.recover() {
@@ -1962,6 +2067,9 @@ impl InstallService {
             }
         }
         self.reconcile_audit(conn, &adapter, &mut s);
+        let with_receipt: Option<HashSet<String>> =
+            adapter.committed_receipts().ok().map(|list| list.iter().map(|(r, _)| r.approval_id.clone()).collect());
+        self.note_approvals_without_outcome(&pending, with_receipt.as_ref(), &mut s);
         self.reconcile_allowance(conn, &adapter, &computer, &mut s);
         // only something that actually happened is a rollback event: an examination that found nothing is not recorded
         if s.rolled_back + s.rolled_forward + s.needs_attention > 0 {

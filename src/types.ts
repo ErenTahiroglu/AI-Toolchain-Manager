@@ -683,5 +683,5 @@ export interface ExportCheckpointResult {
   validUntil: string;
 }
 export interface RecoverySummary {
-  examined: boolean; auditReconciled: number; auditUnreconciled: number; rolledBack: number; rolledForward: number; needsAttention: number; notes: string[];
+  examined: boolean; auditReconciled: number; auditUnreconciled: number; approvalsWithoutOutcome: number; rolledBack: number; rolledForward: number; needsAttention: number; notes: string[];
 }
