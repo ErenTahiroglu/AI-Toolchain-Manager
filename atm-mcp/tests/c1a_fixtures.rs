@@ -22,11 +22,7 @@ fn c1a_fixture_bytes_are_accepted_by_c0_and_reported_by_v2() {
     for c in cases {
         let name = c["name"].as_str().unwrap();
         let text = c["bytes"].as_str().unwrap();
-        if text == "PENDING_FROM_CI" {
-            // One CI round only: the desktop test prints the real bytes; the next commit pins them and removes this branch.
-            println!("NOT_RUN {name}: fixture not pinned yet");
-            continue;
-        }
+        assert_ne!(text, "PENDING_FROM_CI", "{name}: fixture bytes are not pinned");
         let reported = match evaluate_snapshot(Some(text.as_bytes()), &request, now) {
             Verdict::DesktopReported(r) => r,
             Verdict::NotAssessed(reason) => panic!("{name}: C0 refused the desktop bytes: {}", reason.as_str()),

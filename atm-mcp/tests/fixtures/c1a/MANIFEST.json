@@ -9,72 +9,72 @@
   {
    "name": "passed",
    "machineCiSummary": "REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"ASSESSED_LIMITATIONS\",\"ci\":\"VERIFIED_PASS\",\"availability\":\"NOT_PROVIDED\",\"review\":\"UNREVIEWED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"HISTORICAL_BASELINE\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\",\"STANDALONE_RUN_ASSESSMENT\",\"COMMIT_SIGNATURE_NOT_VERIFIED\",\"HOSTED_RUNNERS_ONLY\"],\"blocking\":[],\"error\":null,\"providerFailure\":null}}"
   },
   {
    "name": "failed_extra_job",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"ASSESSED_FAIL\",\"ci\":\"VERIFIED_PASS\",\"availability\":\"NOT_PROVIDED\",\"review\":\"UNREVIEWED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"HISTORICAL_BASELINE\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\",\"STANDALONE_RUN_ASSESSMENT\",\"COMMIT_SIGNATURE_NOT_VERIFIED\",\"HOSTED_RUNNERS_ONLY\"],\"blocking\":[\"UNEXPECTED_JOB_SET\"],\"error\":null,\"providerFailure\":null}}"
   },
   {
    "name": "failed_job",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"ASSESSED_FAIL\",\"ci\":\"FAILED\",\"availability\":\"NOT_PROVIDED\",\"review\":\"UNREVIEWED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"HISTORICAL_BASELINE\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\",\"STANDALONE_RUN_ASSESSMENT\",\"COMMIT_SIGNATURE_NOT_VERIFIED\",\"HOSTED_RUNNERS_ONLY\"],\"blocking\":[\"REQUIRED_JOBS_FAILED_OR_MISSING\"],\"error\":null,\"providerFailure\":null}}"
   },
   {
    "name": "not_assessed",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"NOT_ASSESSED\",\"ci\":\"NOT_EVALUATED\",\"availability\":\"NOT_EVALUATED\",\"review\":\"NOT_EVALUATED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"NOT_EVALUATED\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\"],\"blocking\":[],\"error\":\"MALFORMED_ASSESSMENT\",\"providerFailure\":null}}"
   },
   {
    "name": "provider_failure_no_kind",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"INSUFFICIENT_EVIDENCE\",\"ci\":\"UNVERIFIED_RUN\",\"availability\":\"UNREACHABLE\",\"review\":\"NOT_EVALUATED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"NOT_EVALUATED\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\"],\"blocking\":[],\"error\":\"PROVIDER_FAILURE\",\"providerFailure\":null}}"
   },
   {
    "name": "provider_failure_rate_limited",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"INSUFFICIENT_EVIDENCE\",\"ci\":\"UNVERIFIED_RUN\",\"availability\":\"UNREACHABLE\",\"review\":\"NOT_EVALUATED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"NOT_EVALUATED\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\"],\"blocking\":[],\"error\":\"PROVIDER_FAILURE\",\"providerFailure\":\"RATE_LIMITED\"}}"
   },
   {
    "name": "provider_failure_network_unavailable",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"INSUFFICIENT_EVIDENCE\",\"ci\":\"UNVERIFIED_RUN\",\"availability\":\"UNREACHABLE\",\"review\":\"NOT_EVALUATED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"NOT_EVALUATED\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\"],\"blocking\":[],\"error\":\"PROVIDER_FAILURE\",\"providerFailure\":\"NETWORK_UNAVAILABLE\"}}"
   },
   {
    "name": "provider_failure_timeout",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"INSUFFICIENT_EVIDENCE\",\"ci\":\"UNVERIFIED_RUN\",\"availability\":\"UNREACHABLE\",\"review\":\"NOT_EVALUATED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"NOT_EVALUATED\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\"],\"blocking\":[],\"error\":\"PROVIDER_FAILURE\",\"providerFailure\":\"TIMEOUT\"}}"
   },
   {
    "name": "provider_failure_forbidden",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"INSUFFICIENT_EVIDENCE\",\"ci\":\"UNVERIFIED_RUN\",\"availability\":\"UNREACHABLE\",\"review\":\"NOT_EVALUATED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"NOT_EVALUATED\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\"],\"blocking\":[],\"error\":\"PROVIDER_FAILURE\",\"providerFailure\":\"FORBIDDEN\"}}"
   },
   {
    "name": "provider_failure_not_found",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"INSUFFICIENT_EVIDENCE\",\"ci\":\"UNVERIFIED_RUN\",\"availability\":\"UNREACHABLE\",\"review\":\"NOT_EVALUATED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"NOT_EVALUATED\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\"],\"blocking\":[],\"error\":\"PROVIDER_FAILURE\",\"providerFailure\":\"NOT_FOUND\"}}"
   },
   {
    "name": "provider_failure_http_error",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"INSUFFICIENT_EVIDENCE\",\"ci\":\"UNVERIFIED_RUN\",\"availability\":\"UNREACHABLE\",\"review\":\"NOT_EVALUATED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"NOT_EVALUATED\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\"],\"blocking\":[],\"error\":\"PROVIDER_FAILURE\",\"providerFailure\":\"HTTP_ERROR\"}}"
   },
   {
    "name": "provider_failure_invalid_response",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"INSUFFICIENT_EVIDENCE\",\"ci\":\"UNVERIFIED_RUN\",\"availability\":\"UNREACHABLE\",\"review\":\"NOT_EVALUATED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"NOT_EVALUATED\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\"],\"blocking\":[],\"error\":\"PROVIDER_FAILURE\",\"providerFailure\":\"INVALID_RESPONSE\"}}"
   },
   {
    "name": "provider_failure_response_too_large",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"INSUFFICIENT_EVIDENCE\",\"ci\":\"UNVERIFIED_RUN\",\"availability\":\"UNREACHABLE\",\"review\":\"NOT_EVALUATED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"NOT_EVALUATED\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\"],\"blocking\":[],\"error\":\"PROVIDER_FAILURE\",\"providerFailure\":\"RESPONSE_TOO_LARGE\"}}"
   },
   {
    "name": "provider_failure_incomplete_response",
    "machineCiSummary": "NOT_REPORTED_PASS",
-   "bytes": "PENDING_FROM_CI"
+   "bytes": "{\"schema\":\"atm.ece-checkpoint-snapshot.v1\",\"source\":\"DESKTOP_REPORTED_UNATTESTED\",\"recordedAt\":\"2026-11-22T12:00:00Z\",\"report\":{\"schemaVersion\":\"atm.ece-ci-assessment.v1\",\"provenance\":{\"eceRevision\":\"9f4e53e0a944a7681fb49957f0d5e30597c3148a\",\"policyId\":\"atm-ci-two-runner-v1\",\"policyFileSha256\":\"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f\",\"repository\":\"ErenTahiroglu/AI-Toolchain-Manager\",\"repositoryId\":1413039335,\"workflowPath\":\".github/workflows/ci.yml\",\"commitSha\":\"dd37b04f730569c3a8ad1b929ee6b80052ef22e2\",\"runId\":41217731446,\"runAttempt\":1},\"outcome\":\"INSUFFICIENT_EVIDENCE\",\"ci\":\"UNVERIFIED_RUN\",\"availability\":\"UNREACHABLE\",\"review\":\"NOT_EVALUATED\",\"authorization\":\"AUTHORIZATION_PENDING\",\"freshness\":\"NOT_EVALUATED\",\"limitations\":[\"NO_INDEPENDENT_REVIEW\",\"NO_HUMAN_AUTHORIZATION\",\"NOT_CURRENT_HEAD_ATTESTATION\"],\"blocking\":[],\"error\":\"PROVIDER_FAILURE\",\"providerFailure\":\"INCOMPLETE_RESPONSE\"}}"
   }
  ]
 }
