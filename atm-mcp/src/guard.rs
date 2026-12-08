@@ -283,7 +283,10 @@ where
     ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'static {
         let id = if release { answered_id(&item) } else { None };
         let session = Arc::clone(&self.session);
-        let write = self.out.send(item);
+        // rmcp's `send` returns a `'static` future, but as a trait method its opaque type still names the `&mut self` lifetime. Boxing it
+        // as `dyn Future + 'static` erases that name, so this function can promise `'static` (edition 2021 capture rules).
+        let write: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'static>> =
+            Box::pin(self.out.send(item));
         async move {
             // After a failed or late write the session is over: nothing more is written (rmcp still drains answers through `send`).
             if session.is_dead() {
