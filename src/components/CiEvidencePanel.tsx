@@ -3,9 +3,13 @@
 // viewer above it: that viewer parses text the user pasted and keeps it as an UNTRUSTED claim; nothing pasted there is ever sent here.
 //
 // The only call to the native side happens inside the form's submit handler: never on mount, in an effect, on a timer, on navigation or at
-// startup. The result lives in this component's state only (no storage, no cache). If the inputs are edited while a request is pending, that
-// request's answer is discarded: an old answer is never shown for new inputs. The result is a machine CI observation: it is not an acceptance,
+// startup. The result lives in this component's state only (no browser storage, no cache). If the inputs are edited while a request is pending,
+// that request's answer is discarded: an old answer is never shown for new inputs. The result is a machine CI observation: it is not an acceptance,
 // not a review and not an authorization, and it is never styled as a success.
+//
+// MCP #60 S2-C1b: under a recognized result, a SEPARATE button exports exactly that result (Rust keeps the last completed assessment in memory and
+// binds the export to the displayed commit, run and attempt) as one unattested snapshot file for the local MCP server. Only the click handler
+// calls it. While an export is pending, no new assessment can be submitted; an export answer that arrives after an edit is not shown.
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { api, toAppError } from "../api";
 import {
@@ -13,13 +17,66 @@ import {
   makeEceObservation, MAX_RUN_ATTEMPT, OUTCOME_LABEL, parseInput, PROVIDER_FAILURE_LABEL, REQUIRED_JOBS, REVIEW_LABEL, TARGET_REPOSITORY, TARGET_REPOSITORY_ID, TARGET_WORKFLOW,
   type AssessmentView, type InputField, type ObservationEvent,
 } from "../ciAssessment";
-import type { AppError, AssessAtmCheckpointRequest } from "../types";
+import type { AppError, AssessAtmCheckpointRequest, ExportCheckpointResult } from "../types";
 
 type View =
   | { kind: "idle" }
   | { kind: "invalid"; field: InputField }
   | { kind: "shown"; asked: AssessAtmCheckpointRequest; view: AssessmentView }
   | { kind: "error"; error: AppError };
+
+type ExportView =
+  | { kind: "none" }
+  | { kind: "pending" }
+  | { kind: "done"; result: ExportCheckpointResult }
+  | { kind: "unrecognized" }
+  | { kind: "error"; error: AppError };
+
+const EXPORT_OUTCOME_LABEL: Record<string, string> = {
+  CREATED: "Kayıt oluşturuldu.",
+  REPLACED: "Kayıt değiştirildi; önceki ATM kaydının yerini aldı.",
+  REPLACED_OLD_KEPT: "Kayıt değiştirildi. Eski kayıt silinemedi ve kanıt klasöründe geçici bir adla duruyor; ATM onu silmez.",
+};
+const UTC_TEXT = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/;
+
+/** Only the documented closed shape is shown as a written record; anything else is "not recognized". */
+function recognizedExport(r: unknown): r is ExportCheckpointResult {
+  if (!r || typeof r !== "object") return false;
+  const x = r as Record<string, unknown>;
+  return x.schema === "atm.ci-export.v1" && typeof x.outcome === "string" && x.outcome in EXPORT_OUTCOME_LABEL && typeof x.directoryFlushed === "boolean"
+    && typeof x.recordedAt === "string" && UTC_TEXT.test(x.recordedAt) && typeof x.validUntil === "string" && UTC_TEXT.test(x.validUntil);
+}
+
+function ExportBlock({ state, busy, onExport }: { state: ExportView; busy: boolean; onExport: () => void }) {
+  return (
+    <section aria-label="MCP için dışa aktarma" className="panel">
+      <h3>Yerel MCP sunucusu için dışa aktar (isteğe bağlı)</h3>
+      <ul className="small">
+        <li>Yukarıda gösterilen sonucu, denetimin bittiği zamanla birlikte, uygulamanın yerel veri klasöründe <strong>tek bir dosya</strong> olarak yazar. Bu dosya varsa önceki ATM kaydının yerini alır; başka hiçbir dosyaya dokunulmaz.</li>
+        <li>Kayıt, denetimin bittiği andan itibaren <strong>bir saat</strong> geçerlidir; sonra yerel MCP sunucusu onu eskimiş sayar. Dışa aktarma zamanı bu süreyi uzatmaz.</li>
+        <li>Kayıt imzasız ve doğrulanmamıştır: aynı kullanıcı hesabında çalışan herhangi bir program aynı dosyayı yazabilir. Bu yüzden MCP sunucusu onu yalnızca “masaüstünün bildirdiği, doğrulanmamış” bir makine gözlemi olarak gösterir.</li>
+        <li>Bu kayıt bir insan kabulü değildir, bağımsız inceleme değildir ve bir kurulum izni değildir. Sonraki bir denetim bu kaydı kendiliğinden geri çekmez.</li>
+      </ul>
+      <p className="actions">
+        <button type="button" className="secondary" disabled={busy} onClick={onExport}>Bu sonucu MCP için dışa aktar</button>
+      </p>
+      <div aria-live="polite">
+        {state.kind === "pending" && <p className="muted small">Dışa aktarılıyor…</p>}
+        {state.kind === "done" && (
+          <p className="banner banner-note small" role="status">
+            {EXPORT_OUTCOME_LABEL[state.result.outcome]} Denetim zamanı (UTC): <code>{state.result.recordedAt}</code> · geçerlilik sonu (UTC): <code>{state.result.validUntil}</code>.
+            {!state.result.directoryFlushed && <> İşletim sistemi klasör kaydı diske zorlanamadı; ani bir kapanmada kayıt kaybolabilir.</>}
+            {" "}Bu bir kabul ya da izin değildir.
+          </p>
+        )}
+        {state.kind === "unrecognized" && <p className="banner banner-error small" role="alert">Dışa aktarma yanıtı tanınmadı; hiçbir şey başarılı sayılmadı.</p>}
+        {state.kind === "error" && (
+          <p className="banner banner-error small" role="alert"><strong>Dışa aktarılamadı.</strong> {state.error.message} <code>{state.error.code}</code></p>
+        )}
+      </div>
+    </section>
+  );
+}
 
 function Result({ view }: { view: AssessmentView }) {
   if (!view.recognized) {
@@ -83,6 +140,7 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
   const [attempt, setAttempt] = useState("1");
   const [view, setView] = useState<View>({ kind: "idle" });
   const [pending, setPending] = useState(false);
+  const [exp, setExp] = useState<ExportView>({ kind: "none" });
   const seq = useRef(0); // bumped by every edit and every submit: only the latest submit's answer may be shown
   const mounted = useRef(true);
   const resultRef = useRef<HTMLElement>(null);
@@ -104,12 +162,13 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
     set(value);
     seq.current += 1; // an answer that is still on its way belongs to the old inputs
     setView({ kind: "idle" }); // the screen never shows a result for inputs that are no longer in the boxes
+    setExp({ kind: "none" });
     notify.current?.({ kind: "cleared" });
   };
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (pending) return;
+    if (pending || exp.kind === "pending") return;
     const parsed = parseInput(sha.trim(), runId.trim(), attempt.trim());
     if (!parsed.ok) {
       setView({ kind: "invalid", field: parsed.field }); // nothing is sent
@@ -120,6 +179,7 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
     const asked = parsed.request;
     setPending(true);
     setView({ kind: "idle" });
+    setExp({ kind: "none" });
     notify.current?.({ kind: "started" });
     api.assessAtmCheckpoint(asked).then(
       (report) => {
@@ -140,6 +200,22 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
     );
   };
 
+  const doExport = () => {
+    if (pending || exp.kind === "pending" || view.kind !== "shown" || !view.view.recognized) return;
+    const mine = seq.current; // any edit or new submit bumps it: a late answer is then not shown
+    setExp({ kind: "pending" });
+    api.exportAtmCheckpointSnapshot(view.asked).then(
+      (r) => {
+        if (!mounted.current || mine !== seq.current) return;
+        setExp(recognizedExport(r) ? { kind: "done", result: r } : { kind: "unrecognized" });
+      },
+      (e: unknown) => {
+        if (!mounted.current || mine !== seq.current) return;
+        setExp({ kind: "error", error: toAppError(e) });
+      },
+    );
+  };
+
   const invalidField = view.kind === "invalid" ? view.field : null;
   return (
     <section className="panel" aria-labelledby={`${uid}-h`}>
@@ -153,7 +229,8 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
         <li>
           Düğmeye bastığınızda uygulamanın yerel (Rust) tarafı, <code>api.github.com</code> adresine <strong>tek seferlik, salt okunur, kimliksiz</strong> istekler gönderir.
           Doğrulama genellikle dört istek gerektirir (depo, commit, çalıştırma ve tek sayfalık iş listesi); iş listesi birden çok sayfaya yayılırsa ya da aynı adres içinde
-          yönlendirme olursa daha fazla istek gönderilebilir. Bu uygulama kesin bir üst sınır uygulamaz. Yazma yapılmaz; hiçbir şey kaydedilmez.
+          yönlendirme olursa daha fazla istek gönderilebilir. Bu uygulama kesin bir üst sınır uygulamaz. Denetim diske hiçbir şey yazmaz; son sonuç yalnızca bellekte
+          tutulur. Sonucun ayrı bir dosyaya yazılması yalnızca aşağıdaki ayrı dışa aktarma düğmesine basarsanız olur.
         </li>
         <li>
           Bu çağrı yolu, ortamdaki GitHub belirteçlerini okumayan kimliksiz istemci oluşturucusunu kullanır ve bilerek bir GitHub <code>Authorization</code> başlığı eklemez.
@@ -186,7 +263,7 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
             aria-describedby={`${uid}-err`} onChange={(e) => edited(setAttempt)(e.target.value)} />
         </div>
         <p className="actions">
-          <button type="submit" disabled={pending}>GitHub CI Kanıtını Denetle</button>
+          <button type="submit" disabled={pending || exp.kind === "pending"}>GitHub CI Kanıtını Denetle</button>
         </p>
       </form>
       <div id={`${uid}-err`} aria-live="polite">
@@ -202,6 +279,7 @@ export function CiEvidencePanel({ onObservation }: { onObservation?: (event: Obs
       {view.kind === "shown" && (
         <section ref={resultRef} tabIndex={-1} aria-label="GitHub CI denetim sonucu" className="cp-result">
           <Result view={view.view} />
+          {view.view.recognized && <ExportBlock state={exp} busy={pending || exp.kind === "pending"} onExport={doExport} />}
         </section>
       )}
     </section>

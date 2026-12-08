@@ -663,6 +663,14 @@ export interface CiAssessmentReport {
   error: string | null;
   providerFailure: string | null;
 }
+/** MCP #60 S2-C1b: the closed answer of the explicit export. No path is ever part of it. */
+export interface ExportCheckpointResult {
+  schema: string;
+  outcome: string;
+  directoryFlushed: boolean;
+  recordedAt: string;
+  validUntil: string;
+}
 export interface RecoverySummary {
   examined: boolean; auditReconciled: number; auditUnreconciled: number; rolledBack: number; rolledForward: number; needsAttention: number; notes: string[];
 }

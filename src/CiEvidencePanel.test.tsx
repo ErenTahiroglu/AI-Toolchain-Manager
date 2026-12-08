@@ -19,9 +19,13 @@ let backend: Backend;
 type Pending = { args: Record<string, unknown>; resolve: (v: unknown) => void; reject: (e: unknown) => void };
 let assessCalls: Pending[];
 let assessImpl: ((args: Record<string, unknown>) => Promise<unknown>) | null;
+let exportCalls: Pending[];
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === "export_atm_checkpoint_snapshot") {
+      return new Promise((resolve, reject) => exportCalls.push({ args: args ?? {}, resolve, reject }));
+    }
     if (cmd === "assess_atm_checkpoint") {
       return new Promise((resolve, reject) => {
         assessCalls.push({ args: args ?? {}, resolve, reject });
@@ -36,6 +40,7 @@ let fetchSpy: ReturnType<typeof vi.fn>;
 beforeEach(() => {
   backend = createBackend();
   assessCalls = [];
+  exportCalls = [];
   assessImpl = null;
   fetchSpy = vi.fn();
   vi.stubGlobal("fetch", fetchSpy);
@@ -307,5 +312,110 @@ describe("privacy copy", () => {
     expect(t).toMatch(/api\.github\.com/);
     expect(t).toMatch(/Issue #25\) bu ifadenin dışındadır, çözülmüş değildir/);
     expect(t).toMatch(/Telemetri yok/);
+  });
+});
+
+describe("S2-C1b: explicit export of the displayed result for the local MCP server", () => {
+  const exportButton = () => screen.queryByRole("button", { name: "Bu sonucu MCP için dışa aktar" });
+  const exportRegion = () => screen.queryByRole("region", { name: "MCP için dışa aktarma" });
+  const showGood = async () => {
+    await goCheckpoints();
+    fill(SHA, RUN, "1");
+    await userEvent.click(submitButton());
+    await resolveWith(0, goodReport());
+    await screen.findByRole("region", { name: "GitHub CI denetim sonucu" });
+  };
+  const okResult = (outcome = "CREATED") => ({ schema: "atm.ci-export.v1", outcome, directoryFlushed: true, recordedAt: "2026-12-08T10:00:00Z", validUntil: "2026-12-08T11:00:00Z" });
+
+  it("there is no export control before a result, while an assessment is pending, or for an unrecognized answer", async () => {
+    await goCheckpoints();
+    expect(exportButton()).toBeNull();
+    fill(SHA, RUN, "1");
+    await userEvent.click(submitButton());
+    expect(exportButton()).toBeNull();
+    await resolveWith(0, goodReport({ ci: "SOMETHING_NEW" }));
+    expect(exportButton()).toBeNull();
+    expect(exportCalls).toHaveLength(0);
+  });
+
+  it("the block explains what is written, what it replaces, the one-hour window and that it is unattested, not an acceptance and not an installation authorization", async () => {
+    await showGood();
+    const t = text(exportRegion());
+    expect(t).toMatch(/tek bir dosya/);
+    expect(t).toMatch(/önceki ATM kaydının yerini alır/);
+    expect(t).toMatch(/bir saat/);
+    expect(t).toMatch(/doğrulanmamış|imzasız/);
+    expect(t).toMatch(/aynı kullanıcı/);
+    expect(t).toMatch(/insan kabulü değildir/);
+    expect(t).toMatch(/kurulum izni değildir/);
+    expect(exportCalls).toHaveLength(0); // nothing is exported automatically
+  });
+
+  it("one click sends exactly the commit, run and attempt of the displayed result and nothing else; a second click while pending sends nothing", async () => {
+    await showGood();
+    await userEvent.click(exportButton()!);
+    await userEvent.click(exportButton()!);
+    expect(exportCalls).toHaveLength(1);
+    expect(exportCalls[0].args).toEqual({ request: { commitSha: SHA, runId: 41217731446, runAttempt: 1 } });
+    expect(exportButton()).toBeDisabled();
+    await act(async () => exportCalls[0].resolve(okResult()));
+    const t = text(exportRegion());
+    expect(t).toMatch(/Kayıt oluşturuldu/);
+    expect(t).toContain("2026-12-08T10:00:00Z");
+    expect(t).toContain("2026-12-08T11:00:00Z");
+    expect(t).not.toMatch(/kabul edildi|onaylandı|accepted|approved/i);
+  });
+
+  it("REPLACED_OLD_KEPT says that the old record stays in the evidence folder; an unflushed folder entry is mentioned", async () => {
+    await showGood();
+    await userEvent.click(exportButton()!);
+    await act(async () => exportCalls[0].resolve({ ...okResult("REPLACED_OLD_KEPT"), directoryFlushed: false }));
+    const t = text(exportRegion());
+    expect(t).toMatch(/Eski kayıt.*geçici bir adla/);
+    expect(t).toMatch(/klasör kaydı diske zorlanamadı/);
+  });
+
+  it("a native refusal is shown with its code and message, never as a success", async () => {
+    await showGood();
+    await userEvent.click(exportButton()!);
+    await act(async () => exportCalls[0].reject({ code: "CI_EXPORT_EXPIRED", message: "Bu denetim sonucu bir saatlik geçerlilik süresinin dışında." }));
+    const t = text(exportRegion());
+    expect(t).toContain("CI_EXPORT_EXPIRED");
+    expect(t).toMatch(/Dışa aktarılamadı/);
+    expect(t).not.toMatch(/Kayıt oluşturuldu|Kayıt değiştirildi/);
+  });
+
+  it("an unknown success shape is not shown as a success", async () => {
+    await showGood();
+    await userEvent.click(exportButton()!);
+    await act(async () => exportCalls[0].resolve({ schema: "other", outcome: "CREATED" }));
+    expect(text(exportRegion())).toMatch(/tanınmadı/);
+  });
+
+  it("editing the inputs removes the result and the export block; a late export answer is not shown", async () => {
+    await showGood();
+    await userEvent.click(exportButton()!);
+    fill(SHA, "41217731447", "1");
+    expect(exportRegion()).toBeNull();
+    await act(async () => exportCalls[0].resolve(okResult()));
+    expect(exportRegion()).toBeNull();
+    expect(screen.queryByText(/Kayıt oluşturuldu/)).toBeNull();
+  });
+
+  it("a new assessment cannot be submitted while an export is pending", async () => {
+    await showGood();
+    await userEvent.click(exportButton()!);
+    expect(submitButton()).toBeDisabled();
+    await act(async () => exportCalls[0].resolve(okResult()));
+    expect(submitButton()).not.toBeDisabled();
+  });
+
+  it("source: the export command is called once, only from its click handler, with the request object only", () => {
+    expect(panelSource.match(/api\.exportAtmCheckpointSnapshot\(/g)).toHaveLength(1);
+    const handler = panelSource.split("const doExport = ")[1].split("\n  };")[0];
+    expect(handler).toContain("api.exportAtmCheckpointSnapshot(");
+    expect(apiSource.match(/"export_atm_checkpoint_snapshot"/g)).toHaveLength(1);
+    expect(apiSource).toContain('call<ExportCheckpointResult>("export_atm_checkpoint_snapshot", { request })');
+    expect(panelSource).not.toContain("Yazma yapılmaz; hiçbir şey kaydedilmez.");
   });
 });
