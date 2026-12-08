@@ -940,10 +940,11 @@ fn the_v1_checkpoint_tool_is_unchanged_and_v2_is_added() {
             "atm_runtime_status_v2",
             "atm_checkpoint_summary_v1",
             "atm_checkpoint_summary_v2",
-            "atm_install_proposal_v1"
+            "atm_install_proposal_v1",
+            "atm_proposal_status_v1"
         ]
     );
-    assert_eq!(tools::definitions().len(), 6);
+    assert_eq!(tools::definitions().len(), 7);
     let args = json!({"commitSha": SHA, "runId": 5, "runAttempt": 1});
     let map = args.as_object().expect("object");
     match tools::dispatch(tools::T_CHECKPOINT, map) {

@@ -274,3 +274,32 @@ fn dependency_manifest_is_pinned_narrow_and_standalone() {
 #[test]
 #[ignore = "T25 is verified with `git status` / `cargo metadata` in the real worktree, not inside a bundle"]
 fn t25_repository_boundary_is_checked_outside_cargo() {}
+
+/// RT-07 (review M2): the end-to-end feature is off by default, refused in release builds, and changes one function only.
+#[test]
+fn rt07_the_synthetic_e2e_feature_is_pinned() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let features = toml.split("[features]\n").nth(1).expect("features section").split("\n[").next().unwrap();
+    let keys: Vec<&str> = features.lines().filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty()).collect();
+    assert_eq!(keys, ["default = []", "synthetic-e2e = []"]);
+    let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    assert!(lib.contains(
+        "#[cfg(all(feature = \"synthetic-e2e\", not(debug_assertions)))]\ncompile_error!(\"synthetic-e2e is a CI test feature; it must never be part of a release build\");"
+    ));
+    let mut sites = 0;
+    for (name, src) in sources() {
+        let n = code(&src).matches("feature = \"").count();
+        match name.as_str() {
+            "lib.rs" => assert_eq!(n, 1, "lib.rs: only the release guard"),
+            "tools.rs" => {
+                assert_eq!(n, 2, "tools.rs: one synthetic function and its empty twin");
+                assert!(src.contains("#[cfg(feature = \"synthetic-e2e\")]\nfn synthetic_e2e_entry(id: &str)"));
+                assert!(src.contains("#[cfg(not(feature = \"synthetic-e2e\"))]\nfn synthetic_e2e_entry(_id: &str)"));
+            }
+            _ => assert_eq!(n, 0, "{name} has a feature switch"),
+        }
+        sites += n;
+    }
+    assert_eq!(sites, 3);
+}

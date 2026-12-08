@@ -191,6 +191,7 @@ describe("catalog -> preview -> confirm -> result -> installed details", () => {
     const failed: InstallResult = {
       outcome: "failed", auditRecorded: true, action: "install", entryId: HELLO, version: "1.0.0", code: "fs_io", message: "Disk yazma hatası (örneğin yer kalmadı). İşlem geri alındı. Geri alma durumu: KISMEN geri alındı; bir kişinin bakması gerekiyor",
       receipt: null, rollback: { status: "partial", undone: ["hazırlık klasörü kaldırıldı"], notUndone: ["version folder: kayıtla eşleşmeyen bir dosya var; dokunulmadı"], notCovered: ["tool_user_data"] }, state: toolState(HELLO, "failed_needs_attention", { reasons: [{ code: "unfinished_transaction", text: "Yarım kalmış bir işlem var." }] }),
+      mcpStatus: null,
     };
     backend.install.nextConfirm = failed;
     await userEvent.click(screen.getByRole("checkbox", { name: /okudum ve anladım/ }));
@@ -199,6 +200,21 @@ describe("catalog -> preview -> confirm -> result -> installed details", () => {
     expect(screen.getByText("KISMEN geri alındı — bir kişinin bakması gerekiyor")).toBeInTheDocument();
     expect(screen.getByText(/Geri ALINAMAYANLAR/)).toBeInTheDocument();
     expect(screen.getByText(/kayıtla eşleşmeyen bir dosya var; dokunulmadı/)).toBeInTheDocument();
+  });
+
+  it("RT-07: an MCP-bound answer names the status record state and its operation id, and says it is not an authorization", async () => {
+    const panel = await openCatalog("available");
+    await userEvent.click(panel.getByRole("button", { name: "Kurulum önizlemesini aç" }));
+    await screen.findByRole("heading", { name: /Kurulum önizlemesi/ });
+    backend.install.nextConfirm = {
+      outcome: "refused", auditRecorded: true, action: "install", entryId: HELLO, version: null, code: "preview_stale", message: "Önizlemeden sonra bir şey değişti.",
+      receipt: null, rollback: null, state: null, mcpStatus: { write: "NOT_WRITTEN_IN_THIS_BUILD", operationId: "0123456789abcdef".repeat(2) },
+    };
+    await userEvent.click(screen.getByRole("checkbox", { name: /okudum ve anladım/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Onaylıyorum ve kur" }));
+    const note = await screen.findByText(/MCP durum kaydı: bu derlemede yazılmaz/);
+    expect(note).toHaveTextContent("0123456789abcdef0123456789abcdef");
+    expect(note).toHaveTextContent("Bir yetki değildir.");
   });
 
   it("an installed tool can be removed through its own preview and confirmation, and shows as removed", async () => {
@@ -267,8 +283,8 @@ describe("audit honesty (Issue #22) and the local-use licence in the real compon
     backend.install.nextConfirm = {
       outcome: "needs_attention", auditRecorded: false, action: "install", entryId: HELLO, version: "1.0.0", code: "audit_outcome_not_persisted",
       message: "İşlem YAPILDI ve doğrulandı, ancak denetim kaydı yazılamadı. Gerçek durum ve makbuz doğrudur.",
-      receipt: { txnId: `txn-${"b".repeat(32)}`, action: "install", version: "1.0.0", completedAt: "2027-01-01T12:00:00Z", artifactSha256: "ab".repeat(32), kept: [] },
-      rollback: null, state: attention,
+      receipt: { txnId: `txn-${"b".repeat(32)}`, action: "install", version: "1.0.0", completedAt: "2027-01-01T12:00:00Z", artifactSha256: "ab".repeat(32), kept: [], receiptDigest: "cd".repeat(32) },
+      rollback: null, state: attention, mcpStatus: null,
     };
     // (the real backend's state after the operation is what the panel reloads once the answer is in)
     backend.install.states.set(HELLO, attention);

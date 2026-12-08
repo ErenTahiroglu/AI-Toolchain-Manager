@@ -11,8 +11,14 @@ always answers `NOT_ASSESSED`, and the MCP server must not call GitHub itself (E
 Goals: (G1) a person can hand ONE recent desktop ECE result to the local MCP server by an explicit action; (G2) the MCP host can read
 it as a labelled, unattested machine observation with its exact provenance and age; (G3) every failure is a closed non-success state.
 
-Non-goals: no attestation or signature; no human-decision record; no network access from MCP; no automatic or background export;
-no second ECE verifier; no history of results; no cleanup of other files; no real installation decision is based on it.
+Non-goals: no attestation or signature; no human-decision record; no network access from MCP; no automatic or background export
+of the checkpoint snapshot; no second ECE verifier; no history of results; no cleanup of other files; no real installation decision is
+based on it.
+
+RT-07 amendment (owner decision 2026-12-08, option A): the SAME folder holds a second closed file, `proposal-status.v1.json`, written by
+the desktop after a person confirms a preview that carries an MCP proposal selector (`docs/mcp60/RT07_PROPOSAL_STATUS_DESIGN.md`). That
+write is not a background export of the checkpoint snapshot, and in this build it exists in TEST builds only (release, `synthetic-pilot`
+and `jq-pilot` builds answer `NOT_WRITTEN_IN_THIS_BUILD`), so it cannot reach the owner's real profile.
 
 Baseline: `review/mcp60-s1-windows-v3` at `9dbf1527` (C1a). C0 validator: `atm-mcp/src/snapshot.rs`. C1a serializer/writer:
 `src-tauri/src/mcp_snapshot.rs`. ECE command: `src-tauri/src/ece_ci_live.rs` + `commands::assess_atm_checkpoint`.
@@ -254,11 +260,13 @@ null kind; an assessed CI failure; an extra-job policy failure; null `error`/`pr
 
 ### 4.4 End-to-end evidence (CI runners only)
 
-A `#[ignore]`d `src-tauri` test (`e2e_export_writes_the_snapshot_for_the_mcp_reader`), run explicitly by the CI step with
-`ATM_E2E_SNAPSHOT_ANCHOR` set, runs the real export path (Recorder → prepare → write_prepared) with the CURRENT time into that folder. On the
-ephemeral CI runner the folder is the runner's own real application folder (the step creates `<LocalAppData>\\com.erentahiroglu.aitoolchainmanager`
-or `~/Library/Application Support/com.erentahiroglu.aitoolchainmanager` with a plain `mkdir -p`, because no WebView2 ever ran there). Then an `atm-mcp` process test, active
-only when `ATM_MCP_E2E_EXPECT` is set, starts the built server binary with no override and calls `atm_checkpoint_summary_v2`. This proves
+A `#[ignore]`d `src-tauri` test (`e2e_export_writes_the_snapshot_for_the_mcp_reader`), run explicitly by the CI step, runs the real export
+path (Recorder → prepare → write_prepared) with the CURRENT time. RT-07 (review B2): the folder is NOT taken from the environment. The
+test guard `e2e_guard` derives it from the OS identity (token / user database) and refuses anywhere but the GitHub-hosted runner account
+(`runneradmin` on Windows, `runner` on macOS); the CI variables and a hosted-image marker are extra, weaker checks. The test creates the
+application folder if it is missing (no WebView2 ever ran there), requires the snapshot to be absent, and requires the outcome `Created`
+(never a replacement). Then the `#[ignore]`d `atm-mcp` test `e2e_v2_reports_the_desktop_export` starts the built server binary with no
+override and calls `atm_checkpoint_summary_v2`. This proves
 typed report → serializer → writer → fixed file → reader → C0 → v2 with controlled fixture reports. It is NOT live ECE evidence.
 
 ## 5. Threat model and limits

@@ -10,6 +10,12 @@ publish = false
 # Standalone package: NOT a member of any workspace and independent of src-tauri.
 [workspace]
 
+[features]
+default = []
+# RT-07: the CI end-to-end test ONLY. It adds exactly one proposable id, `synthetic-hello`, to `atm_install_proposal_v1`; every other
+# tool and the catalog data are unchanged. A release build with it is a compile error (`src/lib.rs`).
+synthetic-e2e = []
+
 [dependencies]
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-io"] }
 tokio = { version = "1", default-features = false, features = ["rt", "io-std", "io-util", "macros", "time"] }

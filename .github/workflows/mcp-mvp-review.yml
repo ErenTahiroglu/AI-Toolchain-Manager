@@ -146,20 +146,45 @@ jobs:
           if tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -q 'NOT_RUN'; then tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -B2 'NOT_RUN'; echo "NOT_RUN markers present: not a pass"; exit 1; fi
 
       - name: End-to-end desktop export then MCP v2 read (this runner's own application folder)
+        # RT-07 (review B2): no anchor from the environment. The test derives it from the OS identity (e2e_guard) and refuses anywhere but
+        # the hosted runner account; it creates the snapshot and never replaces one.
+        if: runner.environment == 'github-hosted'
+        env:
+          ATM_E2E_RUN_ID: ${{ github.run_id }}
         run: |
-          # The ephemeral runner never ran the desktop app, so its application folder does not exist yet: create it like WebView2 would.
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            APP_UNIX="$(cygpath -u "$LOCALAPPDATA")/com.erentahiroglu.aitoolchainmanager"
-            mkdir -p "$APP_UNIX"
-            ANCHOR="$(cygpath -w "$APP_UNIX")"
-          else
-            ANCHOR="$HOME/Library/Application Support/com.erentahiroglu.aitoolchainmanager"
-            mkdir -p "$ANCHOR"
-          fi
-          (cd src-tauri && ATM_E2E_SNAPSHOT_ANCHOR="$ANCHOR" cargo test --locked --target "$TARGET" --lib e2e_export_writes_the_snapshot_for_the_mcp_reader -- --ignored --show-output) 2>&1 | tee "$RUNNER_TEMP/e2e-export.log"
+          (cd src-tauri && cargo test --locked --target "$TARGET" --lib e2e_export_writes_the_snapshot_for_the_mcp_reader -- --ignored --show-output) 2>&1 | tee "$RUNNER_TEMP/e2e-export.log"
           tr -d '\r' < "$RUNNER_TEMP/e2e-export.log" | grep -E '^E2E_EXPORT outcome=Created ' || { echo "E2E export did not create the snapshot"; exit 1; }
           (cd atm-mcp && cargo test --locked --target "$TARGET" --test e2e -- --ignored --show-output) 2>&1 | tee "$RUNNER_TEMP/e2e-mcp.log"
           tr -d '\r' < "$RUNNER_TEMP/e2e-mcp.log" | grep -E '^E2E_MCP snapshotStatus=DESKTOP_REPORTED ' || { echo "the MCP server did not report the exported snapshot"; exit 1; }
+
+      - name: RT-07 end-to-end chain (real MCP binary, desktop confirmation, real MCP binary; hosted runner account only)
+        if: runner.environment == 'github-hosted'
+        env:
+          ATM_E2E_RUN_ID: ${{ github.run_id }}
+        run: |
+          fail() { echo "RT07_E2E_FAILED: $*"; exit 1; }
+          # the release binary is built WITHOUT the test feature and must not contain the synthetic id
+          (cd atm-mcp && cargo build --locked --release --target "$TARGET")
+          BIN="atm-mcp/target/$TARGET/release/atm-mcp"; [ "$RUNNER_OS" = "Windows" ] && BIN="$BIN.exe"
+          if grep -a -q 'synthetic-hello' "$BIN"; then fail "the release binary contains the synthetic id"; fi
+          echo "RT07_RELEASE_BINARY_WITHOUT_SYNTHETIC_ID"
+          cd atm-mcp
+          cargo clippy --locked --target "$TARGET" --all-targets --features synthetic-e2e -- -D warnings
+          cargo test --locked --target "$TARGET" --features synthetic-e2e --test e2e_chain 2>&1 | tee "$RUNNER_TEMP/rt07-feature.log"
+          # step 1: the real binary proposes synthetic-hello
+          cargo test --locked --target "$TARGET" --features synthetic-e2e --test e2e_chain e2e_chain_1_propose -- --ignored --exact --show-output 2>&1 | tee "$RUNNER_TEMP/rt07-1.log"
+          SEL="$(tr -d '\r' < "$RUNNER_TEMP/rt07-1.log" | sed -n 's/^E2E_CHAIN_SELECTOR=\([0-9a-f]\{64\}\)$/\1/p' | head -n 1)"
+          [ "${#SEL}" -eq 64 ] || fail "no selector from step 1"
+          # step 2: the desktop confirms the preview opened with that selector and CREATES the status record (guarded)
+          (cd ../src-tauri && ATM_E2E_SELECTOR="$SEL" cargo test --locked --target "$TARGET" --lib rt07_e2e_chain_2_desktop -- --ignored --show-output) 2>&1 | tee "$RUNNER_TEMP/rt07-2.log"
+          LINE="$(tr -d '\r' < "$RUNNER_TEMP/rt07-2.log" | grep -E '^E2E_CHAIN_DESKTOP write=WRITTEN outcome=COMPLETED ' | head -n 1)"
+          [ -n "$LINE" ] || fail "the desktop step did not write the record"
+          PLAN="$(echo "$LINE" | sed -n 's/.* planReference=\([0-9a-f]\{64\}\) .*/\1/p')"
+          OPID="$(echo "$LINE" | sed -n 's/.* operationId=\([0-9a-f]\{32\}\) .*/\1/p')"
+          [ "${#PLAN}" -eq 64 ] && [ "${#OPID}" -eq 32 ] || fail "plan reference or operation id missing"
+          # step 3: the real binary reports the record, bound to the selector, the plan reference and the operation id
+          ATM_E2E_SELECTOR="$SEL" ATM_E2E_PLAN_REFERENCE="$PLAN" ATM_E2E_OPERATION_ID="$OPID" cargo test --locked --target "$TARGET" --features synthetic-e2e --test e2e_chain e2e_chain_3_status -- --ignored --exact --show-output 2>&1 | tee "$RUNNER_TEMP/rt07-3.log"
+          tr -d '\r' < "$RUNNER_TEMP/rt07-3.log" | grep -E '^E2E_CHAIN_STATUS statusState=DESKTOP_REPORTED outcome=COMPLETED planMatches=true operationMatches=true mismatchReason=STATUS_PROPOSAL_MISMATCH$' || fail "the MCP server did not report the record as bound"
 
       - name: Existing Python contract checks
         run: |

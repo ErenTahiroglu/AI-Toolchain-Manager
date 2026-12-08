@@ -73,9 +73,9 @@ export const makePreview = (m: InstallMock, entryId: string, action: InstallActi
   };
 };
 
-export const refused = (code: string, message: string): InstallResult => ({ outcome: "refused", auditRecorded: true, action: null, entryId: null, version: null, code, message, receipt: null, rollback: null, state: null });
+export const refused = (code: string, message: string): InstallResult => ({ outcome: "refused", auditRecorded: true, action: null, entryId: null, version: null, code, message, receipt: null, rollback: null, state: null, mcpStatus: null });
 
-const receipt = (action: "install" | "uninstall") => ({ txnId: `txn-${"a".repeat(32)}`, action, version: "1.0.0", completedAt: "2027-01-01T12:00:00Z", artifactSha256: action === "install" ? SHA : null, kept: ["user_data"] });
+const receipt = (action: "install" | "uninstall") => ({ txnId: `txn-${"a".repeat(32)}`, action, version: "1.0.0", completedAt: "2027-01-01T12:00:00Z", artifactSha256: action === "install" ? SHA : null, kept: ["user_data"], receiptDigest: "c".repeat(64) });
 
 export function installCommand(b: { entries: { entryId: string; removedAt: string | null }[]; install: InstallMock }, cmd: string, args?: Record<string, unknown>): { handled: boolean; value?: unknown } {
   const m = b.install;
@@ -121,9 +121,9 @@ export function installCommand(b: { entries: { entryId: string; removedAt: strin
         return { handled: true, value: forced };
       }
       if (offer.action === "install") {
-        return done(toolState(offer.entryId, "installed_verified"), { outcome: "completed", auditRecorded: true, action: "install", entryId: offer.entryId, version: "1.0.0", code: null, message: "Kurulum tamamlandı ve doğrulandı. Hiçbir program çalıştırılmadı.", receipt: receipt("install"), rollback: null, state: null });
+        return done(toolState(offer.entryId, "installed_verified"), { outcome: "completed", auditRecorded: true, action: "install", entryId: offer.entryId, version: "1.0.0", code: null, message: "Kurulum tamamlandı ve doğrulandı. Hiçbir program çalıştırılmadı.", receipt: receipt("install"), rollback: null, state: null, mcpStatus: null });
       }
-      return done(toolState(offer.entryId, "removed"), { outcome: "completed", auditRecorded: true, action: "uninstall", entryId: offer.entryId, version: "1.0.0", code: null, message: "Kaldırma tamamlandı. Aracın kendi kullanıcı verisine dokunulmadı.", receipt: receipt("uninstall"), rollback: null, state: null });
+      return done(toolState(offer.entryId, "removed"), { outcome: "completed", auditRecorded: true, action: "uninstall", entryId: offer.entryId, version: "1.0.0", code: null, message: "Kaldırma tamamlandı. Aracın kendi kullanıcı verisine dokunulmadı.", receipt: receipt("uninstall"), rollback: null, state: null, mcpStatus: null });
     }
     case "get_installed_details": {
       const id = String(args?.entryId);

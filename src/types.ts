@@ -604,7 +604,7 @@ export interface PreviewContent {
   mcpProposalDigest?: string;
 }
 export interface InstallPreview { offerId: string; createdAt: string; expiresAt: string; previewDigest: string; content: PreviewContent }
-export interface ReceiptView { txnId: string; action: "install" | "update" | "uninstall"; version: string | null; completedAt: string; artifactSha256: string | null; kept: string[] }
+export interface ReceiptView { txnId: string; action: "install" | "update" | "uninstall"; version: string | null; completedAt: string; artifactSha256: string | null; kept: string[]; receiptDigest: string }
 export interface RollbackOutcome { status: string; undone: string[]; notUndone: string[]; notCovered: string[] }
 export interface InstallResult {
   /** needs_attention: the operation happened (and is true on disk) but its audit outcome could not be persisted or the state could not be read back. */
@@ -618,6 +618,13 @@ export interface InstallResult {
   receipt: ReceiptView | null;
   rollback: RollbackOutcome | null;
   state: ToolState | null;
+  /** RT-07: only after confirming a preview that carried an MCP proposal; null otherwise. */
+  mcpStatus: McpStatusView | null;
+}
+/** RT-07: what happened to the MCP status record (a same-user-writable, unattested desktop report). */
+export interface McpStatusView {
+  write: "WRITTEN" | "NOT_WRITTEN" | "STATE_UNCERTAIN" | "PREVIOUS_DISPLACED" | "NOT_WRITTEN_IN_THIS_BUILD";
+  operationId: string;
 }
 export interface InstalledDetails {
   entryId: string;

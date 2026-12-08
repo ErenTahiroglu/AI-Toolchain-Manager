@@ -43,6 +43,8 @@ mod device_trust;
 mod diagnostics;
 mod discovery;
 mod discovery_probe;
+#[cfg(test)]
+mod e2e_guard;
 mod ece_ci;
 mod ece_ci_live;
 #[cfg(test)]
@@ -71,6 +73,9 @@ mod mcp_read;
 mod mcp_snapshot;
 #[cfg(test)]
 mod mcp_snapshot_tests;
+mod mcp_status;
+#[cfg(test)]
+mod mcp_status_tests;
 mod os_approval;
 mod os_hello;
 mod pilot_allowance;

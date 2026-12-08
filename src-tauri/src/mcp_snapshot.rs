@@ -10,8 +10,9 @@
 //!   code) supplies. It uses `managed_fs` only. The names are compile-time constants: no UI value, no MCP value and no caller value
 //!   chooses a path.
 //!
-//! WHAT THIS IS NOT. Since S2-C1b it is reachable ONLY through `mcp_export.rs`, which only the explicit, user-requested command
-//! `export_atm_checkpoint_snapshot` calls (a test pins this). It records nothing after an assessment. It does not read the snapshot back for any consumer. The label
+//! WHAT THIS IS NOT. Since S2-C1b the checkpoint snapshot is reachable ONLY through `mcp_export.rs`, which only the explicit,
+//! user-requested command `export_atm_checkpoint_snapshot` calls (a test pins this). RT-07 adds ONE more caller, `mcp_status.rs`, for the
+//! second closed file (`EvidenceFile::ProposalStatus`); it writes only to an anchor that test code supplies (see that module). It records nothing after an assessment. It does not read the snapshot back for any consumer. The label
 //! `DESKTOP_REPORTED_UNATTESTED` is exact: a same-user file can be forged, so the snapshot is neither a signature, nor an
 //! attestation, nor an independent review, nor a human authorization. `recordedAt` is the time the CALLER says the assessment
 //! finished; this module does not verify it against anything.
@@ -68,6 +69,35 @@ pub const MAX_RECORDED_AT_UNIX: i64 = 4_133_980_799;
 /// Fixed names. All pass `managed_fs::valid_name`.
 pub const SNAPSHOT_DIR: &str = "mcp-evidence";
 pub const SNAPSHOT_FILE: &str = "ece-checkpoint.v1.json";
+/// RT-07: the desktop's latest MCP proposal status record (`crate::mcp_status`). Same folder, same writer, same reader in `atm-mcp`.
+pub const STATUS_FILE: &str = "proposal-status.v1.json";
+
+/// The closed set of files this writer may store. It mirrors `atm-mcp/src/snapshot_reader.rs` `EvidenceFile` (a parity test compares the
+/// names). No caller value chooses a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceFile {
+    CheckpointSnapshot,
+    ProposalStatus,
+}
+
+impl EvidenceFile {
+    pub fn name(self) -> &'static str {
+        match self {
+            EvidenceFile::CheckpointSnapshot => SNAPSHOT_FILE,
+            EvidenceFile::ProposalStatus => STATUS_FILE,
+        }
+    }
+}
+
+/// What the writer may do with a file that is already at the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// Replace exactly the checked plain file (THE RESERVED SLOT below).
+    ReplaceOwn,
+    /// RT-07 E2E: never replace. An existing entry of any kind is refused (`DestinationRefused(Exists)`) and left untouched, so this mode
+    /// never moves aside or deletes a file that it did not create.
+    CreateOnly,
+}
 const STAGE_PREFIX: &str = "stage-";
 const STAGE_SUFFIX: &str = ".tmp";
 /// Windows only: the temporary name of the moved-aside previous record during a replacement (step 4a).
@@ -198,6 +228,12 @@ pub fn outcome_of_replace(r: ReplaceOutcome) -> WriteOutcome {
 
 /// Stores `bytes` as the one snapshot file below `anchor`. See the module text for every step and every limit.
 pub fn write(anchor: &Dir, bytes: &[u8]) -> Result<Written, Failure> {
+    write_file(anchor, EvidenceFile::CheckpointSnapshot, Slot::ReplaceOwn, bytes)
+}
+
+/// The same steps for one of the closed evidence files. `Slot::CreateOnly` refuses any existing entry at the name.
+pub fn write_file(anchor: &Dir, file: EvidenceFile, slot: Slot, bytes: &[u8]) -> Result<Written, Failure> {
+    let name = file.name();
     if bytes.is_empty() || bytes.len() > MAX_SNAPSHOT_BYTES {
         return Err(Failure::before_publication(WriteError::InvalidInput, false));
     }
@@ -208,7 +244,7 @@ pub fn write(anchor: &Dir, bytes: &[u8]) -> Result<Written, Failure> {
         Ok(identity) => identity,
         Err((created, error)) => return Err(Failure::before_publication(error, remove_own_stage(&folder, &stage_name, created))),
     };
-    let outcome = match publish(&folder, &stage_name, staged) {
+    let outcome = match publish(&folder, &stage_name, staged, name, slot) {
         Ok(outcome) => outcome,
         Err(PublishFailure { error, publication }) => {
             let staging_left_behind = match publication {
@@ -229,9 +265,8 @@ pub fn write(anchor: &Dir, bytes: &[u8]) -> Result<Written, Failure> {
         publication: Publication::Published,
         displaced_kept: outcome == WriteOutcome::ReplacedOldKept,
     };
-    let published =
-        if fault::take(fault::Fault::ReadBack) { Err(FsError::Io) } else { folder.read_file(SNAPSHOT_FILE, MAX_SNAPSHOT_BYTES as u64) }
-            .map_err(|e| after(WriteError::PublishedUnreadable(e)))?;
+    let published = if fault::take(fault::Fault::ReadBack) { Err(FsError::Io) } else { folder.read_file(name, MAX_SNAPSHOT_BYTES as u64) }
+        .map_err(|e| after(WriteError::PublishedUnreadable(e)))?;
     if published != bytes || fault::take(fault::Fault::PublishedMismatch) {
         return Err(after(WriteError::PublishedMismatch));
     }
@@ -295,12 +330,13 @@ fn moved(f: MoveFailure) -> PublishFailure {
     }
 }
 
-fn publish(folder: &Dir, stage_name: &str, staged: Identity) -> Result<WriteOutcome, PublishFailure> {
+fn publish(folder: &Dir, stage_name: &str, staged: Identity, name: &str, slot: Slot) -> Result<WriteOutcome, PublishFailure> {
     let refused = |error: WriteError| PublishFailure { error, publication: Publication::NotPublished };
-    let current = folder.stat(SNAPSHOT_FILE).map_err(|e| refused(WriteError::DestinationRefused(e)))?;
+    let current = folder.stat(name).map_err(|e| refused(WriteError::DestinationRefused(e)))?;
     match current {
-        None => folder.move_file_tracked(stage_name, folder, SNAPSHOT_FILE, Some(staged)).map(|()| WriteOutcome::Created).map_err(moved),
-        Some(old) if old.kind == Kind::File && old.links == 1 => replace_checked(folder, stage_name, staged, old.identity),
+        None => folder.move_file_tracked(stage_name, folder, name, Some(staged)).map(|()| WriteOutcome::Created).map_err(moved),
+        Some(_) if slot == Slot::CreateOnly => Err(refused(WriteError::DestinationRefused(FsError::Exists))),
+        Some(old) if old.kind == Kind::File && old.links == 1 => replace_checked(folder, stage_name, staged, old.identity, name),
         Some(old) => Err(refused(WriteError::DestinationRefused(match (old.kind, old.links) {
             (Kind::Link, _) => FsError::Link,
             (Kind::File, _) => FsError::Changed,
@@ -311,24 +347,24 @@ fn publish(folder: &Dir, stage_name: &str, staged: Identity) -> Result<WriteOutc
 
 /// macOS (and other non-Windows builds): one atomic exchange of the names, verified afterwards and swapped back when wrong.
 #[cfg(not(windows))]
-fn replace_checked(folder: &Dir, stage_name: &str, staged: Identity, old: Identity) -> Result<WriteOutcome, PublishFailure> {
-    folder.replace_owned_file_tracked(stage_name, folder, SNAPSHOT_FILE, staged, old).map(outcome_of_replace).map_err(moved)
+fn replace_checked(folder: &Dir, stage_name: &str, staged: Identity, old: Identity, name: &str) -> Result<WriteOutcome, PublishFailure> {
+    folder.replace_owned_file_tracked(stage_name, folder, name, staged, old).map(outcome_of_replace).map_err(moved)
 }
 
 /// Windows: steps 4a to 4c of the module text. Every rename is bound to a handle whose identity was checked; no name is replaced.
 #[cfg(windows)]
-fn replace_checked(folder: &Dir, stage_name: &str, staged: Identity, old: Identity) -> Result<WriteOutcome, PublishFailure> {
+fn replace_checked(folder: &Dir, stage_name: &str, staged: Identity, old: Identity, name: &str) -> Result<WriteOutcome, PublishFailure> {
     let aside = format!("{ASIDE_PREFIX}{}{STAGE_SUFFIX}", uuid::Uuid::new_v4().simple());
     // 4a: exactly the checked old file leaves the name (a different file there now is refused, not moved)
-    folder.move_file_tracked(SNAPSHOT_FILE, folder, &aside, Some(old)).map_err(moved)?;
+    folder.move_file_tracked(name, folder, &aside, Some(old)).map_err(moved)?;
     // 4b: the new file takes the free name; the OS refuses atomically if anything appeared there meanwhile
-    if let Err(f) = folder.move_file_tracked(stage_name, folder, SNAPSHOT_FILE, Some(staged)) {
+    if let Err(f) = folder.move_file_tracked(stage_name, folder, name, Some(staged)) {
         let failed = moved(f);
         if failed.publication == Publication::Uncertain {
             return Err(failed);
         }
         // put exactly the old file back; if the name is taken now, keep it aside and say so
-        let back = folder.move_file_tracked(&aside, folder, SNAPSHOT_FILE, Some(old));
+        let back = folder.move_file_tracked(&aside, folder, name, Some(old));
         let publication = if back.is_ok() { Publication::NotPublished } else { Publication::PreviousDisplaced };
         return Err(PublishFailure { error: failed.error, publication });
     }

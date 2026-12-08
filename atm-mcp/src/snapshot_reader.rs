@@ -1,7 +1,8 @@
-//! S2-C2: the ONE file read of this server — the desktop-exported ECE checkpoint snapshot at a fixed location.
+//! S2-C2 / RT-07: the only file reads of this server — two fixed files in one fixed folder: the desktop-exported ECE checkpoint
+//! snapshot and (RT-07) the desktop's latest proposal status record. The caller chooses one of the closed `EvidenceFile` values.
 //!
 //! Contract: `docs/mcp60/C1B_C2_STORAGE_AND_TRUST_CONTRACT.md`, sections 2 and 4.1. This is the only file in the package that may use a
-//! file API or `unsafe` (a source-scan test pins that). It opens exactly one fixed folder and one fixed file name for reading. It never
+//! file API or `unsafe` (a source-scan test pins that). It opens exactly one fixed folder and one of two fixed file names for reading. It never
 //! creates, changes, renames, deletes or lists anything, it follows no link, and it returns closed reasons only: no path and no OS error
 //! text leaves this module.
 //!
@@ -34,6 +35,24 @@ use std::path::{Path, PathBuf};
 pub const APP_FOLDER: &str = "com.erentahiroglu.aitoolchainmanager";
 pub const SNAPSHOT_DIR: &str = "mcp-evidence";
 pub const SNAPSHOT_FILE: &str = "ece-checkpoint.v1.json";
+/// RT-07: the second fixed file in the same folder (the desktop's latest MCP proposal status record).
+pub const STATUS_FILE: &str = "proposal-status.v1.json";
+
+/// RT-07: the closed set of files this reader may open. There is no name input: a caller can only choose one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceFile {
+    CheckpointSnapshot,
+    ProposalStatus,
+}
+
+impl EvidenceFile {
+    pub fn name(self) -> &'static str {
+        match self {
+            EvidenceFile::CheckpointSnapshot => SNAPSHOT_FILE,
+            EvidenceFile::ProposalStatus => STATUS_FILE,
+        }
+    }
+}
 /// The exact protected DACL the desktop writer sets on `mcp-evidence` (same text as `src-tauri/src/managed_fs_windows.rs`).
 pub const OWNER_ONLY_SDDL: &str = "D:P(A;OICI;FA;;;OW)";
 /// Read at most this many bytes. One more than the C0 limit, so an oversized file is seen as oversized and not cut.
@@ -93,8 +112,13 @@ pub fn now_unix() -> Option<i64> {
 
 /// The production read: the native location only. There is no override.
 pub fn read_snapshot() -> Result<Vec<u8>, ReadFailure> {
+    read_evidence(EvidenceFile::CheckpointSnapshot)
+}
+
+/// RT-07: the production read of one of the closed evidence files.
+pub fn read_evidence(which: EvidenceFile) -> Result<Vec<u8>, ReadFailure> {
     let base = os::base().ok_or(ReadFailure::LocationUnavailable)?;
-    read_under(&base)
+    read_file_under(&base, which, &mut |_| {})
 }
 
 /// Test evidence only (RT-02): the native per-user base (LocalAppData / Application Support), so that a test can show that the process
@@ -106,13 +130,20 @@ pub fn base_location() -> Option<PathBuf> {
 
 /// The testable core: `base` plays the role of LocalAppData / Application Support. It must be absolute and free of links.
 pub fn read_under(base: &Path) -> Result<Vec<u8>, ReadFailure> {
-    read_under_observed(base, &mut |_| {})
+    read_file_under(base, EvidenceFile::CheckpointSnapshot, &mut |_| {})
 }
 
 /// `read_under` with a callback at fixed steps: `"folder-checked"` (the evidence folder is open and checked, the file is not yet open)
 /// and `"file-opened"` (the file is open, nothing read). Tests use it to replace folders or files between the steps.
 #[doc(hidden)]
 pub fn read_under_observed(base: &Path, observe: &mut dyn FnMut(&'static str)) -> Result<Vec<u8>, ReadFailure> {
+    read_file_under(base, EvidenceFile::CheckpointSnapshot, observe)
+}
+
+/// The one algorithm for every evidence file (RT-02 steps 1 to 5). `which` only selects the fixed file name in the checked folder.
+#[doc(hidden)]
+pub fn read_file_under(base: &Path, which: EvidenceFile, observe: &mut dyn FnMut(&'static str)) -> Result<Vec<u8>, ReadFailure> {
+    let file_name = which.name();
     if !base.is_absolute() {
         return Err(ReadFailure::LocationUnavailable);
     }
@@ -135,7 +166,7 @@ pub fn read_under_observed(base: &Path, observe: &mut dyn FnMut(&'static str)) -
     observe("folder-checked");
 
     // Step 4: the file, relative to the checked folder handle; checks through its own handle.
-    let mut file = os::open_child_file(&dir, SNAPSHOT_FILE)?;
+    let mut file = os::open_child_file(&dir, file_name)?;
     observe("file-opened");
     let first = os::handle_identity(&file)?;
     if !first.plain_file {
@@ -166,7 +197,7 @@ pub fn read_under_observed(base: &Path, observe: &mut dyn FnMut(&'static str)) -
     if read_bounded(&mut file)? != bytes {
         return Err(ReadFailure::ChangedDuringRead);
     }
-    match os::child_identity(&dir, SNAPSHOT_FILE) {
+    match os::child_identity(&dir, file_name) {
         Ok(now) if now == first => Ok(bytes),
         _ => Err(ReadFailure::ChangedDuringRead),
     }

@@ -399,7 +399,7 @@ fn evaluate(snapshot: Option<&[u8]>, request: &CheckpointRequest, now_unix: i64)
 }
 
 /// The exact key set of an object. Keys are unique here because duplicates were refused earlier.
-fn keys_are(value: &Value, expected: &[&str]) -> bool {
+pub(crate) fn keys_are(value: &Value, expected: &[&str]) -> bool {
     match value.as_object() {
         Some(map) => map.len() == expected.len() && expected.iter().all(|k| map.contains_key(*k)),
         None => false,
@@ -421,7 +421,7 @@ fn has_duplicates<T: PartialEq>(items: &[T]) -> bool {
 }
 
 /// The deepest nesting of `{` and `[` outside strings. The input is already known to be valid JSON.
-fn nesting_depth(bytes: &[u8]) -> usize {
+pub(crate) fn nesting_depth(bytes: &[u8]) -> usize {
     let mut depth = 0usize;
     let mut deepest = 0usize;
     let mut in_string = false;
@@ -454,7 +454,7 @@ fn nesting_depth(bytes: &[u8]) -> usize {
 // Time: `YYYY-MM-DDTHH:MM:SSZ`, UTC only, parsed by hand with checked arithmetic (no clock crate, no overflow)
 // ---------------------------------------------------------------------------------------------------------------------
 
-fn parse_recorded_at(text: &str) -> Option<i64> {
+pub(crate) fn parse_recorded_at(text: &str) -> Option<i64> {
     let b = text.as_bytes();
     if b.len() != 20 {
         return None;

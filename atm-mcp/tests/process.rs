@@ -20,6 +20,7 @@ fn t19_environment_secret_and_working_paths_never_appear_in_output() {
         ("atm_catalog_get_v1", json!({"id": "nope"})),
         ("atm_checkpoint_summary_v1", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 3, "runAttempt": 1})),
         ("atm_checkpoint_summary_v2", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 3, "runAttempt": 1})),
+        ("atm_proposal_status_v1", json!({"proposalDigest": "a".repeat(64)})),
     ];
     calls.push(("atm_catalog_search_v1", json!({"query": "../../secret"})));
     for (name, args) in calls {
@@ -182,6 +183,7 @@ fn t22_server_writes_nothing_under_home_appdata_data_dir_temp_or_cwd() {
         ("atm_catalog_get_v1", json!({"id": "graphify"})),
         ("atm_checkpoint_summary_v1", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 9, "runAttempt": 2})),
         ("atm_checkpoint_summary_v2", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 9, "runAttempt": 2})),
+        ("atm_proposal_status_v1", json!({"proposalDigest": "b".repeat(64)})),
     ]
     .into_iter()
     .enumerate()
@@ -264,6 +266,27 @@ fn v2_on_the_built_process_gives_a_closed_not_assessed_answer_for_an_unexported_
     }
 }
 
+#[test]
+fn rt07_status_on_the_built_process_gives_a_closed_answer_and_leaks_no_path() {
+    let p = Probe::new();
+    let mut s = Session::start(&p, &[]);
+    let r = s.call(modern_call(1, "atm_proposal_status_v1", json!({"proposalDigest": "c".repeat(64)})), 1);
+    let v = r.pointer("/result/structuredContent").cloned().expect("structured result");
+    assert_eq!(v["schema"], "atm.mcp.proposal_status.v1");
+    assert_eq!(v["statusState"], "NOT_ASSESSED", "a test never finds a record for this selector: {v}");
+    let reason = v["reason"].as_str().expect("reason");
+    assert!(atm_mcp::tools::STATUS_REASONS.contains(&reason), "{reason}");
+    assert!(v["observation"].is_null());
+    let bad = s.call(modern_call(2, "atm_proposal_status_v1", json!({"proposalDigest": "../x", "path": "C:/x"})), 2);
+    assert_eq!(bad.pointer("/result/structuredContent/error/code"), Some(&json!("ATM_INPUT_INVALID")));
+    let f = s.finish();
+    assert!(p.listing().is_empty(), "the server wrote nothing");
+    let all = format!("{}\n{}", f.stdout_lines.join("\n"), f.stderr);
+    for needle in ["C:\\", "/Users/", "AppData", "Application Support", "mcp-evidence", "proposal-status"] {
+        assert!(!all.contains(needle), "path fragment {needle:?} leaked");
+    }
+}
+
 // ---- P2-01 / RT-05: complete wire output ---------------------------------------------------------------------------------------------
 /// Measures the RAW stdout line (JSON-RPC envelope + structuredContent + the SDK's text copy + the echoed id) of the largest answers the
 /// real process gives without a desktop export, prints `WIRE_BYTES ...` and checks the derived bounds of `atm_mcp::tools`
@@ -289,6 +312,8 @@ fn p2_01_complete_wire_output_is_measured_and_within_the_documented_bound() {
             (tools::T_STATUS, json!({}), tools::CAP_STATUS),
             (tools::T_CHECKPOINT, json!({"commitSha": sha, "runId": 1, "runAttempt": 1}), tools::CAP_CHECKPOINT),
             (tools::T_CHECKPOINT_V2, json!({"commitSha": sha, "runId": 1, "runAttempt": 1}), tools::CAP_CHECKPOINT_V2),
+            // RT-07: the real reader on the real per-user folder (no record there in a test: NOT_ASSESSED with one reason)
+            (tools::T_PROPOSAL_STATUS, json!({"proposalDigest": "a".repeat(64)}), tools::CAP_PROPOSAL_STATUS),
         ];
         for q in ["a", "e", "i", "o", "t"] {
             c.push((tools::T_SEARCH, json!({"query": q, "limit": 10}), tools::CAP_SEARCH));

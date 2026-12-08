@@ -12,11 +12,12 @@ fixed local file: the checkpoint snapshot that the ATM desktop app writes when a
 lists, renames or deletes. RT-02: it reads no environment variable (the location comes from the process token on Windows and the user
 database on macOS), and it opens every folder and the file relative to the handle of the checked parent, so a replaced folder cannot
 redirect it. The snapshot is an UNATTESTED same-user file: any program of the same
-user can write it.
+user can write it. RT-07 adds ONE more fixed file in the same folder, read by the same reader: the desktop's latest proposal status
+record (`atm_proposal_status_v1`). So the server reads exactly two fixed files, both read only.
 
 ## What it does
 A locally spawned stdio child. One JSON-RPC message per stdout line. It embeds the public catalog (`data/catalog-*.json`, 24 entries) with
-`include_str!` and exposes six closed, versioned, read-only tools:
+`include_str!` and exposes seven closed, versioned, read-only tools:
 
 | Tool | Result |
 |---|---|
@@ -26,11 +27,12 @@ A locally spawned stdio child. One JSON-RPC message per stdout line. It embeds t
 | `atm_checkpoint_summary_v1` | Unchanged: validates commit/run/attempt; always `NOT_ASSESSED` + `LIVE_VERIFICATION_NOT_AVAILABLE_IN_MCP_V1`. |
 | `atm_checkpoint_summary_v2` | Reads the one desktop-exported snapshot and validates it with the C0 rules (`src/snapshot.rs`): `DESKTOP_REPORTED` with the ECE report copied unchanged, or `NOT_ASSESSED` with one closed reason. No ECE call, no network. |
 | `atm_install_proposal_v1` | MVP C (#61) safe part: `id` + `operation` (`install`/`remove`). A typed, digest-bound proposal; always `BLOCKED` with closed blockers, `canExecuteFromMcp: false`, no recipe/artifact/path/command. It cannot approve or execute anything. |
+| `atm_proposal_status_v1` | RT-07: `proposalDigest` (64 lower-case hex). Reads the desktop's LATEST proposal status record (second fixed file in the same owner-only folder, same reader) and reports it as `DESKTOP_REPORTED` (closed fields: selector, plan reference, operation id, outcome, closed code, rollback status, receipt digest) or `NOT_ASSESSED` with one closed reason. Same-user forgeable; not evidence and not an authorization. In this build the desktop writes the record in test builds only. See `docs/mcp60/RT07_PROPOSAL_STATUS_DESIGN.md`. |
 
 Every result has three separate layers: `sourceDeclaration: PRESENT`, `machineObservation: NOT_OBSERVED` (v2 checkpoint: `DESKTOP_REPORTED_UNATTESTED`
 when it reports), `humanDecision: NOT_RECORDED`. No top-level value means accepted, installed, verified, reviewed or authorized; a v2 report may
 carry ECE's own values (for example `VERIFIED_PASS`) inside `observation.report`. Caller input is never echoed.
-Output caps: 16 / 8 / 2 / 2 / 4 / 2 KiB.
+Output caps: 16 / 8 / 2 / 2 / 4 / 2 / 2 KiB.
 Arguments are limited to 1 KiB. `readOnlyHint` etc. are advisory host hints, not operating-system protection.
 
 Protocols: 2026-07-28, 2025-11-25, 2025-06-18 (via `rmcp =3.9.0`, features `server` + `transport-io` only). Handshake, `server/discover`,
@@ -38,7 +40,7 @@ era selection and dispatch are rmcp's. See `GUARD_AUDIT.md` for the wire guard t
 
 ## Not in this package
 No listener, HTTP, SSE, auto-start, GUI, database, file write, child process, ambient credential, ECE call, `.mcp.json` reader,
-install/remove, host configuration write. File read and environment read: only the one snapshot read described above.
+install/remove, host configuration write. File read: only the two fixed-file reads described above. Environment read: none.
 
 ## Files outside `atm-mcp/` that it reads (compile-time inputs; never edited)
 `data/catalog-seed.json`, `data/catalog-candidates-{1b,c01,c02,c03,c04,c05}.json` (embedded), and for parity tests only:
@@ -94,11 +96,11 @@ Additional (P3 output schemas, NOT_RUN): `output_schema_accepts_every_real_succe
 - Not claimed: that any host validates or uses these schemas, or that a schema match shows the output is true.
 
 ## Output size and session bounds (RT-04, RT-05)
-- `dispatch` measures the compact serialized **structured JSON** of a result and refuses it above its cap `S`: 16 / 8 / 2 / 2 / 4 / 2 KiB
-  (search / get / status / checkpoint v1 / checkpoint v2 / proposal).
+- `dispatch` measures the compact serialized **structured JSON** of a result and refuses it above its cap `S`: 16 / 8 / 2 / 2 / 4 / 2 / 2 KiB
+  (search / get / status / checkpoint v1 / checkpoint v2 / proposal / proposal status).
 - The SDK also copies the same JSON as text into `content[0].text`. Compact JSON has no raw control characters, so the escaped copy is at
   most `2*S` (only `"` and a backslash grow). The echoed request id is never longer than it was in the request frame (16 KiB cap).
-- RT-05 derived bounds per answer class (`src/tools.rs`): tool answer `3*S + 300 + id`; `tools/list` `24 KiB + 300 + id`; protocol
+- RT-05 derived bounds per answer class (`src/tools.rs`): tool answer `3*S + 300 + id`; `tools/list` `32 KiB + 300 + id` (RT-07: the seventh tool took the list past 24 KiB); protocol
   error `300 + id + method` (the SDK puts the name of an unknown method into the message; id and name share one frame). `id` and `method`
   are their encoded JSON lengths.
 
@@ -110,12 +112,13 @@ Additional (P3 output schemas, NOT_RUN): `output_schema_accepts_every_real_succe
   | `atm_checkpoint_summary_v1` | 2048 | 22828 |
   | `atm_checkpoint_summary_v2` | 4096 | 28972 |
   | `atm_install_proposal_v1` | 2048 | 22828 |
-  | `tools/list` | 24576 (result) | 41260 |
+  | `atm_proposal_status_v1` | 2048 | 22828 |
+  | `tools/list` | 32768 (result) | 49452 |
   | protocol error | - | 16684 |
 
 - Tests: `tests/wire_bounds.rs` serializes EVERY answer class with the SDK's own encoding (rmcp writes `serde_json` + one newline), with
   the longest plain, quote-escaped and control-character ids a frame can carry: largest search, every get, every proposal, status, v1,
-  successful v2 for every pinned desktop report class, v2 refusal, tool errors, `tools/list`, fixed protocol errors and the unknown-method
+  successful v2 for every pinned desktop report class, v2 refusal, the largest valid proposal status record and a status refusal, tool errors, `tools/list`, fixed protocol errors and the unknown-method
   echo. `tests/process.rs::p2_01_complete_wire_output_is_measured_and_within_the_documented_bound` measures the real process stdout for
   the classes it can produce without a desktop export (a successful v2 answer needs a real export in the per-user folder, which no test
   writes), including `tools/list` and an unknown method with long escaped ids, and prints `WIRE_BYTES ...`.

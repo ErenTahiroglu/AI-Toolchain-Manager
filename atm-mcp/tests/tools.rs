@@ -318,8 +318,8 @@ fn status_v2_states_the_one_file_read_and_nothing_else() {
     let s = run(tools::T_STATUS, json!({})).unwrap();
     assert_eq!(s["schema"], "atm.mcp.runtime_status.v2");
     let c = &s["capabilities"];
-    assert_eq!(c["tools"], 6);
-    assert_eq!(c["fileRead"], "ONE_FIXED_SNAPSHOT_FILE_READ_ONLY");
+    assert_eq!(c["tools"], 7);
+    assert_eq!(c["fileRead"], "TWO_FIXED_EVIDENCE_FILES_READ_ONLY");
     assert_eq!(c["fileWrite"], "NONE_BY_DESIGN");
     assert_eq!(c["network"], "NONE_BY_DESIGN");
     assert_eq!(c["childProcesses"], "NONE_BY_DESIGN");
@@ -340,7 +340,7 @@ fn status_reports_no_machine_specific_value() {
 #[test]
 fn tool_definitions_are_closed_and_strict() {
     let defs = tools::definitions();
-    assert_eq!(defs.len(), 6);
+    assert_eq!(defs.len(), 7);
     for (name, _, input, output) in &defs {
         assert!(tools::TOOL_NAMES.contains(name));
         assert_eq!(input["type"], "object");
@@ -398,6 +398,8 @@ fn pattern_ok(pat: &str, s: &str) -> bool {
     match pat {
         tools::PAT_SHA256 => b.len() == 64 && b.iter().all(hex),
         tools::PAT_COMMIT => b.len() == 40 && b.iter().all(hex),
+        tools::PAT_OPERATION_ID => b.len() == 32 && b.iter().all(hex),
+        tools::PAT_LABEL => (1..=64).contains(&b.len()) && b.iter().all(ident),
         tools::PAT_ID => {
             !b.is_empty()
                 && b.len() <= 64
@@ -586,7 +588,58 @@ fn real_outputs() -> Vec<(&'static str, Value)> {
             out.push((tools::T_PROPOSAL, run(tools::T_PROPOSAL, json!({"id": e.id, "operation": op})).unwrap()));
         }
     }
+    out.extend(status_outputs().into_iter().map(|v| (tools::T_PROPOSAL_STATUS, v)));
     out
+}
+
+/// RT-07: the largest record the validator accepts (longest id, version and code; a receipt; a rollback status).
+fn largest_status_record() -> Vec<u8> {
+    let mut v: Value = serde_json::from_str(include_str!("fixtures/proposal-status/completed.json")).unwrap();
+    let longest_code = atm_mcp::status::STATUS_CODES.iter().max_by_key(|c| c.len()).unwrap();
+    v["proposal"]["catalogId"] = json!("z".repeat(64));
+    v["plan"]["toolVersion"] = json!("V".repeat(64));
+    v["result"]["code"] = json!(longest_code);
+    v["result"]["rollbackStatus"] = json!("not_needed");
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// RT-07: status outputs for every pinned record, the largest record, every reader failure, the clock, a corrupt file and a mismatch.
+fn status_outputs() -> Vec<Value> {
+    use atm_mcp::snapshot_reader::READ_FAILURES;
+    const RECORDED: i64 = 1_796_760_000; // 2026-12-08T20:00:00Z
+    let asked = json!({"proposalDigest": "a".repeat(64)});
+    let asked = asked.as_object().unwrap();
+    let mut records: Vec<Vec<u8>> = [
+        include_str!("fixtures/proposal-status/completed.json"),
+        include_str!("fixtures/proposal-status/refused.json"),
+        include_str!("fixtures/proposal-status/failed.json"),
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    records.push(largest_status_record());
+    records.push(b"not json".to_vec());
+    let mut out: Vec<Value> =
+        records.into_iter().map(|bytes| tools::proposal_status(asked, move || Ok(bytes), Some(RECORDED + 5)).unwrap()).collect();
+    for f in READ_FAILURES {
+        out.push(tools::proposal_status(asked, move || Err(f), Some(RECORDED)).unwrap());
+    }
+    out.push(tools::proposal_status(asked, || Ok(Vec::new()), None).unwrap());
+    let other = json!({"proposalDigest": "9".repeat(64)});
+    let completed = include_str!("fixtures/proposal-status/completed.json").as_bytes().to_vec();
+    out.push(tools::proposal_status(other.as_object().unwrap(), move || Ok(completed), Some(RECORDED)).unwrap());
+    out
+}
+
+#[test]
+fn rt07_status_outputs_stay_within_the_cap_and_the_largest_record_is_reported() {
+    let outs = status_outputs();
+    assert_eq!(outs[3]["statusState"], "DESKTOP_REPORTED", "the largest valid record is reported: {}", outs[3]);
+    for v in &outs {
+        let n = serde_json::to_vec(v).unwrap().len();
+        assert!(n <= tools::CAP_PROPOSAL_STATUS, "{n} bytes: {v}");
+        assert_eq!(v["reason"].is_null(), v["statusState"] == "DESKTOP_REPORTED", "{v}");
+    }
 }
 
 /// S2-C2: v2 outputs for every reader reason, the clock reason, C0 refusals and reported reports (passing, policy failure with blocking,
@@ -774,6 +827,14 @@ fn output_schema_rejects_representative_wrong_shapes() {
         let first = v["items"][0].clone();
         v["items"] = json!(vec![first; 11]);
     });
+    // RT-07: an open code, a plan id, a short operation id, a dropped limitation, a positive layer
+    let st = status_outputs().remove(0);
+    variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["observation"]["result"]["code"] = json!("some_new_code"));
+    variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["observation"]["plan"]["planId"] = json!("c".repeat(64)));
+    variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["observation"]["result"]["operationId"] = json!("0".repeat(31)));
+    variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["limitations"] = json!(["NOT_HUMAN_AUTHORIZATION"]));
+    variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["layers"]["humanDecision"] = json!("RECORDED"));
+    variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["reason"] = json!("STATUS_OK"));
     // error shapes: unknown code, unknown field name, extra key, wrong schema constant
     let err = tools::error_value(ToolError { code: "ATM_INPUT_INVALID", field: Some("query") });
     variant(tools::T_SEARCH, &err, &|v| v["error"]["code"] = json!("ATM_OK"));

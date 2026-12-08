@@ -1,6 +1,6 @@
-//! The six closed, versioned, read-only tools. Every tool function is pure; the one exception is the `dispatch` arm of
-//! `atm_checkpoint_summary_v2`, which passes the production snapshot reader (`snapshot_reader.rs`, ONE fixed file, read only) and the wall
-//! clock to `checkpoint_v2`. Tests call `checkpoint_v2` with injected bytes and an injected clock.
+//! The seven closed, versioned, read-only tools. Every tool function is pure; the two exceptions are the `dispatch` arms of
+//! `atm_checkpoint_summary_v2` and `atm_proposal_status_v1` (RT-07), which pass the production reader (`snapshot_reader.rs`, one of two
+//! fixed files, read only) and the wall clock. Tests call `checkpoint_v2` and `proposal_status` with injected bytes and an injected clock.
 //!
 //! Output rules: every result carries three SEPARATE trust layers. This prototype can only report the first (a source declaration); the
 //! other two are constants that say nothing was observed or decided. No enum value in any result means accepted, installed, verified,
@@ -29,6 +29,8 @@ pub const CAP_CHECKPOINT: usize = 2 * 1024;
 /// v2 carries a copied report: a 4096-byte snapshot never yields more than this (a test checks the largest report shape).
 pub const CAP_CHECKPOINT_V2: usize = 4 * 1024;
 pub const CAP_PROPOSAL: usize = 2 * 1024;
+/// RT-07: the status answer copies at most the closed fields of one 4 KiB record (a test checks the largest shape).
+pub const CAP_PROPOSAL_STATUS: usize = 2 * 1024;
 
 // ---- RT-05: derived whole-line bounds --------------------------------------------------------------------------------------------------
 // One answer line = JSON-RPC envelope + the echoed request id + the result. A tool result carries the structured JSON (<= its cap S) AND
@@ -39,7 +41,7 @@ pub const CAP_PROPOSAL: usize = 2 * 1024;
 /// Fixed envelope allowance per answer line (key names, `jsonrpc`, `resultType`, `isError`, the newline).
 pub const ENVELOPE_BYTES: usize = 300;
 /// The static `tools/list` result (without the id). A test pins the real size below this.
-pub const CAP_TOOLS_LIST: usize = 24 * 1024;
+pub const CAP_TOOLS_LIST: usize = 32 * 1024;
 
 /// Bound for one tool answer line with structured cap `structured_cap` and an id that is `encoded_id_len` bytes as JSON.
 pub const fn tool_wire_bound(structured_cap: usize, encoded_id_len: usize) -> usize {
@@ -65,7 +67,20 @@ pub const T_STATUS: &str = "atm_runtime_status_v2";
 pub const T_CHECKPOINT: &str = "atm_checkpoint_summary_v1";
 pub const T_CHECKPOINT_V2: &str = "atm_checkpoint_summary_v2";
 pub const T_PROPOSAL: &str = "atm_install_proposal_v1";
-pub const TOOL_NAMES: [&str; 6] = [T_SEARCH, T_GET, T_STATUS, T_CHECKPOINT, T_CHECKPOINT_V2, T_PROPOSAL];
+/// RT-07: the desktop's latest status record for one proposal selector.
+pub const T_PROPOSAL_STATUS: &str = "atm_proposal_status_v1";
+pub const TOOL_NAMES: [&str; 7] = [T_SEARCH, T_GET, T_STATUS, T_CHECKPOINT, T_CHECKPOINT_V2, T_PROPOSAL, T_PROPOSAL_STATUS];
+
+/// RT-07: fixed limitations of every `atm_proposal_status_v1` answer.
+pub const STATUS_LIMITATIONS: [&str; 6] = [
+    "SAME_USER_FORGERY_POSSIBLE",
+    "VISIBLE_TO_ANY_LOCAL_MCP_CLIENT",
+    "NOT_CRYPTOGRAPHIC_EVIDENCE",
+    "NOT_HUMAN_AUTHORIZATION",
+    "LATEST_RECORD_ONLY",
+    "SYNTHETIC_OPERATIONS_ONLY_IN_THIS_BUILD",
+];
+pub const STATUS_HUMAN_PATH: &str = "ATM_DESKTOP_PREVIEW_WITH_PROPOSAL_THEN_CONFIRM";
 
 /// MVP C (#61) proposal: every blocker code the proposal can carry (closed). In this build at least the first two always apply.
 pub const PROPOSAL_BLOCKERS: [&str; 9] = [
@@ -163,7 +178,7 @@ fn obj(v: Value) -> Map<String, Value> {
 
 pub const ERROR_CODES: [&str; 4] = ["ATM_INPUT_INVALID", "ATM_UNKNOWN_CATALOG_ID", "ATM_RESULT_TOO_LARGE", "ATM_INTERNAL"];
 /// Every `field` value the code can emit (fixed names, never caller text), plus `null` (added by the schema).
-pub const ERROR_FIELDS: [&str; 8] = ["query", "kind", "limit", "id", "commitSha", "runId", "runAttempt", "operation"];
+pub const ERROR_FIELDS: [&str; 9] = ["query", "kind", "limit", "id", "commitSha", "runId", "runAttempt", "operation", "proposalDigest"];
 pub const LICENSE_STATES: [&str; 3] = ["known", "review-required", "unknown"];
 pub const COMPAT_STATES: [&str; 2] = ["vendor-declared", "unknown"];
 pub const LIMITATION_CODES: [&str; 8] = [
@@ -191,6 +206,10 @@ pub const PAT_REPO_URL: &str = "^https://github[.]com/[A-Za-z0-9-]{1,39}/[A-Za-z
 pub const PAT_SPDX: &str = "^[A-Za-z0-9.+ ()-]{1,64}$";
 /// A copied ECE enum value. The exact value sets are the C0 enums (`snapshot.rs`), which already refused anything else.
 pub const PAT_CODE: &str = "^[A-Z][A-Z0-9_]{0,63}$";
+/// RT-07: a tool version in the status record.
+pub const PAT_LABEL: &str = "^[A-Za-z0-9._-]{1,64}$";
+/// RT-07: the random operation id of one desktop confirmation.
+pub const PAT_OPERATION_ID: &str = "^[0-9a-f]{32}$";
 pub const PAT_UTC: &str = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$";
 
 fn closed(required: &[&str], properties: Value) -> Value {
@@ -321,7 +340,8 @@ fn status_success_schema() -> Value {
     )
 }
 
-const FILE_READ: &str = "ONE_FIXED_SNAPSHOT_FILE_READ_ONLY";
+/// RT-07: two fixed files in one owner-only folder (checkpoint snapshot, proposal status record), read only.
+const FILE_READ: &str = "TWO_FIXED_EVIDENCE_FILES_READ_ONLY";
 /// RT-02: the location comes from the process token (Windows) or the user database (macOS); no environment variable is read.
 const ENVIRONMENT_READ: &str = "NONE_BY_DESIGN";
 const ECE_CHECKPOINT: &str = "DESKTOP_EXPORTED_SNAPSHOT_UNATTESTED";
@@ -502,8 +522,78 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 "operation": {"type": "string", "enum": ["install", "remove"]}}})),
             one_of(proposal_success_schema()),
         ),
+        (
+            T_PROPOSAL_STATUS,
+            "Report the latest result that the ATM desktop app recorded for one install proposal (proposalDigest from atm_install_proposal_v1) after a person confirmed it there. Read-only and offline: it reads one fixed local file. The result is an UNATTESTED desktop report (same-user writable), never cryptographic evidence or a human authorization; otherwise NOT_ASSESSED with a closed reason.",
+            obj(json!({"type": "object", "additionalProperties": false, "required": ["proposalDigest"], "properties": {
+                "proposalDigest": {"type": "string", "pattern": PAT_SHA256}}})),
+            one_of(proposal_status_success_schema()),
+        ),
     ]
 }
+
+/// RT-07 output schema, written from `proposal_status` below.
+fn proposal_status_success_schema() -> Value {
+    let hex = json!({"type": "string", "pattern": PAT_SHA256});
+    let label = json!({"type": "string", "pattern": PAT_LABEL});
+    let mut codes: Vec<Value> = crate::status::STATUS_CODES.iter().map(|c| json!(c)).collect();
+    codes.push(Value::Null);
+    let mut rollback: Vec<Value> = crate::status::ROLLBACK_STATUSES.iter().map(|c| json!(c)).collect();
+    rollback.push(Value::Null);
+    let observation = closed(
+        &["source", "recordedAt", "ageSeconds", "proposal", "plan", "result"],
+        json!({"source": {"const": crate::status::SOURCE_LABEL}, "recordedAt": {"type": "string", "pattern": PAT_UTC, "maxLength": 20},
+            "ageSeconds": {"type": "integer", "minimum": 0, "maximum": crate::status::MAX_AGE_SECONDS},
+            "proposal": closed(&["proposalDigest", "catalogId", "operation"], json!({"proposalDigest": hex,
+                "catalogId": {"type": "string", "pattern": PAT_ID}, "operation": {"enum": ["INSTALL", "REMOVE"]}})),
+            "plan": closed(&["planReference", "toolVersion", "recipeDigest", "artifactDigest", "effectsDigest"],
+                json!({"planReference": hex, "toolVersion": label, "recipeDigest": hex, "artifactDigest": hex, "effectsDigest": hex})),
+            "result": closed(&["operationId", "outcome", "code", "rollbackStatus", "receiptDigest", "auditRecorded"], json!({
+                "operationId": {"type": "string", "pattern": PAT_OPERATION_ID}, "outcome": {"enum": crate::status::OUTCOMES},
+                "code": {"enum": codes}, "rollbackStatus": {"enum": rollback},
+                "receiptDigest": {"oneOf": [{"type": "null"}, hex]}, "auditRecorded": {"type": "boolean"}}))}),
+    );
+    let mut reasons: Vec<Value> = STATUS_REASONS.iter().map(|r| json!(r)).collect();
+    reasons.push(Value::Null);
+    let layers = closed(
+        &["sourceDeclaration", "machineObservation", "humanDecision"],
+        json!({"sourceDeclaration": {"const": "PRESENT"}, "machineObservation": {"enum": ["NOT_OBSERVED", crate::status::SOURCE_LABEL]},
+            "humanDecision": {"const": "NOT_RECORDED"}}),
+    );
+    closed(
+        &["schema", "binding", "statusState", "reason", "observation", "limitations", "humanPath", "layers"],
+        json!({"schema": {"const": "atm.mcp.proposal_status.v1"},
+            "binding": closed(&["proposalDigest"], json!({"proposalDigest": hex})),
+            "statusState": {"enum": ["DESKTOP_REPORTED", "NOT_ASSESSED"]}, "reason": {"enum": reasons},
+            "observation": {"oneOf": [{"type": "null"}, observation]},
+            "limitations": {"const": STATUS_LIMITATIONS}, "humanPath": {"const": STATUS_HUMAN_PATH}, "layers": layers}),
+    )
+}
+
+/// RT-07: every `reason` of `atm_proposal_status_v1`: the reader's causes for this file, the clock, and the record checks.
+pub const STATUS_REASONS: [&str; 21] = [
+    "STATUS_LOCATION_UNAVAILABLE",
+    "STATUS_PATH_REFUSED",
+    "STATUS_FOLDER_NOT_OWNER_ONLY",
+    "STATUS_NOT_REGULAR_FILE",
+    "STATUS_HARD_LINKED",
+    "STATUS_EMPTY",
+    "STATUS_CHANGED_DURING_READ",
+    "STATUS_READ_FAILED",
+    "CLOCK_UNAVAILABLE",
+    "NO_STATUS",
+    "STATUS_TOO_LARGE",
+    "STATUS_NOT_JSON",
+    "STATUS_DUPLICATE_KEY",
+    "STATUS_SHAPE_INVALID",
+    "STATUS_SCHEMA_UNSUPPORTED",
+    "STATUS_SOURCE_UNSUPPORTED",
+    "STATUS_FIELD_INVALID",
+    "STATUS_TIME_INVALID",
+    "STATUS_FUTURE",
+    "STATUS_STALE",
+    "STATUS_PROPOSAL_MISMATCH",
+];
 
 /// Checks the argument object: serialized size, exact key set. Unknown keys are refused without naming them.
 fn check_args(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), ToolError> {
@@ -733,9 +823,12 @@ pub fn proposal(args: &Map<String, Value>) -> Result<Value, ToolError> {
         _ => return Err(INVALID(Some("operation"))),
     };
     let cat = catalog::catalog().map_err(|_| ToolError { code: "ATM_INTERNAL", field: None })?;
-    let e = cat.entries.iter().find(|e| e.id == id).ok_or(ToolError { code: "ATM_UNKNOWN_CATALOG_ID", field: Some("id") })?;
+    let e = match cat.entries.iter().find(|e| e.id == id) {
+        Some(e) => ProposedEntry { id: &e.id, kind: e.kind, review_state: e.review_state, license_state: e.license_state },
+        None => synthetic_e2e_entry(id).ok_or(ToolError { code: "ATM_UNKNOWN_CATALOG_ID", field: Some("id") })?,
+    };
     let target = json!({"catalogId": e.id, "kind": e.kind, "catalogDataSha256": cat.data_sha256, "platform": BUILD_TARGET});
-    let digest = proposal_digest(&e.id, e.kind, &cat.data_sha256, BUILD_TARGET, operation);
+    let digest = proposal_digest(e.id, e.kind, &cat.data_sha256, BUILD_TARGET, operation);
     let mut blockers = vec!["NO_RECIPE_REVIEW_IN_THIS_BUILD", "REAL_EXECUTION_NOT_PERMITTED"];
     if operation == "REMOVE" {
         blockers.push("REMOVAL_OWNERSHIP_GATES_UNRESOLVED");
@@ -762,6 +855,64 @@ pub fn proposal(args: &Map<String, Value>) -> Result<Value, ToolError> {
     }))
 }
 
+/// The four facts of a proposable entry.
+struct ProposedEntry<'a> {
+    id: &'a str,
+    kind: &'static str,
+    review_state: &'static str,
+    license_state: &'static str,
+}
+
+/// RT-07 CI end-to-end test only (feature `synthetic-e2e`, never default, a compile error in release builds): the desktop's synthetic
+/// test tool, so the real MCP binary can propose what the desktop test can confirm. The catalog data and its digest are unchanged.
+#[cfg(feature = "synthetic-e2e")]
+fn synthetic_e2e_entry(id: &str) -> Option<ProposedEntry<'static>> {
+    (id == "synthetic-hello").then_some(ProposedEntry {
+        id: "synthetic-hello",
+        kind: "executable_tool",
+        review_state: "unreviewed",
+        license_state: "unknown",
+    })
+}
+
+#[cfg(not(feature = "synthetic-e2e"))]
+fn synthetic_e2e_entry(_id: &str) -> Option<ProposedEntry<'static>> {
+    None
+}
+
+/// RT-07. `read` is called only after the argument is valid and the clock is known. A `DESKTOP_REPORTED` answer copies the closed
+/// fields of the validated record; every other path is `NOT_ASSESSED` with exactly one closed reason.
+pub fn proposal_status(
+    args: &Map<String, Value>,
+    read: impl FnOnce() -> Result<Vec<u8>, ReadFailure>,
+    now: Option<i64>,
+) -> Result<Value, ToolError> {
+    check_args(args, &["proposalDigest"])?;
+    let asked = args
+        .get("proposalDigest")
+        .and_then(Value::as_str)
+        .filter(|s| crate::status::is_hex64(s))
+        .ok_or(INVALID(Some("proposalDigest")))?
+        .to_string();
+    let verdict = match now {
+        None => Err("CLOCK_UNAVAILABLE"),
+        Some(now) => match read() {
+            Ok(bytes) => crate::status::evaluate_status(Some(&bytes), &asked, now).map_err(|r| r.as_str()),
+            Err(ReadFailure::Missing) => Err("NO_STATUS"),
+            Err(f) => Err(crate::status::reader_reason(f)),
+        },
+    };
+    let (state, reason, observation, machine) = match verdict {
+        Ok(r) => ("DESKTOP_REPORTED", Value::Null, r.observation, crate::status::SOURCE_LABEL),
+        Err(code) => ("NOT_ASSESSED", json!(code), Value::Null, "NOT_OBSERVED"),
+    };
+    Ok(json!({
+        "schema": "atm.mcp.proposal_status.v1", "binding": {"proposalDigest": asked}, "statusState": state, "reason": reason,
+        "observation": observation, "limitations": STATUS_LIMITATIONS, "humanPath": STATUS_HUMAN_PATH,
+        "layers": {"sourceDeclaration": "PRESENT", "machineObservation": machine, "humanDecision": "NOT_RECORDED"}
+    }))
+}
+
 /// `None` means "unknown tool" (a protocol-level error); `Some(Err)` is a closed tool error.
 pub fn dispatch(name: &str, args: &Map<String, Value>) -> Option<Result<(Value, usize), ToolError>> {
     let (result, cap) = match name {
@@ -771,6 +922,14 @@ pub fn dispatch(name: &str, args: &Map<String, Value>) -> Option<Result<(Value, 
         T_CHECKPOINT => (checkpoint(args), CAP_CHECKPOINT),
         T_PROPOSAL => (proposal(args), CAP_PROPOSAL),
         T_CHECKPOINT_V2 => (checkpoint_v2(args, snapshot_reader::read_snapshot, snapshot_reader::now_unix()), CAP_CHECKPOINT_V2),
+        T_PROPOSAL_STATUS => (
+            proposal_status(
+                args,
+                || snapshot_reader::read_evidence(snapshot_reader::EvidenceFile::ProposalStatus),
+                snapshot_reader::now_unix(),
+            ),
+            CAP_PROPOSAL_STATUS,
+        ),
         _ => return None,
     };
     Some(result.and_then(|v| {

@@ -294,6 +294,8 @@ pub struct ReceiptView {
     pub completed_at: String,
     pub artifact_sha256: Option<String>,
     pub kept: Vec<String>,
+    /// RT-07: the receipt's own digest (`lifecycle::receipt_digest`), the value an MCP status record binds to.
+    pub receipt_digest: String,
 }
 
 fn receipt_view(r: &Receipt) -> ReceiptView {
@@ -304,6 +306,7 @@ fn receipt_view(r: &Receipt) -> ReceiptView {
         completed_at: r.completed_at.clone(),
         artifact_sha256: r.artifact_sha256.clone(),
         kept: r.kept.clone(),
+        receipt_digest: r.receipt_digest.clone(),
     }
 }
 
@@ -343,6 +346,8 @@ pub struct InstallResult {
     pub receipt: Option<ReceiptView>,
     pub rollback: Option<RollbackOutcome>,
     pub state: Option<ToolState>,
+    /// RT-07: only for a confirmation of a preview that carried an MCP proposal: what happened to the MCP status record. `None` otherwise.
+    pub mcp_status: Option<crate::mcp_status::McpStatusView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -550,6 +555,10 @@ pub struct InstallService {
     last: Mutex<HashMap<String, InstallResult>>,
     #[cfg(test)]
     pub(crate) fault: Option<FaultHook>,
+    /// RT-07 (review B1): where the MCP status record may be written. It exists in TEST builds only; every other build answers
+    /// `NOT_WRITTEN_IN_THIS_BUILD` (see [`InstallService::mcp_status_target`]).
+    #[cfg(test)]
+    pub(crate) mcp_status_target: Option<crate::mcp_status::Target>,
 }
 
 struct BusyGuard<'a> {
@@ -641,6 +650,8 @@ impl InstallService {
             last: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            mcp_status_target: None,
         }
     }
 
@@ -1283,6 +1294,7 @@ impl InstallService {
             receipt: None,
             rollback: None,
             state: None,
+            mcp_status: None,
         }
     }
 
@@ -1424,6 +1436,13 @@ impl InstallService {
             }
         };
         let b = grant.binding().clone();
+        let result = self.confirm_granted(db, grant, &b);
+        // RT-07: after the answer is final (and remembered), the MCP status record; it never changes the answer's outcome or audit flag
+        self.report_to_mcp(&b, result)
+    }
+
+    /// Steps 2 to 4 of [`Self::confirm`], for a consumed grant.
+    fn confirm_granted(&self, db: &Mutex<Option<Connection>>, grant: ConsentGrant, b: &Binding) -> InstallResult {
         let tool = b.tool_id.clone();
         // 2. one working request per tool in this process; a second one is refused before it touches anything
         let busy_refusal = || {
@@ -1445,7 +1464,7 @@ impl InstallService {
             BusyGuard { set: &self.busy, tool: tool.clone() }
         };
         // 3. freshness and the Phase 3A approval, with the database (the grant is consumed here whatever the answer)
-        let prepared = Self::with_conn(db, |c| match self.verify_and_approve(c, grant, &b) {
+        let prepared = Self::with_conn(db, |c| match self.verify_and_approve(c, grant, b) {
             Ok(p) => Ok(p),
             Err(code) => {
                 let recorded = Self::audit(
@@ -1461,9 +1480,40 @@ impl InstallService {
             None => return Self::refuse("database_unavailable", Some(b.action), Some(&tool)),
         };
         // 4. apply (no database lock is held while the adapter works)
-        let result = self.apply(db, p, &b);
+        let result = self.apply(db, p, b);
         self.remember(&result);
         result
+    }
+
+    /// RT-07: the MCP status record of an MCP-bound confirmation (no selector: the answer is returned unchanged).
+    fn report_to_mcp(&self, b: &Binding, mut result: InstallResult) -> InstallResult {
+        if b.mcp_proposal_digest.is_none() {
+            return result;
+        }
+        let operation_id = uuid::Uuid::new_v4().simple().to_string();
+        let write = match self.mcp_status_target() {
+            None => crate::mcp_status::StatusWrite::NotWrittenInThisBuild,
+            Some(target) => match crate::mcp_status::input_for(b, &result, &operation_id)
+                .and_then(|input| crate::mcp_status::build(&input, self.now().timestamp()).ok())
+            {
+                Some(bytes) => crate::mcp_status::publish(Some(target), &bytes),
+                None => crate::mcp_status::StatusWrite::NotWritten,
+            },
+        };
+        result.mcp_status = Some(crate::mcp_status::McpStatusView { write, operation_id });
+        result
+    }
+
+    /// Test builds only can name a target; every other build has none.
+    fn mcp_status_target(&self) -> Option<&crate::mcp_status::Target> {
+        #[cfg(test)]
+        {
+            self.mcp_status_target.as_ref()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
     }
 
     fn remember(&self, r: &InstallResult) {
@@ -1695,6 +1745,7 @@ impl InstallService {
                 receipt: Some(receipt_view(&o.receipt)),
                 rollback: None,
                 state: None,
+                mcp_status: None,
             },
             Err(TxnError::Failed { code, rollback }) => InstallResult {
                 audit_recorded: true,
@@ -1715,6 +1766,7 @@ impl InstallService {
                 receipt: None,
                 rollback: Some(rollback_outcome(&rollback)),
                 state: None,
+                mcp_status: None,
             },
             Err(TxnError::Refused(code)) => {
                 InstallResult { code: Some(code.to_string()), ..Self::refuse(code, Some(action), Some(&rec.tool_id)) }

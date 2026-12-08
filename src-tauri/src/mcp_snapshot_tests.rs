@@ -1062,7 +1062,16 @@ fn only_the_explicit_export_module_reaches_the_snapshot_module() {
     let lines: Vec<&str> = lib.lines().filter(|l| l.contains("mcp_snapshot")).map(str::trim).collect();
     assert_eq!(lines, ["mod mcp_snapshot;", "mod mcp_snapshot_tests;"]);
 
-    let own = ["mcp_snapshot.rs", "mcp_snapshot_tests.rs", "lib.rs", "mcp_export.rs", "mcp_export_tests.rs"];
+    // RT-07 adds the status module (the second closed file; it writes only to a test-supplied target) and its tests.
+    let own = [
+        "mcp_snapshot.rs",
+        "mcp_snapshot_tests.rs",
+        "lib.rs",
+        "mcp_export.rs",
+        "mcp_export_tests.rs",
+        "mcp_status.rs",
+        "mcp_status_tests.rs",
+    ];
     for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
         let path = entry.unwrap().path();
         let file = path.file_name().unwrap().to_string_lossy().into_owned();

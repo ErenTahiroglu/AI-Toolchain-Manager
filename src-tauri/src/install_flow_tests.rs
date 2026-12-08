@@ -1482,3 +1482,138 @@ fn rt09_a_normal_install_and_removal_leave_no_approval_without_outcome() {
     let rec = l.with(|c| l.svc.recover(c)).unwrap();
     assert_eq!(rec.approvals_without_outcome, 0, "{rec:?}");
 }
+
+// ---- RT-07: the MCP status record --------------------------------------------------------------------------------------------------
+
+fn status_target(l: &mut Lab, slot: crate::mcp_snapshot::Slot) -> PathBuf {
+    let anchor = l.base.join("status-anchor");
+    fs::create_dir(&anchor).unwrap();
+    l.svc.mcp_status_target = Some(crate::mcp_status::Target { anchor: anchor.clone(), slot });
+    anchor.join("mcp-evidence").join(crate::mcp_snapshot::STATUS_FILE)
+}
+
+fn status_record(file: &Path) -> Value {
+    serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+}
+
+#[test]
+fn rt07_without_a_target_an_mcp_bound_confirmation_reports_not_written_and_changes_nothing_else() {
+    let l = lab();
+    let d = mcp_digest(&l, HELLO, "INSTALL");
+    let r = l.confirm(&l.try_mcp_preview(HELLO, Action::Install, &d).unwrap());
+    assert_eq!((r.outcome.as_str(), r.audit_recorded), ("completed", true), "{r:?}");
+    let s = r.mcp_status.expect("an MCP-bound confirmation reports the record");
+    assert_eq!(s.write, crate::mcp_status::StatusWrite::NotWrittenInThisBuild);
+    assert_eq!(s.operation_id.len(), 32);
+    // a confirmation without a selector has no MCP status at all
+    let rm = l.confirm(&l.preview(HELLO, Action::Uninstall));
+    assert_eq!(rm.outcome, "completed");
+    assert!(rm.mcp_status.is_none());
+}
+
+#[test]
+fn rt07_the_record_binds_the_selector_the_plan_reference_and_the_receipt() {
+    let mut l = lab();
+    let file = status_target(&mut l, crate::mcp_snapshot::Slot::ReplaceOwn);
+    let d = mcp_digest(&l, HELLO, "INSTALL");
+    let p = l.try_mcp_preview(HELLO, Action::Install, &d).unwrap();
+    let r = l.confirm(&p);
+    assert_eq!(r.outcome, "completed", "{r:?}");
+    let s = r.mcp_status.clone().unwrap();
+    assert_eq!(s.write, crate::mcp_status::StatusWrite::Written);
+    let v = status_record(&file);
+    assert_eq!(v["schema"], "atm.mcp.proposal-status.v1");
+    assert_eq!(v["source"], "DESKTOP_REPORTED_UNATTESTED");
+    assert_eq!(v["proposal"]["proposalDigest"], d.as_str());
+    assert_eq!(v["proposal"]["catalogId"], HELLO);
+    assert_eq!(v["proposal"]["operation"], "INSTALL");
+    assert_eq!(v["plan"]["planReference"], p.preview_digest.as_str(), "the plan reference is the confirmed preview digest");
+    assert_eq!(v["plan"]["recipeDigest"], p.content.recipe_digest.as_str());
+    assert_eq!(v["plan"]["artifactDigest"], p.content.artifact.sha256.as_str());
+    assert_eq!(v["plan"]["effectsDigest"], p.content.effects_digest.as_str());
+    assert_eq!(v["plan"]["toolVersion"], p.content.version.as_str());
+    assert_eq!(v["result"]["outcome"], "COMPLETED");
+    assert_eq!(v["result"]["operationId"], s.operation_id.as_str());
+    assert_eq!(v["result"]["receiptDigest"], r.receipt.as_ref().unwrap().receipt_digest.as_str());
+    assert_eq!(v["result"]["auditRecorded"], true);
+    assert!(v["result"]["code"].is_null());
+    // no path, no user name, no message text: the whole record is closed fields
+    let text = fs::read_to_string(&file).unwrap();
+    for needle in [l.base.to_string_lossy().as_ref(), "Kurulum", "message", "txnId", "computer"] {
+        assert!(!text.contains(needle), "the record contains {needle}");
+    }
+    // a replay is refused at the consent step (no binding): the record stays the completed one
+    let again = l.confirm(&p);
+    assert_eq!(code(&again), "consent_already_used");
+    assert!(again.mcp_status.is_none());
+    assert_eq!(status_record(&file)["result"]["outcome"], "COMPLETED");
+    // the removal replaces the record; the same tool and plan content give a new operation id
+    let rm = l.confirm(&l.try_mcp_preview(HELLO, Action::Uninstall, &mcp_digest(&l, HELLO, "REMOVE")).unwrap());
+    assert_eq!(rm.outcome, "completed");
+    let v2 = status_record(&file);
+    assert_eq!(v2["proposal"]["operation"], "REMOVE");
+    assert_ne!(v2["result"]["operationId"], v["result"]["operationId"]);
+}
+
+#[test]
+fn rt07_a_refusal_after_the_grant_is_recorded_as_refused_with_a_closed_code() {
+    let mut l = lab();
+    let file = status_target(&mut l, crate::mcp_snapshot::Slot::ReplaceOwn);
+    let p = l.try_mcp_preview(HELLO, Action::Install, &mcp_digest(&l, HELLO, "INSTALL")).unwrap();
+    l.with(|c| c.execute("UPDATE catalog_entries SET review_state = 'quarantined' WHERE entry_id = ?1", [HELLO]).unwrap());
+    let r = l.confirm(&p);
+    assert_eq!((r.outcome.as_str(), code(&r)), ("refused", "preview_stale"), "{r:?}");
+    assert_eq!(r.mcp_status.as_ref().unwrap().write, crate::mcp_status::StatusWrite::Written);
+    let v = status_record(&file);
+    assert_eq!(v["result"]["outcome"], "REFUSED");
+    assert_eq!(v["result"]["code"], "preview_stale");
+    assert!(v["result"]["receiptDigest"].is_null());
+    assert_eq!(v["result"]["auditRecorded"], r.audit_recorded);
+    assert!(!l.data.join("atm-managed").exists(), "nothing was applied");
+}
+
+#[test]
+fn rt07_a_failed_record_write_never_changes_the_answer() {
+    let mut l = lab();
+    let file = status_target(&mut l, crate::mcp_snapshot::Slot::CreateOnly);
+    // something is already at the name: create-only refuses and leaves it alone
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"foreign").unwrap();
+    let r = l.confirm(&l.try_mcp_preview(HELLO, Action::Install, &mcp_digest(&l, HELLO, "INSTALL")).unwrap());
+    assert_eq!((r.outcome.as_str(), r.audit_recorded), ("completed", true), "{r:?}");
+    assert_eq!(r.mcp_status.unwrap().write, crate::mcp_status::StatusWrite::NotWritten);
+    assert_eq!(fs::read(&file).unwrap(), b"foreign");
+}
+
+/// RT-07 end-to-end, step 2 of 3 (CI only, `#[ignore]`, run by exact name). Step 1 (`atm-mcp` `e2e_chain_1_propose`) asked the REAL MCP
+/// binary for a proposal of `synthetic-hello` and passed its selector in `ATM_E2E_SELECTOR`. Here the desktop opens the preview with that
+/// selector, the test confirms it, the synthetic transaction runs in a temporary data folder, and the status record is CREATED (never
+/// replaced) in the runner's real application folder, which `e2e_guard` derives from the OS identity and allows on the hosted runner
+/// account only. Step 3 (`e2e_chain_3_status`) reads it back through the real MCP binary.
+#[test]
+#[ignore = "CI end-to-end step only: GitHub-hosted runner account, see e2e_guard"]
+fn rt07_e2e_chain_2_desktop() {
+    let anchor = crate::e2e_guard::real_anchor_or_panic();
+    let selector = std::env::var("ATM_E2E_SELECTOR").unwrap_or_default();
+    assert!(crate::mcp_proposal::is_digest(&selector), "E2E_CHAIN_NO_SELECTOR");
+    crate::e2e_guard::ensure_app_folder(&anchor);
+    let file = anchor.join(crate::mcp_snapshot::SNAPSHOT_DIR).join(crate::mcp_snapshot::STATUS_FILE);
+    assert!(!file.exists(), "E2E_GUARD_STATUS_ALREADY_PRESENT");
+    let mut l = lab();
+    // the record time must be real: the MCP server refuses a record from the future (the lab's fixed clock is in 2027)
+    *l.clock.lock().unwrap() = Utc::now();
+    l.svc.mcp_status_target = Some(crate::mcp_status::Target { anchor, slot: crate::mcp_snapshot::Slot::CreateOnly });
+    let p = l.try_mcp_preview(HELLO, Action::Install, &selector).expect("the desktop accepts the selector of the real MCP binary");
+    let r = l.confirm(&p);
+    assert_eq!((r.outcome.as_str(), r.audit_recorded), ("completed", true), "{r:?}");
+    let s = r.mcp_status.clone().expect("an MCP-bound confirmation");
+    assert_eq!(s.write, crate::mcp_status::StatusWrite::Written, "the record was created");
+    let v = status_record(&file);
+    assert_eq!(v["plan"]["planReference"], p.preview_digest.as_str());
+    println!(
+        "E2E_CHAIN_DESKTOP write=WRITTEN outcome=COMPLETED planReference={} operationId={} receiptDigest={}",
+        p.preview_digest,
+        s.operation_id,
+        r.receipt.as_ref().unwrap().receipt_digest
+    );
+}

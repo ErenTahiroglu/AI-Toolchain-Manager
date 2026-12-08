@@ -1,7 +1,7 @@
 //! ATM MCP #60, S2-C1b tests of `mcp_export`: the in-memory binding, the refusal order, the time rules and the closed error mapping.
 //!
 //! Every file operation happens in a temporary folder. Nothing touches the real data folder, except the `#[ignore]`d end-to-end test
-//! that the CI workflow runs explicitly with `ATM_E2E_SNAPSHOT_ANCHOR` set to the runner's own local application folder.
+//! that the CI workflow runs explicitly; it writes only on the GitHub-hosted runner account (`e2e_guard`, RT-07 review B2).
 
 use crate::ece_ci::CiEvidenceRequest;
 use crate::managed_fs::{Dir, FsError};
@@ -381,18 +381,23 @@ fn the_assessment_and_the_export_share_one_single_flight_token() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// CI-only end-to-end step (master order Phase 2.4). Run explicitly: `cargo test -- --ignored e2e_` with ATM_E2E_SNAPSHOT_ANCHOR set.
+// CI-only end-to-end step (master order Phase 2.4). Run explicitly by exact name on a GitHub-hosted runner with ATM_E2E_RUN_ID set.
+// RT-07 (review B2): the anchor is no longer taken from the environment. `e2e_guard` derives it from the OS identity and refuses
+// anywhere but the hosted runner account; the snapshot must be absent before and created (never replaced) by this step.
 // ---------------------------------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "CI end-to-end step only: needs ATM_E2E_SNAPSHOT_ANCHOR"]
+#[ignore = "CI end-to-end step only: GitHub-hosted runner account, see e2e_guard"]
 fn e2e_export_writes_the_snapshot_for_the_mcp_reader() {
-    let anchor = PathBuf::from(std::env::var_os("ATM_E2E_SNAPSHOT_ANCHOR").expect("ATM_E2E_SNAPSHOT_ANCHOR must be set for this step"));
+    let anchor = crate::e2e_guard::real_anchor_or_panic();
+    crate::e2e_guard::ensure_app_folder(&anchor);
+    assert!(!anchor.join(SNAPSHOT_DIR).join(SNAPSHOT_FILE).exists(), "E2E_GUARD_SNAPSHOT_ALREADY_PRESENT");
     let now = chrono::Utc::now().timestamp();
     let s = ExportService::new(Some(anchor));
     let id = s.recorder().record(request(), passed(), now);
     let p = s.prepare(&shown(&id), now).unwrap();
     let r = write_prepared(s.anchor(), &p).expect("export into the runner's local application folder");
+    assert_eq!(r.outcome, ExportOutcome::Created, "the step creates the snapshot; it never replaces one");
     println!(
         "E2E_EXPORT outcome={:?} recordedAt={} commit={COMMIT} run={RUN_ID} attempt=1 bytes={}",
         r.outcome,

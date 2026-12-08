@@ -4,7 +4,16 @@ import { ErrorNotice, useLoad } from "./common";
 import {
   INSTALL_STATUS_HELP, changeLabel, formatTime, installStatusLabel, licenseLabel, platformLabel, resultLabel, rollbackStatusLabel,
 } from "../labels";
-import type { AppError, InstallAction, InstallPreview, InstallResult, ReceiptView, ToolState } from "../types";
+import type { AppError, InstallAction, InstallPreview, InstallResult, McpStatusView, ReceiptView, ToolState } from "../types";
+
+/** RT-07: plain words for the MCP status record state. */
+const MCP_STATUS_TEXT: Record<McpStatusView["write"], string> = {
+  WRITTEN: "yazıldı",
+  NOT_WRITTEN: "yazılmadı (önceki kayıt değişmedi)",
+  STATE_UNCERTAIN: "durumu belirsiz",
+  PREVIOUS_DISPLACED: "önceki kayıt yerinden çıktı; şu an kayıt olmayabilir",
+  NOT_WRITTEN_IN_THIS_BUILD: "bu derlemede yazılmaz",
+};
 
 /**
  * The installation workflow of one tool: status -> preview -> confirmation -> result -> installed details.
@@ -164,6 +173,12 @@ function ResultView({ result, onClose, onDetails }: { result: InstallResult; onC
       <h3 id="h-result">Sonuç: {resultLabel(result.outcome)}</h3>
       <p role="status" className={ok ? "ok-text" : "bad-text"}>{ok ? "✓" : "✕"} {result.message}</p>
       {!result.auditRecorded && <p className="small bad-text" role="note">Bu cevabın denetim kaydı yazılamadı; gerçek durum ve makbuz doğrudur.</p>}
+      {result.mcpStatus && (
+        <p className="small" role="note">
+          MCP durum kaydı: {MCP_STATUS_TEXT[result.mcpStatus.write]} (işlem kimliği {result.mcpStatus.operationId}). Bu kayıt imzasız bir masaüstü
+          bildirimidir; aynı kullanıcının başka bir programı da yazabilir. Bir yetki değildir.
+        </p>
+      )}
       {result.code && <p className="small muted">Kod: <code>{result.code}</code></p>}
       {result.receipt && (<><h4>Makbuz</h4><Receipt r={result.receipt} /></>)}
       {result.rollback && (

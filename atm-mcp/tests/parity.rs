@@ -195,3 +195,33 @@ fn c2_reader_location_matches_the_desktop_writer() {
         assert!(!side.contains("std::env"), "no environment variable decides the location");
     }
 }
+
+/// The quoted strings of a multi-line `const NAME: [..] = [ ... ];` block.
+fn const_block(src: &str, name: &str) -> Vec<String> {
+    let start = src.find(&format!("pub const {name}:")).unwrap_or_else(|| panic!("const {name} not found"));
+    let block = &src[start..];
+    let block = &block[block.find('=').unwrap()..block.find("];").unwrap()];
+    quoted(block)
+}
+
+#[test]
+fn rt07_the_status_record_contract_matches_the_desktop_writer() {
+    use atm_mcp::{snapshot_reader as r, status as s};
+    const GUI_SNAPSHOT: &str = include_str!("../../src-tauri/src/mcp_snapshot.rs");
+    const GUI_STATUS: &str = include_str!("../../src-tauri/src/mcp_status.rs");
+    // the second closed file: same folder, same name on both sides, and the same two-member selector
+    assert_eq!(quoted(const_line(GUI_SNAPSHOT, "STATUS_FILE")), [r::STATUS_FILE]);
+    assert_eq!(r::EvidenceFile::ProposalStatus.name(), r::STATUS_FILE);
+    assert_eq!(r::EvidenceFile::CheckpointSnapshot.name(), r::SNAPSHOT_FILE);
+    for member in ["CheckpointSnapshot => SNAPSHOT_FILE", "ProposalStatus => STATUS_FILE"] {
+        assert!(GUI_SNAPSHOT.contains(member), "desktop selector lacks {member}");
+    }
+    // schema, source label, closed value lists
+    assert_eq!(const_str(GUI_STATUS, "STATUS_SCHEMA"), s::STATUS_SCHEMA);
+    assert_eq!(const_str(GUI_STATUS, "SOURCE_LABEL"), s::SOURCE_LABEL);
+    assert_eq!(quoted(const_line(GUI_STATUS, "OUTCOMES")), s::OUTCOMES);
+    assert_eq!(quoted(const_line(GUI_STATUS, "ROLLBACK_STATUSES")), s::ROLLBACK_STATUSES);
+    assert_eq!(const_block(GUI_STATUS, "STATUS_CODES"), s::STATUS_CODES);
+    assert!(GUI_SNAPSHOT.contains("pub const MAX_SNAPSHOT_BYTES: usize = 4096;"));
+    assert_eq!(s::MAX_STATUS_BYTES, 4096);
+}
