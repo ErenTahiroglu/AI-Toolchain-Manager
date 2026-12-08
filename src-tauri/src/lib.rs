@@ -61,6 +61,9 @@ mod managed_fs;
 mod managed_fs_probe;
 mod managed_root;
 mod mcp_read;
+mod mcp_snapshot;
+#[cfg(test)]
+mod mcp_snapshot_tests;
 mod os_approval;
 mod os_hello;
 mod pilot_allowance;

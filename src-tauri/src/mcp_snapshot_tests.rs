@@ -1,0 +1,953 @@
+//! ATM MCP #60, S2-C1a tests of `mcp_snapshot`: the pure serializer and the atomic writer.
+//!
+//! The real ECE evaluator (fed by an in-memory `MockGitHubProvider`) produces the successful, failed and provider-failure reports.
+//! Two report shapes are built as struct literals, copied from `ece_ci.rs` (`provider_unavailable`, which is private): they are CONSTRUCTED
+//! from source, not recorded. Every file operation happens in a temporary folder with made-up names. Nothing touches the real data
+//! folder. The expected values are written out, not computed with the code under test.
+//!
+//! WHAT THESE TESTS DO NOT PROVE (labelled in the report): that C0's `evaluate_snapshot` accepts these bytes (the two crates share no
+//! build), that the 60-minute window works (that is C0's), macOS behaviour (this was written on Windows), and the macOS-only
+//! `DisplacedKept` path.
+
+use crate::ece_ci::{
+    assess_ci_evidence, not_assessed, AuthorizationState, BlockingClass, CiEvidenceReport, CiEvidenceRequest, CiResult, ErrorClass,
+    EvidenceAvailability, Freshness, Limitation, Outcome, Provenance, ProviderFailureKind, ReviewState, ECE_REVISION, POLICY_FILE_SHA256,
+    POLICY_ID, REPORT_SCHEMA_VERSION, REPOSITORY_FULL_NAME, REPOSITORY_ID, REPOSITORY_NAME, REPOSITORY_OWNER, WORKFLOW_PATH,
+};
+use crate::managed_fs::{hook, valid_name, Dir, FsError, ReplaceOutcome};
+use crate::mcp_snapshot::{
+    self as snap, build, fault, outcome_of_replace, BuildError, WriteError, WriteOutcome, MAX_RECORDED_AT_UNIX, MAX_SNAPSHOT_BYTES,
+    MIN_RECORDED_AT_UNIX, SNAPSHOT_DIR, SNAPSHOT_FILE, SNAPSHOT_SCHEMA, SOURCE_LABEL,
+};
+use ece_lib::github::models::{
+    GitHubCommit, GitHubCommitDetails, GitHubJob, GitHubRepository, GitHubRunRepo, GitHubUser, GitHubWorkflowRun,
+};
+use ece_lib::github::{GitHubClientError, MockGitHubProvider};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+const COMMIT: &str = "dd37b04f730569c3a8ad1b929ee6b80052ef22e2";
+const RUN_ID: u64 = 41_217_731_446;
+/// 2026-11-22T12:00:00Z
+const T0: i64 = 1_795_348_800;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Reports: the real ECE evaluator with a mock provider (same helpers as `ece_ci_tests.rs`, which keeps them private)
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn request() -> CiEvidenceRequest {
+    CiEvidenceRequest::new(COMMIT, RUN_ID, 1).unwrap()
+}
+
+fn repo() -> GitHubRepository {
+    GitHubRepository {
+        id: REPOSITORY_ID,
+        name: REPOSITORY_NAME.to_string(),
+        full_name: REPOSITORY_FULL_NAME.to_string(),
+        owner: GitHubUser { login: REPOSITORY_OWNER.to_string(), id: 149_682_795 },
+        default_branch: Some("main".to_string()),
+    }
+}
+
+fn commit(message: &str) -> GitHubCommit {
+    GitHubCommit { sha: COMMIT.to_string(), commit: GitHubCommitDetails { message: Some(message.to_string()), author: None } }
+}
+
+fn run() -> GitHubWorkflowRun {
+    GitHubWorkflowRun {
+        id: RUN_ID,
+        name: Some("CI".to_string()),
+        head_sha: COMMIT.to_string(),
+        path: Some(WORKFLOW_PATH.to_string()),
+        run_attempt: 1,
+        event: Some("push".to_string()),
+        status: "completed".to_string(),
+        conclusion: Some("success".to_string()),
+        repository: Some(GitHubRunRepo { id: REPOSITORY_ID, full_name: REPOSITORY_FULL_NAME.to_string() }),
+    }
+}
+
+fn job(id: u64, name: &str, conclusion: &str) -> GitHubJob {
+    GitHubJob {
+        id,
+        name: name.to_string(),
+        status: "completed".to_string(),
+        conclusion: Some(conclusion.to_string()),
+        started_at: None,
+        completed_at: None,
+    }
+}
+
+fn healthy_with(commit_message: &str, jobs: Vec<GitHubJob>) -> MockGitHubProvider {
+    let mut p = MockGitHubProvider::new();
+    p.repo_result = Some(Ok(repo()));
+    p.commit_result = Some(Ok(commit(commit_message)));
+    p.run_result = Some(Ok(run()));
+    p.jobs_result = Some(Ok(jobs));
+    p.artifacts_result = Some(Ok(Vec::new()));
+    p
+}
+
+fn green_jobs() -> Vec<GitHubJob> {
+    vec![job(1, "windows-x64", "success"), job(2, "macos-arm64", "success")]
+}
+
+fn passed() -> CiEvidenceReport {
+    assess_ci_evidence(&healthy_with("synthetic commit", green_jobs()), &request())
+}
+
+/// An extra job: every required job passed, but the job set is not the policy's. ECE's `ci` dimension stays `VERIFIED_PASS`.
+fn failed_extra_job() -> CiEvidenceReport {
+    let mut jobs = green_jobs();
+    jobs.push(job(9, "unreviewed-extra", "success"));
+    assess_ci_evidence(&healthy_with("synthetic commit", jobs), &request())
+}
+
+fn failed_job() -> CiEvidenceReport {
+    assess_ci_evidence(
+        &healthy_with("synthetic commit", vec![job(1, "windows-x64", "failure"), job(2, "macos-arm64", "success")]),
+        &request(),
+    )
+}
+
+fn not_assessed_report() -> CiEvidenceReport {
+    not_assessed(&request(), ErrorClass::MalformedAssessment)
+}
+
+fn provenance() -> Provenance {
+    Provenance {
+        ece_revision: ECE_REVISION,
+        policy_id: POLICY_ID,
+        policy_file_sha256: POLICY_FILE_SHA256,
+        repository: REPOSITORY_FULL_NAME,
+        repository_id: REPOSITORY_ID,
+        workflow_path: WORKFLOW_PATH,
+        commit_sha: COMMIT.to_string(),
+        run_id: RUN_ID,
+        run_attempt: 1,
+    }
+}
+
+/// CONSTRUCTED from `ece_ci.rs` `provider_unavailable`: the provider could not supply the evidence.
+fn provider_failure(kind: Option<ProviderFailureKind>) -> CiEvidenceReport {
+    CiEvidenceReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        provenance: provenance(),
+        outcome: Outcome::InsufficientEvidence,
+        ci: CiResult::UnverifiedRun,
+        availability: EvidenceAvailability::Unreachable,
+        review: ReviewState::NotEvaluated,
+        authorization: AuthorizationState::AuthorizationPending,
+        freshness: Freshness::NotEvaluated,
+        limitations: vec![Limitation::NoIndependentReview, Limitation::NoHumanAuthorization, Limitation::NotCurrentHeadAttestation],
+        blocking: Vec::new(),
+        error: Some(ErrorClass::ProviderFailure),
+        provider_failure: kind,
+    }
+}
+
+fn real_provider_failure() -> CiEvidenceReport {
+    let mut p = healthy_with("synthetic commit", green_jobs());
+    p.run_result = Some(Err(GitHubClientError::Timeout("t".into())));
+    assess_ci_evidence(&p, &request())
+}
+
+fn all_reports() -> Vec<(&'static str, CiEvidenceReport)> {
+    vec![
+        ("passed", passed()),
+        ("failed extra job", failed_extra_job()),
+        ("failed job", failed_job()),
+        ("not assessed", not_assessed_report()),
+        ("provider failure without kind", provider_failure(None)),
+        ("provider failure with kind", provider_failure(Some(ProviderFailureKind::Timeout))),
+        ("provider failure from the real evaluator", real_provider_failure()),
+    ]
+}
+
+fn value_of(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).expect("snapshot bytes are JSON")
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A temporary anchor
+// ---------------------------------------------------------------------------------------------------------------------
+
+struct Bed {
+    _tmp: tempfile::TempDir,
+    base: PathBuf,
+    anchor: Dir,
+}
+
+fn bed() -> Bed {
+    hook::clear();
+    hook::set_unsupported(false);
+    fault::clear();
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap().join("anchor");
+    fs::create_dir_all(&base).unwrap();
+    let anchor = Dir::open_anchor(&base).expect("anchor");
+    Bed { _tmp: tmp, base, anchor }
+}
+
+fn folder(b: &Bed) -> PathBuf {
+    b.base.join(SNAPSHOT_DIR)
+}
+
+fn destination(b: &Bed) -> PathBuf {
+    folder(b).join(SNAPSHOT_FILE)
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+fn payload_a() -> Vec<u8> {
+    build(&passed(), T0).unwrap()
+}
+
+fn payload_b() -> Vec<u8> {
+    build(&failed_extra_job(), T0 + 60).unwrap()
+}
+
+fn make_dir_link(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+}
+
+fn remove_dir_link(link: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd").args(["/C", "rmdir"]).arg(link).output();
+    }
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(link);
+    }
+}
+
+fn make_file_link(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Part 1: the pure serializer
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The whole snapshot of the NOT_ASSESSED report at T0, written out byte for byte (906 bytes, compact JSON, declaration order).
+const EXPECTED_NOT_ASSESSED: &str = r#"{"schema":"atm.ece-checkpoint-snapshot.v1","source":"DESKTOP_REPORTED_UNATTESTED","recordedAt":"2026-11-22T12:00:00Z","report":{"schemaVersion":"atm.ece-ci-assessment.v1","provenance":{"eceRevision":"9f4e53e0a944a7681fb49957f0d5e30597c3148a","policyId":"atm-ci-two-runner-v1","policyFileSha256":"f523eda2bca9d2512dc372fee476bb9dc094d3cebd29b6be27ce2a38df2e1c1f","repository":"ErenTahiroglu/AI-Toolchain-Manager","repositoryId":1413039335,"workflowPath":".github/workflows/ci.yml","commitSha":"dd37b04f730569c3a8ad1b929ee6b80052ef22e2","runId":41217731446,"runAttempt":1},"outcome":"NOT_ASSESSED","ci":"NOT_EVALUATED","availability":"NOT_EVALUATED","review":"NOT_EVALUATED","authorization":"AUTHORIZATION_PENDING","freshness":"NOT_EVALUATED","limitations":["NO_INDEPENDENT_REVIEW","NO_HUMAN_AUTHORIZATION","NOT_CURRENT_HEAD_ATTESTATION"],"blocking":[],"error":"MALFORMED_ASSESSMENT","providerFailure":null}}"#;
+
+#[test]
+fn the_exact_bytes_of_a_not_assessed_snapshot_are_written_out() {
+    let bytes = build(&not_assessed_report(), T0).unwrap();
+    assert_eq!(std::str::from_utf8(&bytes).unwrap(), EXPECTED_NOT_ASSESSED);
+    assert_eq!(bytes.len(), 906);
+}
+
+#[test]
+fn every_snapshot_has_four_root_keys_and_the_report_is_the_serialized_original() {
+    for (name, report) in all_reports() {
+        let bytes = build(&report, T0).unwrap();
+        assert!(bytes.len() <= MAX_SNAPSHOT_BYTES, "{name}");
+        let v = value_of(&bytes);
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["recordedAt", "report", "schema", "source"], "{name}");
+        assert_eq!(v["schema"], "atm.ece-checkpoint-snapshot.v1", "{name}");
+        assert_eq!(v["source"], "DESKTOP_REPORTED_UNATTESTED", "{name}");
+        assert_eq!(v["report"], serde_json::to_value(&report).unwrap(), "{name}");
+        // the report has the 12 keys and the provenance the 9 keys that C0 requires
+        assert_eq!(v["report"].as_object().unwrap().len(), 12, "{name}");
+        assert_eq!(v["report"]["provenance"].as_object().unwrap().len(), 9, "{name}");
+    }
+}
+
+#[test]
+fn a_successful_assessment_keeps_its_own_values_and_gains_no_acceptance() {
+    let report = passed();
+    assert!(report.machine_ci_verified(), "the evaluator must give a machine pass for the mock evidence");
+    let v = value_of(&build(&report, T0).unwrap());
+    let r = &v["report"];
+    assert_eq!(r["outcome"], "ASSESSED_LIMITATIONS");
+    assert_eq!(r["ci"], "VERIFIED_PASS");
+    assert_eq!(r["review"], "UNREVIEWED");
+    assert_eq!(r["authorization"], "AUTHORIZATION_PENDING");
+    assert_eq!(r["freshness"], "HISTORICAL_BASELINE");
+    assert_eq!(r["blocking"], json!([]));
+    assert_eq!(r["error"], Value::Null);
+    assert_eq!(r["providerFailure"], Value::Null);
+    assert_eq!(r["provenance"]["commitSha"], COMMIT);
+    assert_eq!(r["provenance"]["runId"], RUN_ID);
+    assert_eq!(r["provenance"]["runAttempt"], 1);
+    assert_eq!(v["source"], "DESKTOP_REPORTED_UNATTESTED");
+}
+
+#[test]
+fn failed_assessments_keep_their_own_values() {
+    let extra = failed_extra_job();
+    assert_eq!(extra.outcome, Outcome::AssessedFail);
+    assert!(extra.blocking.contains(&BlockingClass::UnexpectedJobSet));
+    let v = value_of(&build(&extra, T0).unwrap());
+    assert_eq!(v["report"]["outcome"], "ASSESSED_FAIL");
+    assert_eq!(v["report"]["ci"], "VERIFIED_PASS", "ECE's own dimension is carried unchanged");
+    assert!(v["report"]["blocking"].as_array().unwrap().contains(&json!("UNEXPECTED_JOB_SET")));
+
+    let failed = failed_job();
+    assert_eq!(failed.outcome, Outcome::AssessedFail);
+    let v = value_of(&build(&failed, T0).unwrap());
+    assert_eq!(v["report"]["outcome"], "ASSESSED_FAIL");
+    assert_eq!(v["report"]["ci"], "FAILED");
+    assert!(!failed.machine_ci_verified());
+}
+
+#[test]
+fn not_assessed_and_provider_failures_keep_their_own_values() {
+    let v = value_of(&build(&not_assessed_report(), T0).unwrap());
+    assert_eq!(v["report"]["outcome"], "NOT_ASSESSED");
+    assert_eq!(v["report"]["ci"], "NOT_EVALUATED");
+    assert_eq!(v["report"]["error"], "MALFORMED_ASSESSMENT");
+
+    let without = value_of(&build(&provider_failure(None), T0).unwrap());
+    assert_eq!(without["report"]["outcome"], "INSUFFICIENT_EVIDENCE");
+    assert_eq!(without["report"]["error"], "PROVIDER_FAILURE");
+    assert_eq!(without["report"]["providerFailure"], Value::Null);
+
+    let with = value_of(&build(&provider_failure(Some(ProviderFailureKind::RateLimited)), T0).unwrap());
+    assert_eq!(with["report"]["error"], "PROVIDER_FAILURE");
+    assert_eq!(with["report"]["providerFailure"], "RATE_LIMITED");
+    assert_eq!(with["report"]["ci"], "UNVERIFIED_RUN");
+
+    let real = real_provider_failure();
+    assert_eq!(real.error, Some(ErrorClass::ProviderFailure));
+    assert_eq!(real.outcome, Outcome::InsufficientEvidence);
+}
+
+#[test]
+fn recorded_at_is_the_injected_time_in_exact_utc_seconds() {
+    let report = not_assessed_report();
+    let table: [(i64, &str); 4] = [
+        (MIN_RECORDED_AT_UNIX, "2026-01-01T00:00:00Z"),
+        (T0, "2026-11-22T12:00:00Z"),
+        (1_835_481_599, "2028-02-29T23:59:59Z"),
+        (MAX_RECORDED_AT_UNIX, "2100-12-31T23:59:59Z"),
+    ];
+    for (unix, text) in table {
+        let v = value_of(&build(&report, unix).unwrap());
+        assert_eq!(v["recordedAt"], text);
+        // the text, read back as RFC 3339, is the same second
+        assert_eq!(chrono::DateTime::parse_from_rfc3339(text).unwrap().timestamp(), unix);
+    }
+    for bad in [MIN_RECORDED_AT_UNIX - 1, MAX_RECORDED_AT_UNIX + 1, 0, -1, i64::MIN, i64::MAX] {
+        assert_eq!(build(&report, bad), Err(BuildError::TimestampInvalid), "{bad}");
+    }
+}
+
+#[test]
+fn the_time_range_is_the_one_c0_can_read() {
+    // C0 reads years 2026 to 2100 only. The bounds are checked against C0's own source text, which this crate does not build.
+    let c0 = c0_source();
+    assert!(c0.contains("const MIN_YEAR: i64 = 2026;"));
+    assert!(c0.contains("const MAX_YEAR: i64 = 2100;"));
+    assert_eq!(chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap().timestamp(), MIN_RECORDED_AT_UNIX);
+    assert_eq!(chrono::DateTime::parse_from_rfc3339("2100-12-31T23:59:59Z").unwrap().timestamp(), MAX_RECORDED_AT_UNIX);
+}
+
+#[test]
+fn the_snapshot_carries_the_assessment_time_so_that_c0_ages_it_from_there() {
+    // C0 computes the age from `recordedAt` (fresh up to and including 3,600 s). This test shows only that two assessment times 3,600 s
+    // apart give two `recordedAt` values exactly 3,600 s apart. That C0 then accepts or refuses them is NOT_TESTED in this crate.
+    let report = passed();
+    let stamp = |t: i64| {
+        let v = value_of(&build(&report, t).unwrap());
+        chrono::DateTime::parse_from_rfc3339(v["recordedAt"].as_str().unwrap()).unwrap().timestamp()
+    };
+    assert_eq!(stamp(T0 + 3600) - stamp(T0), 3600);
+    assert_eq!(stamp(T0), T0, "the builder never replaces the injected time with another time");
+}
+
+#[test]
+fn the_size_limit_is_4096_bytes_and_a_report_with_every_class_fits() {
+    // worst case: every limitation, every blocking class, the longest names, the largest numbers
+    let mut worst = not_assessed_report();
+    worst.outcome = Outcome::InsufficientEvidence;
+    worst.ci = CiResult::IncompleteSkipped;
+    worst.availability = EvidenceAvailability::PartiallyAvailable;
+    worst.limitations = vec![
+        Limitation::NoIndependentReview,
+        Limitation::NoHumanAuthorization,
+        Limitation::NotCurrentHeadAttestation,
+        Limitation::StandaloneRunAssessment,
+        Limitation::CommitSignatureNotVerified,
+        Limitation::HostedRunnersOnly,
+    ];
+    worst.blocking = vec![
+        BlockingClass::RepositoryIdentityMismatch,
+        BlockingClass::CommitNotVerified,
+        BlockingClass::WorkflowMismatch,
+        BlockingClass::RunAttemptMismatch,
+        BlockingClass::RequiredJobsFailedOrMissing,
+        BlockingClass::RequiredJobsSkippedOrCancelled,
+        BlockingClass::RunOrJobsNotCompleted,
+        BlockingClass::ArtifactExpired,
+        BlockingClass::UnexpectedJobSet,
+        BlockingClass::Unclassified,
+    ];
+    worst.error = Some(ErrorClass::ProviderIdentityInconsistent);
+    worst.provider_failure = Some(ProviderFailureKind::IncompleteResponse);
+    worst.provenance.run_id = 9_007_199_254_740_991;
+    worst.provenance.run_attempt = 1000;
+    let len = build(&worst, T0).unwrap().len();
+    assert!(len < MAX_SNAPSHOT_BYTES / 2, "the largest closed report is far below the limit: {len}");
+
+    // the exact edge, reached through the only free-length field
+    let base = build(&not_assessed_report(), T0).unwrap().len();
+    let mut edge = not_assessed_report();
+    edge.provenance.commit_sha = "a".repeat(COMMIT.len() + (MAX_SNAPSHOT_BYTES - base));
+    assert_eq!(build(&edge, T0).unwrap().len(), MAX_SNAPSHOT_BYTES);
+    edge.provenance.commit_sha.push('a');
+    assert_eq!(build(&edge, T0), Err(BuildError::TooLarge));
+}
+
+#[test]
+fn pure_serialization_creates_no_file_and_no_folder() {
+    let b = bed();
+    for (_, report) in all_reports() {
+        build(&report, T0).unwrap();
+    }
+    assert!(names(&b.base).is_empty());
+    assert!(b.anchor.list().unwrap().is_empty());
+}
+
+#[test]
+fn no_free_text_token_or_local_path_can_reach_a_snapshot() {
+    // the provider is fed hostile text; none of it may appear in any result
+    let bs = char::from(0x5c_u8);
+    let hostile = format!("C:{bs}Users{bs}dummy{bs}x.rs /home/dummy/.ssh token=DUMMYSECRET99 Bearer abcdef password=x checkpoint_accepted");
+    let mut reports = all_reports();
+    reports.push(("hostile commit message", assess_ci_evidence(&healthy_with(&hostile, green_jobs()), &request())));
+    let mut jobs = green_jobs();
+    jobs.push(job(9, &hostile, "success"));
+    reports.push(("hostile job name", assess_ci_evidence(&healthy_with("synthetic commit", jobs), &request())));
+    for error in [
+        GitHubClientError::NetworkError(hostile.clone()),
+        GitHubClientError::Unauthorized(hostile.clone()),
+        GitHubClientError::RateLimited { reset_at: Some(1), message: hostile.clone() },
+        GitHubClientError::HttpError { status: 500, message: hostile.clone(), rate_limit_reset: None },
+    ] {
+        let mut p = healthy_with("synthetic commit", green_jobs());
+        p.run_result = Some(Err(error));
+        reports.push(("hostile provider error", assess_ci_evidence(&p, &request())));
+    }
+
+    let fixed = [SNAPSHOT_SCHEMA, REPORT_SCHEMA_VERSION, ECE_REVISION, POLICY_FILE_SHA256, POLICY_ID, REPOSITORY_FULL_NAME, WORKFLOW_PATH];
+    for (name, report) in reports {
+        let bytes = build(&report, T0).unwrap();
+        // no backslash anywhere (a Windows path cannot be present); '/' is NOT forbidden: the repository and the workflow path contain it
+        assert!(!bytes.contains(&0x5c_u8), "{name}");
+        let lower = String::from_utf8(bytes.clone()).unwrap().to_ascii_lowercase();
+        for word in
+            ["token", "bearer", "password", "secret", "dummy", "/users/", "/home/", "appdata", "authorization:", "checkpoint_accepted"]
+        {
+            assert!(!lower.contains(word), "{name} contains {word}");
+        }
+        // every string value is a fixed constant, a lower-case hex value, or a closed upper-case token; the time is checked by its shape
+        let mut v = value_of(&bytes);
+        let stamp = v.as_object_mut().unwrap().remove("recordedAt").unwrap();
+        assert!(is_stamp(stamp.as_str().unwrap()), "{name}");
+        let mut strings = Vec::new();
+        collect_strings(&v, &mut strings);
+        for s in strings {
+            let ok = s == SOURCE_LABEL || fixed.contains(&s.as_str()) || is_lower_hex(&s) || is_enum_token(&s);
+            assert!(ok, "{name}: unexpected string value {s}");
+        }
+    }
+}
+
+fn collect_strings(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(a) => a.iter().for_each(|x| collect_strings(x, out)),
+        Value::Object(m) => m.values().for_each(|x| collect_strings(x, out)),
+        _ => {}
+    }
+}
+
+fn is_enum_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_stamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 20
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'Z'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18].iter().all(|i| b[*i].is_ascii_digit())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Compatibility with the accepted C0 contract, without copying its logic
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn c0_source() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("atm-mcp").join("src").join("snapshot.rs");
+    fs::read_to_string(path).expect("the accepted C0 source (atm-mcp/src/snapshot.rs) must be present in this checkout")
+}
+
+/// The variant names C0 declares for `pub enum <name>`, as written there (CamelCase), read from its source text.
+fn c0_variants(source: &str, name: &str) -> Vec<String> {
+    let head = format!("pub enum {name} {{");
+    let start = source.find(&head).unwrap_or_else(|| panic!("C0 has no enum {name}")) + head.len();
+    let body = &source[start..];
+    let end = body.find("\n}").expect("enum end");
+    body[..end]
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#["))
+        .map(|l| l.trim_end_matches(',').to_string())
+        .collect()
+}
+
+fn screaming(camel: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in camel.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.push(c.to_ascii_uppercase());
+    }
+    out
+}
+
+/// All variants of an enum, listed through an exhaustive `match`: a new variant breaks compilation here until it is listed.
+macro_rules! variants {
+    ($ty:ident: $($v:ident),+) => {{
+        fn exhaustive(x: $ty) {
+            match x {
+                $($ty::$v => {}),+
+            }
+        }
+        let _ = exhaustive;
+        vec![$($ty::$v),+]
+    }};
+}
+
+fn serialized<T: serde::Serialize>(all: Vec<T>) -> Vec<String> {
+    all.iter().map(|v| serde_json::to_value(v).unwrap().as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn c0_constants_and_every_closed_value_set_match_what_this_writer_produces() {
+    let c0 = c0_source();
+    assert!(c0.contains(&format!("pub const SNAPSHOT_SCHEMA: &str = \"{SNAPSHOT_SCHEMA}\";")));
+    assert!(c0.contains(&format!("pub const SOURCE_LABEL: &str = \"{SOURCE_LABEL}\";")));
+    assert!(c0.contains(&format!("pub const REPORT_SCHEMA_VERSION: &str = \"{REPORT_SCHEMA_VERSION}\";")));
+    assert!(c0.contains(&format!("pub const MAX_SNAPSHOT_BYTES: usize = {MAX_SNAPSHOT_BYTES};")));
+
+    // (C0 enum name, the values ECE serializes for its own enum)
+    let pairs: Vec<(&str, Vec<String>)> = vec![
+        ("Outcome", serialized(variants!(Outcome: AssessedLimitations, AssessedFail, InsufficientEvidence, NotAssessed))),
+        ("Ci", serialized(variants!(CiResult: VerifiedPass, Failed, IncompleteSkipped, AttemptMismatch, UnverifiedRun, NotEvaluated))),
+        (
+            "Availability",
+            serialized(variants!(EvidenceAvailability: NotProvided, Available, PartiallyAvailable, Expired, Unreachable, NotEvaluated)),
+        ),
+        ("Review", serialized(variants!(ReviewState: Unreviewed, NotEvaluated))),
+        ("Authorization", serialized(variants!(AuthorizationState: AuthorizationPending))),
+        ("Freshness", serialized(variants!(Freshness: HistoricalBaseline, NotEvaluated))),
+        (
+            "Limitation",
+            serialized(variants!(
+                Limitation: NoIndependentReview,
+                NoHumanAuthorization,
+                NotCurrentHeadAttestation,
+                StandaloneRunAssessment,
+                CommitSignatureNotVerified,
+                HostedRunnersOnly
+            )),
+        ),
+        (
+            "Blocking",
+            serialized(variants!(
+                BlockingClass: RepositoryIdentityMismatch,
+                CommitNotVerified,
+                WorkflowMismatch,
+                RunAttemptMismatch,
+                RequiredJobsFailedOrMissing,
+                RequiredJobsSkippedOrCancelled,
+                RunOrJobsNotCompleted,
+                ArtifactExpired,
+                UnexpectedJobSet,
+                Unclassified
+            )),
+        ),
+        (
+            "ErrorClass",
+            serialized(variants!(
+                ErrorClass: PolicyIntegrity,
+                SchemaUnavailable,
+                OutputSchemaViolation,
+                EvaluatorFailure,
+                ProviderFailure,
+                UnsupportedSchemaVersion,
+                MalformedAssessment,
+                BindingMismatch,
+                AttemptNotLatest,
+                ProviderIdentityInconsistent,
+                ClientInitFailure
+            )),
+        ),
+        (
+            "ProviderFailureKind",
+            serialized(variants!(
+                ProviderFailureKind: RateLimited,
+                NetworkUnavailable,
+                Timeout,
+                Forbidden,
+                NotFound,
+                HttpError,
+                InvalidResponse,
+                ResponseTooLarge,
+                IncompleteResponse
+            )),
+        ),
+    ];
+    for (c0_name, mut ece_values) in pairs {
+        let mut c0_values: Vec<String> = c0_variants(&c0, c0_name).iter().map(|v| screaming(v)).collect();
+        c0_values.sort();
+        ece_values.sort();
+        assert_eq!(c0_values, ece_values, "C0 enum {c0_name} and the ECE enum it mirrors must have the same values");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Part 2: the atomic writer
+// ---------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn the_fixed_names_are_valid_names() {
+    assert!(valid_name(SNAPSHOT_DIR));
+    assert!(valid_name(SNAPSHOT_FILE));
+    assert!(valid_name(&format!("stage-{}.tmp", uuid::Uuid::new_v4().simple())));
+}
+
+#[test]
+fn input_outside_one_to_4096_bytes_is_refused_before_anything_is_created() {
+    let b = bed();
+    for bad in [Vec::new(), vec![b'x'; MAX_SNAPSHOT_BYTES + 1], vec![b'x'; 100_000]] {
+        let f = snap::write(&b.anchor, &bad).unwrap_err();
+        assert_eq!(f.error, WriteError::InvalidInput);
+        assert!(!f.staging_left_behind);
+    }
+    assert!(names(&b.base).is_empty(), "not even the folder is created");
+    // the upper edge itself is accepted by the writer
+    let edge = vec![b'x'; MAX_SNAPSHOT_BYTES];
+    assert_eq!(snap::write(&b.anchor, &edge).unwrap().outcome, WriteOutcome::Created);
+    assert_eq!(fs::read(destination(&b)).unwrap(), edge);
+}
+
+#[test]
+fn the_first_write_creates_an_owner_only_folder_and_exactly_one_file() {
+    let b = bed();
+    let bytes = payload_a();
+    let written = snap::write(&b.anchor, &bytes).unwrap();
+    assert_eq!(written.outcome, WriteOutcome::Created);
+    assert_eq!(names(&b.base), [SNAPSHOT_DIR]);
+    assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE], "no staging file remains");
+    assert_eq!(fs::read(destination(&b)).unwrap(), bytes);
+    assert!(b.anchor.child(SNAPSHOT_DIR).unwrap().is_owner_only());
+}
+
+#[test]
+fn a_second_write_replaces_the_snapshot_and_leaves_one_file() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let written = snap::write(&b.anchor, &payload_b()).unwrap();
+    #[cfg(windows)]
+    assert_eq!(written.outcome, WriteOutcome::Replaced, "a replaced file is gone on Windows");
+    #[cfg(unix)]
+    assert!(matches!(written.outcome, WriteOutcome::Replaced | WriteOutcome::ReplacedOldKept));
+    assert_eq!(fs::read(destination(&b)).unwrap(), payload_b());
+    if written.outcome == WriteOutcome::Replaced {
+        assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE]);
+    }
+}
+
+#[test]
+fn ten_writes_in_a_row_keep_one_file_with_the_last_content() {
+    let b = bed();
+    let mut last = Vec::new();
+    for i in 0..10_i64 {
+        last = build(&passed(), T0 + i).unwrap();
+        snap::write(&b.anchor, &last).unwrap();
+    }
+    assert_eq!(fs::read(destination(&b)).unwrap(), last);
+    assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE]);
+}
+
+#[test]
+fn a_write_flush_or_read_back_failure_before_the_move_leaves_the_old_snapshot_and_no_staging_file() {
+    for (fault_point, expected) in [
+        (fault::Fault::Write, WriteError::Stage(FsError::Io)),
+        (fault::Fault::Sync, WriteError::Stage(FsError::Io)),
+        (fault::Fault::StageMismatch, WriteError::StageMismatch),
+    ] {
+        let b = bed();
+        snap::write(&b.anchor, &payload_a()).unwrap();
+        fault::arm(fault_point);
+        let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+        fault::clear();
+        assert_eq!(f.error, expected, "{fault_point:?}");
+        assert!(!f.staging_left_behind, "{fault_point:?}");
+        // the failure happened before any move, so the destination is the old file, byte for byte
+        assert_eq!(fs::read(destination(&b)).unwrap(), payload_a(), "{fault_point:?}");
+        assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE], "{fault_point:?}");
+    }
+}
+
+#[test]
+fn a_failed_first_write_leaves_no_snapshot_and_no_staging_file() {
+    let b = bed();
+    fault::arm(fault::Fault::Sync);
+    let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
+    fault::clear();
+    assert_eq!(f.error, WriteError::Stage(FsError::Io));
+    assert!(names(&folder(&b)).is_empty());
+}
+
+#[test]
+fn a_volume_without_the_atomic_primitives_is_refused_and_the_old_snapshot_stays() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    hook::set_unsupported(true);
+    let replace = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    assert_eq!(replace.error, WriteError::Publish(FsError::Unsupported));
+    assert!(!replace.staging_left_behind);
+    assert_eq!(fs::read(destination(&b)).unwrap(), payload_a(), "the platform refused before any move");
+    assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE]);
+
+    // and a first write on such a volume leaves nothing but the empty folder
+    let b2 = bed();
+    hook::set_unsupported(true);
+    let create = snap::write(&b2.anchor, &payload_a()).unwrap_err();
+    hook::set_unsupported(false);
+    hook::clear();
+    assert_eq!(create.error, WriteError::Publish(FsError::Unsupported));
+    assert!(names(&folder(&b2)).is_empty());
+}
+
+#[test]
+fn a_destination_that_appears_during_the_move_is_never_overwritten_by_a_first_write() {
+    let b = bed();
+    // the folder exists before the write that will lose the race
+    b.anchor.create_owner_only_child(SNAPSHOT_DIR).unwrap();
+    let dest = destination(&b);
+    hook::set(move |stage| {
+        if stage == "before-rename" {
+            let _ = fs::write(&dest, b"intruder");
+        }
+    });
+    let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
+    hook::clear();
+    assert_eq!(f.error, WriteError::Publish(FsError::Exists));
+    assert!(!f.staging_left_behind);
+    assert_eq!(fs::read(destination(&b)).unwrap(), b"intruder", "the other file was not touched");
+    assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE]);
+}
+
+#[test]
+fn a_read_back_mismatch_after_the_move_is_reported_without_a_rollback_claim() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    fault::arm(fault::Fault::PublishedMismatch);
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    fault::clear();
+    assert_eq!(f.error, WriteError::PublishedMismatch);
+    assert!(!f.staging_left_behind);
+    // the new file IS in place: this module does not undo a move, and says so
+    assert_eq!(fs::read(destination(&b)).unwrap(), payload_b());
+}
+
+#[test]
+fn displaced_kept_is_a_replacement_and_never_a_failure_or_a_rollback() {
+    assert_eq!(outcome_of_replace(ReplaceOutcome::Done), WriteOutcome::Replaced);
+    assert_eq!(outcome_of_replace(ReplaceOutcome::DisplacedKept), WriteOutcome::ReplacedOldKept);
+    // Windows never reports it (a replaced file is gone). The macOS path that can produce it is NOT_TESTED here.
+}
+
+// ---- refusals: links, hard links, folders, permissions --------------------------------------------------------------------------
+
+#[test]
+fn a_destination_with_a_second_hard_link_is_refused_and_untouched() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    fs::hard_link(destination(&b), folder(&b).join("alias.bin")).unwrap();
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    assert_eq!(f.error, WriteError::DestinationRefused(FsError::Changed));
+    assert!(!f.staging_left_behind);
+    assert_eq!(fs::read(destination(&b)).unwrap(), payload_a());
+    assert_eq!(names(&folder(&b)), ["alias.bin", SNAPSHOT_FILE]);
+}
+
+#[test]
+fn a_destination_that_is_a_folder_is_refused_and_untouched() {
+    let b = bed();
+    b.anchor.create_owner_only_child(SNAPSHOT_DIR).unwrap();
+    fs::create_dir(destination(&b)).unwrap();
+    let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
+    assert_eq!(f.error, WriteError::DestinationRefused(FsError::NotFile));
+    assert!(destination(&b).is_dir());
+    assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE]);
+}
+
+#[test]
+fn a_destination_that_is_a_symbolic_link_is_refused_and_its_target_is_untouched() {
+    let b = bed();
+    b.anchor.create_owner_only_child(SNAPSHOT_DIR).unwrap();
+    let outside = b.base.join("outside.txt");
+    fs::write(&outside, b"outside").unwrap();
+    if !make_file_link(&destination(&b), &outside) {
+        eprintln!("NOT_RUN: this account may not create file symbolic links here");
+        return;
+    }
+    let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
+    assert_eq!(f.error, WriteError::DestinationRefused(FsError::Link));
+    assert_eq!(fs::read(&outside).unwrap(), b"outside");
+    assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE]);
+}
+
+#[test]
+fn a_snapshot_folder_that_is_a_junction_or_symbolic_link_is_refused_and_its_target_is_untouched() {
+    let b = bed();
+    let outside = b.base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    if !make_dir_link(&folder(&b), &outside) {
+        eprintln!("NOT_RUN: could not create a junction or a folder symbolic link here");
+        return;
+    }
+    let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
+    remove_dir_link(&folder(&b));
+    assert_eq!(f.error, WriteError::Folder(FsError::Link));
+    assert!(names(&outside).is_empty(), "nothing was written through the link");
+}
+
+#[test]
+fn an_existing_folder_that_is_not_owner_only_is_not_used() {
+    let b = bed();
+    fs::create_dir(folder(&b)).unwrap(); // an inherited default permission is not the owner-only form
+    let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
+    assert_eq!(f.error, WriteError::FolderNotOwnerOnly);
+    assert!(names(&folder(&b)).is_empty());
+}
+
+#[test]
+fn other_files_in_the_folder_are_never_deleted_not_even_old_staging_files() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    // two names that look exactly like leftovers of an earlier crash, and one unrelated file
+    for (name, content) in
+        [("stage-0123456789abcdef.tmp", &b"old one"[..]), ("stage-deadbeef.tmp", &b"old two"[..]), ("notes.txt", &b"keep"[..])]
+    {
+        fs::write(folder(&b).join(name), content).unwrap();
+    }
+    snap::write(&b.anchor, &payload_b()).unwrap(); // success path
+    fault::arm(fault::Fault::Write);
+    snap::write(&b.anchor, &payload_a()).unwrap_err(); // failure path, with its own cleanup
+    fault::clear();
+    for (name, content) in
+        [("stage-0123456789abcdef.tmp", &b"old one"[..]), ("stage-deadbeef.tmp", &b"old two"[..]), ("notes.txt", &b"keep"[..])]
+    {
+        assert_eq!(fs::read(folder(&b).join(name)).unwrap(), content, "{name}");
+    }
+    assert_eq!(names(&folder(&b)).len(), 4, "the snapshot and the three other files, and no staging file of this call");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Boundaries: the module is not reachable, and the pure part is pure
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn manifest_file(relative: &str) -> String {
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)).unwrap_or_else(|_| panic!("cannot read {relative}"))
+}
+
+#[test]
+fn no_command_state_capability_start_up_code_or_other_module_reaches_the_snapshot_module() {
+    // lib.rs declares exactly the module and its tests, and nothing else names it
+    let lib = manifest_file("src/lib.rs");
+    let lines: Vec<&str> = lib.lines().filter(|l| l.contains("mcp_snapshot")).map(str::trim).collect();
+    assert_eq!(lines, ["mod mcp_snapshot;", "mod mcp_snapshot_tests;"]);
+
+    let own = ["mcp_snapshot.rs", "mcp_snapshot_tests.rs", "lib.rs"];
+    for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
+        let path = entry.unwrap().path();
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.extension().is_none_or(|e| e != "rs") || own.contains(&file.as_str()) {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("mcp_snapshot"), "{file} names the snapshot module");
+    }
+    for relative in ["build.rs", "capabilities/default.json", "tauri.conf.json"] {
+        let text = manifest_file(relative);
+        assert!(!text.contains("snapshot") && !text.contains("mcp_snapshot") && !text.contains("export_mcp"), "{relative}");
+    }
+    // no new command: the command list and the permission list keep their size (38 each, as the earlier tests pin)
+    assert_eq!(manifest_file("src/commands.rs").matches("#[tauri::command]").count(), 38);
+    assert!(!manifest_file("src/state.rs").contains("snapshot"));
+}
+
+#[test]
+fn the_module_reads_no_clock_environment_network_or_process_and_uses_only_the_managed_file_layer() {
+    let source = manifest_file("src/mcp_snapshot.rs");
+    let production = source.split("// Test seam.").next().unwrap();
+    for needle in [
+        "std::fs",
+        "std::env",
+        "std::net",
+        "std::process",
+        "SystemTime",
+        "Instant",
+        "::now(",
+        "unsafe",
+        "tauri",
+        "reqwest",
+        "OpenOptions",
+        "File::create",
+        "remove_dir_all",
+        "read_dir",
+        "println!",
+    ] {
+        assert!(!production.contains(needle), "mcp_snapshot.rs mentions {needle}");
+    }
+    assert!(production.contains("managed_fs::"));
+}

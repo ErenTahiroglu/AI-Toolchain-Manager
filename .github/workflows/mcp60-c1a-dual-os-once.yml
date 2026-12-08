@@ -1,0 +1,266 @@
+# ATM MCP #60 S2-C1a: ONE push, from exact C0 head 30235670, on the existing review branch. Two jobs: Windows x64/MSVC and macOS ARM64.
+# Temporary branch-only CI. It is NOT the permanent .github/workflows/ci.yml. No artifact, no cache, no secret, no release, no write token.
+# A green run is SUPPORTING evidence of what these steps did on these two runners. It is not an independent review or an acceptance.
+name: ATM MCP60 S2-C1a one-time dual-OS verification
+
+on:
+  push:
+    branches:
+      - review/mcp60-s1-windows-v3
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp60-c1a-dual-os-once
+  cancel-in-progress: false
+
+jobs:
+  c1a:
+    # One C1a push on top of C0. A new branch, a forced push, a later push and any re-run are refused here and again in the preflight.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/review/mcp60-s1-windows-v3' && github.event.created == false && github.event.forced == false && github.event.before == '30235670c53df4363ba7d0fd635815f99424c8ad' && github.run_attempt == 1
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64-msvc
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+            arch: X64
+            exe: ai-toolchain-manager.exe
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            arch: ARM64
+            exe: ai-toolchain-manager
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      TARGET: ${{ matrix.target }}
+      EXPECT_ARCH: ${{ matrix.arch }}
+      EXE: ${{ matrix.exe }}
+    steps:
+      - name: Checkout the exact triggering SHA (no persisted credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0, pin already in ATM ci.yml
+        with:
+          persist-credentials: false
+          fetch-depth: 11
+
+      - name: Fail-closed provenance, ancestry, four-path diff and source hash preflight
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_CREATED: ${{ github.event.created }}
+          EVENT_FORCED: ${{ github.event.forced }}
+        run: |
+          fail() { echo "PREFLIGHT_FAILED: $*"; exit 1; }
+          sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
+          C0=30235670c53df4363ba7d0fd635815f99424c8ad
+          echo "GITHUB_SHA=$GITHUB_SHA GITHUB_REF=$GITHUB_REF EVENT=$GITHUB_EVENT_NAME RUN_ID=$GITHUB_RUN_ID RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          echo "RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH IMAGE_OS=${ImageOS:-unknown} IMAGE_VERSION=${ImageVersion:-unknown}"
+          [ "$GITHUB_REPOSITORY" = "ErenTahiroglu/AI-Toolchain-Manager" ] || fail "repository"
+          [ "$GITHUB_EVENT_NAME" = "push" ] || fail "event is not push"
+          [ "$GITHUB_REF" = "refs/heads/review/mcp60-s1-windows-v3" ] || fail "ref"
+          [ "$GITHUB_RUN_ATTEMPT" = "1" ] || fail "run attempt is not 1"
+          [ "$EVENT_BEFORE" = "$C0" ] || fail "event.before is not C0"
+          [ "$EVENT_CREATED" = "false" ] || fail "event.created is not false"
+          [ "$EVENT_FORCED" = "false" ] || fail "event.forced is not false"
+          [ "$RUNNER_ARCH" = "$EXPECT_ARCH" ] || fail "runner arch $RUNNER_ARCH is not $EXPECT_ARCH"
+          head=$(git rev-parse HEAD)
+          [ "$head" = "$GITHUB_SHA" ] || fail "HEAD is not GITHUB_SHA"
+          parents=$(git rev-list --parents -n 1 HEAD)
+          [ "$parents" = "$head $C0" ] || fail "HEAD must have exactly one parent, C0 (got: $parents)"
+          n=0
+          for want in \
+            30235670c53df4363ba7d0fd635815f99424c8ad \
+            76c6a58735d090a0abbc043986447b3002e1e630 \
+            2e805781b87fe32bfd4e89f33727d42780ffac36 \
+            134c23e542f2b93a158d4c69b572ffac70998ba8 \
+            f6b19255579d81a646c6f6c5cab1b3e60b1da620 \
+            41d2dc24ac00643a89b870a9d91c6bd04efec2ca \
+            df740bf1cc16d2f0a816c515bc5de615f9069cc8 \
+            0fa04d8d30b2ce416ff5909f6d27af738c49326e; do
+            n=$((n + 1))
+            got=$(git rev-parse "HEAD~$n")
+            [ "$got" = "$want" ] || fail "HEAD~$n is $got, expected $want"
+          done
+          expected=$(printf 'A\t%s\nM\t%s\nA\t%s\nA\t%s' \
+            .github/workflows/mcp60-c1a-dual-os-once.yml \
+            src-tauri/src/lib.rs \
+            src-tauri/src/mcp_snapshot.rs \
+            src-tauri/src/mcp_snapshot_tests.rs)
+          actual=$(git -c core.quotePath=true diff --no-renames --name-status HEAD^ HEAD)
+          printf '%s\n' "$actual"
+          [ "$actual" = "$expected" ] || fail "the commit diff is not exactly the four authorized paths"
+          actual_c0=$(git -c core.quotePath=true diff --no-renames --name-status "$C0" HEAD)
+          [ "$actual_c0" = "$expected" ] || fail "the diff against C0 is not exactly the four authorized paths"
+          [ -z "$(git status --porcelain=v1 --untracked-files=all)" ] || fail "the checkout is not clean"
+          check() {
+            b=$(git cat-file blob "HEAD:$2" | sha)
+            w=$(sha < "$2")
+            [ "$b" = "$1" ] || fail "blob of $2 is $b"
+            [ "$w" = "$1" ] || fail "working file $2 is $w"
+            echo "SHA256_OK $1 $2"
+          }
+          check 3fe8bb6e8039c574232df1009354706ed3ffd68c954e15065aa2eafbfec2f2f0 src-tauri/src/mcp_snapshot.rs
+          check 5b7f4bac24e21b45248f8e94e64708cb7aec63bf409cd496b9ce4ccd30bbecfb src-tauri/src/mcp_snapshot_tests.rs
+          check 2d868dc930a840237a91291f22594e05079d0a9717bac4a1d11faf51b0a1b4fb src-tauri/src/lib.rs
+          check e0a7ed451c6b9c1401d78741a7854cbfbbe323ec6ae054ca2cf9c89528bcdc88 src-tauri/Cargo.toml
+          check 767a8b2952324dfd266d024ff837e3a357ed9f7047bd6d5bdb0e5fc3bf372fba src-tauri/Cargo.lock
+          check cabfdcbc27c3f010faf33f4e7206edcaaf1b8e95a97322046c49b14ec4803d5c src-tauri/build.rs
+          check 1577be4d1c0f480bbf80815e7434d8040f308eacc522c2ee8dabc45e00ac48a7 src-tauri/tauri.conf.json
+          check 44fe1ef502ea6a476c076d03436ef72ad9a6f133e8330cd1f04288286ad7d3da src-tauri/capabilities/default.json
+          check 8bbdaa18499692248dc7f683aa131ba1d5f4cfbbc7cc461871d743051e87fcd4 src-tauri/src/commands.rs
+          check 5a4e97b2a2f4206afb5f769f80fa8c5f47d1b323a28763ae05fef0ce8f29fa42 src-tauri/src/state.rs
+          check 687eb784a08c892ca0ac35d1b9857d398fd78b27c92bf51f5a10c53944f5cd85 src-tauri/src/mcp_read.rs
+          check 712259ee2ddac4cd2e85f22e2aa41ab238f85821c97a3e0f928747f1f99d0754 src-tauri/src/ece_ci.rs
+          check e8a1d5890fa29e6d1776019d5f040c535f8a972d2e251da19162a6d5080fa47f src-tauri/src/ece_ci_live.rs
+          check 399cf88351c8f63d1c9644300e110a64d34ef2aa8afeaef6ecb82a5be3540c99 src-tauri/src/managed_fs.rs
+          check ff19f2bb780d094a89ff6030c2e3f89ab9c01012ed52c64d66449a1ae64b396e src-tauri/src/managed_fs_mcp.rs
+          check fa05af5099ee29db3d97a722675bb0da89df3dce6a01e47666b79d0f4e7be87d src-tauri/src/managed_fs_probe.rs
+          check cd3f4f9f9f2139cfd0fb40a90e053634cb92142d024ff21eedff53e10b49e551 src-tauri/src/managed_fs_read.rs
+          check e3eb57d883f123c88a1030bffb6f8d68a0d6b0f690b7c7fd514b22da7b560fbd src-tauri/src/managed_fs_unix.rs
+          check 2f43c889acfdad224c330a93064b9617a6176b276c13f1431e1a633da2719cca src-tauri/src/managed_fs_windows.rs
+          check 2c48ac9f8c9f7d28b0a48856ec84307566fca58912b4efaedcdb972fc14e4697 atm-mcp/src/snapshot.rs
+          check 09e085b02a26e146aa426b46ca3ea6420df86f84cc99b20fdd9ed870524069d0 .github/workflows/ci.yml
+          check 4298f3ff1d35c7cfc55acd304a9d8636c77f324396932134aacf0331b81151cb .github/workflows/mcp60-s1-windows-once.yml
+          grep -qxF 'source = "git+https://github.com/ErenTahiroglu/Evidence-Checkpoint-Engine?rev=9f4e53e0a944a7681fb49957f0d5e30597c3148a#9f4e53e0a944a7681fb49957f0d5e30597c3148a"' src-tauri/Cargo.lock || fail "ECE lock pin"
+          echo "PREFLIGHT_OK head=$head parent=$C0"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify immutable GitHub Actions pins (existing repository tool)
+        run: python tools/check_action_pins.py
+
+      - name: Rust toolchain, compiler host, target and runner architecture
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy --target "$TARGET"
+          rustup default stable
+          rustc -vV
+          cargo -V
+          cargo fmt --version
+          cargo clippy --version
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          [ "$host" = "$TARGET" ] || { echo "rustc host $host is not $TARGET"; exit 1; }
+          rustup target list --installed > "$RUNNER_TEMP/targets.txt"
+          grep -qxF "$TARGET" "$RUNNER_TEMP/targets.txt" || { echo "target $TARGET is not installed"; exit 1; }
+          echo "runner: $RUNNER_OS / $RUNNER_ARCH / $(uname -m)"
+          if [ "$RUNNER_OS" = "macOS" ]; then [ "$(uname -m)" = "arm64" ] || { echo "not arm64"; exit 1; }; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then [ "$RUNNER_ARCH" = "X64" ] || { echo "not X64"; exit 1; }; fi
+
+      - name: Frontend preparation required by the Tauri build
+        run: |
+          npm ci
+          npm run build
+
+      - name: cargo fmt --check
+        working-directory: src-tauri
+        run: cargo fmt --check
+
+      - name: Full default-feature src-tauri test suite
+        working-directory: src-tauri
+        run: |
+          cargo test --locked --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/full-tests.log"
+          tr -d '\r' < "$RUNNER_TEMP/full-tests.log" > "$RUNNER_TEMP/full-tests.lf.log"
+          echo "---- every test result line ----"
+          grep -E '^test result:' "$RUNNER_TEMP/full-tests.lf.log"
+          grep -E '^test result:' "$RUNNER_TEMP/full-tests.lf.log" | awk '{p+=$4; f+=$6; i+=$8; m+=$10; x+=$12; n+=1} END {printf "FULL_SUITE_TOTAL binaries=%d passed=%d failed=%d ignored=%d measured=%d filtered=%d\n", n, p, f, i, m, x}'
+          echo "---- ignored tests (intentionally #[ignore]) ----"
+          grep -E ' \.\.\. ignored' "$RUNNER_TEMP/full-tests.lf.log" || echo "none"
+
+      - name: The 31 C1a tests, by exact name (single thread, captured output shown)
+        working-directory: src-tauri
+        run: |
+          cargo test --locked --target "$TARGET" --lib -- mcp_snapshot_tests:: --test-threads=1 --show-output 2>&1 | tee "$RUNNER_TEMP/c1a.log"
+          tr -d '\r' < "$RUNNER_TEMP/c1a.log" > "$RUNNER_TEMP/c1a.lf.log"
+          cat > "$RUNNER_TEMP/c1a-expected.txt" <<'NAMES'
+          the_exact_bytes_of_a_not_assessed_snapshot_are_written_out
+          every_snapshot_has_four_root_keys_and_the_report_is_the_serialized_original
+          a_successful_assessment_keeps_its_own_values_and_gains_no_acceptance
+          failed_assessments_keep_their_own_values
+          not_assessed_and_provider_failures_keep_their_own_values
+          recorded_at_is_the_injected_time_in_exact_utc_seconds
+          the_time_range_is_the_one_c0_can_read
+          the_snapshot_carries_the_assessment_time_so_that_c0_ages_it_from_there
+          the_size_limit_is_4096_bytes_and_a_report_with_every_class_fits
+          pure_serialization_creates_no_file_and_no_folder
+          no_free_text_token_or_local_path_can_reach_a_snapshot
+          c0_constants_and_every_closed_value_set_match_what_this_writer_produces
+          the_fixed_names_are_valid_names
+          input_outside_one_to_4096_bytes_is_refused_before_anything_is_created
+          the_first_write_creates_an_owner_only_folder_and_exactly_one_file
+          a_second_write_replaces_the_snapshot_and_leaves_one_file
+          ten_writes_in_a_row_keep_one_file_with_the_last_content
+          a_write_flush_or_read_back_failure_before_the_move_leaves_the_old_snapshot_and_no_staging_file
+          a_failed_first_write_leaves_no_snapshot_and_no_staging_file
+          a_volume_without_the_atomic_primitives_is_refused_and_the_old_snapshot_stays
+          a_destination_that_appears_during_the_move_is_never_overwritten_by_a_first_write
+          a_read_back_mismatch_after_the_move_is_reported_without_a_rollback_claim
+          displaced_kept_is_a_replacement_and_never_a_failure_or_a_rollback
+          a_destination_with_a_second_hard_link_is_refused_and_untouched
+          a_destination_that_is_a_folder_is_refused_and_untouched
+          a_destination_that_is_a_symbolic_link_is_refused_and_its_target_is_untouched
+          a_snapshot_folder_that_is_a_junction_or_symbolic_link_is_refused_and_its_target_is_untouched
+          an_existing_folder_that_is_not_owner_only_is_not_used
+          other_files_in_the_folder_are_never_deleted_not_even_old_staging_files
+          no_command_state_capability_start_up_code_or_other_module_reaches_the_snapshot_module
+          the_module_reads_no_clock_environment_network_or_process_and_uses_only_the_managed_file_layer
+          NAMES
+          sed 's/^ *//' "$RUNNER_TEMP/c1a-expected.txt" | sort > "$RUNNER_TEMP/c1a-expected.sorted"
+          [ "$(wc -l < "$RUNNER_TEMP/c1a-expected.sorted" | tr -d ' ')" = "31" ] || { echo "expected list is not 31 names"; exit 1; }
+          grep -E '^test mcp_snapshot_tests::[a-z0-9_]+ \.\.\. ok$' "$RUNNER_TEMP/c1a.lf.log" | sed -E 's/^test mcp_snapshot_tests::([a-z0-9_]+) \.\.\. ok$/\1/' | sort > "$RUNNER_TEMP/c1a-ok.sorted"
+          echo "---- C1a tests executed and passed ----"
+          cat "$RUNNER_TEMP/c1a-ok.sorted"
+          diff "$RUNNER_TEMP/c1a-expected.sorted" "$RUNNER_TEMP/c1a-ok.sorted" || { echo "C1A_NAME_SET_MISMATCH"; exit 1; }
+          grep -E '^test result: ok\. 31 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out' "$RUNNER_TEMP/c1a.lf.log" || { echo "C1A_RESULT_LINE_MISMATCH"; exit 1; }
+          grep -c 'NOT_RUN' "$RUNNER_TEMP/c1a.lf.log" > "$RUNNER_TEMP/c1a-not-run-count.txt" || true
+          echo "C1A_EXECUTED_OK=$(wc -l < "$RUNNER_TEMP/c1a-ok.sorted" | tr -d ' ') C1A_NOT_RUN_MARKERS=$(cat "$RUNNER_TEMP/c1a-not-run-count.txt")"
+          grep -B2 'NOT_RUN' "$RUNNER_TEMP/c1a.lf.log" || echo "no NOT_RUN marker: every link test created its link and ran its assertions"
+
+      - name: Strict Clippy (all targets, deny warnings)
+        working-directory: src-tauri
+        run: cargo clippy --locked --target "$TARGET" --all-targets -- -D warnings
+
+      - name: Desktop build (Tauri, no bundle, no signing)
+        run: |
+          npx tauri build --no-bundle --target "$TARGET"
+          BIN="src-tauri/target/$TARGET/release/$EXE"
+          ls -l "$BIN"
+          if [ "$RUNNER_OS" = "macOS" ]; then file "$BIN" > "$RUNNER_TEMP/file.txt"; cat "$RUNNER_TEMP/file.txt"; grep -q arm64 "$RUNNER_TEMP/file.txt"; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python - "$BIN" <<'PY'
+          import struct, sys
+          d = open(sys.argv[1], "rb").read(4096)
+          assert d[:2] == b"MZ", "not a PE file"
+          off = struct.unpack_from("<I", d, 0x3C)[0]
+          assert d[off:off + 4] == b"PE\0\0", "no PE signature"
+          machine = struct.unpack_from("<H", d, off + 4)[0]
+          assert machine == 0x8664, "not x64: 0x%04x" % machine
+          print("PE x64 OK")
+          PY
+          fi
+
+      - name: Existing Python contract checks
+        run: |
+          python -m pip install -r requirements-test.txt
+          python -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/python.log"
+          echo "---- skipped Python tests ----"
+          grep -E '\.\.\. skipped' "$RUNNER_TEMP/python.log" || echo "none"
+
+      - name: Final verdict (tracked sources unchanged; every C1a test ran its assertions)
+        run: |
+          git status --porcelain=v1 --untracked-files=no
+          git diff --quiet HEAD -- src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/src atm-mcp .github || { echo "a tracked source changed during the run"; exit 1; }
+          count=$(cat "$RUNNER_TEMP/c1a-not-run-count.txt")
+          [ "$count" = "0" ] || { echo "C1A_NOT_RUN_MARKERS=$count: a link test did not run its assertions; this is not a pass"; exit 1; }
+          echo "C1A_DUAL_OS_SUPPORTING_EVIDENCE_ONLY_NOT_INDEPENDENT_ACCEPTANCE target=$TARGET sha=$GITHUB_SHA"
