@@ -1,6 +1,7 @@
 //! S2-C2 end to end, CI only (`#[ignore]`): the desktop test `e2e_export_writes_the_snapshot_for_the_mcp_reader` has just exported the
 //! synthetic `passed()` report for commit dd37b04f…, run 41217731446, attempt 1 into this runner's real application folder. Here the BUILT
-//! server process, started with the runner's real home folders and no ATM override, must report it through `atm_checkpoint_summary_v2`.
+//! server process (RT-02: its location comes from the token / user database, so the environment passed below does not matter) must
+//! report it through `atm_checkpoint_summary_v2`.
 //! The runner is ephemeral; the exported report is a synthetic desktop test report, not an ECE verification.
 
 mod common;

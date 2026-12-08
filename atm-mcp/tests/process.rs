@@ -228,8 +228,8 @@ fn utf8_turkish_query_travels_over_the_pipe_intact_and_is_not_echoed() {
 }
 
 // ---- S2-C2 v2 on the BUILT process ---------------------------------------------------------------------------------------------------
-/// The real process reads the real location of this machine (the probe changes HOME on macOS, so there the answer is NO_SNAPSHOT; on
-/// Windows the known-folder API ignores the environment). Any closed v2 answer is allowed; a commit nobody exported is never reported.
+/// The real process reads the real location of this machine: RT-02, the probe's HOME / USERPROFILE / LOCALAPPDATA do not move it (token
+/// and user database only). Any closed v2 answer is allowed; a commit nobody exported is never reported.
 #[test]
 fn v2_on_the_built_process_gives_a_closed_not_assessed_answer_for_an_unexported_commit() {
     let p = Probe::new();
@@ -264,10 +264,11 @@ fn v2_on_the_built_process_gives_a_closed_not_assessed_answer_for_an_unexported_
     }
 }
 
-// ---- P2-01: complete wire output (master order 2026-12-08, Phase 4) -------------------------------------------------------------------
-/// Measures the RAW stdout line (JSON-RPC envelope + structuredContent + the SDK's text copy + the echoed id) of the largest known answers,
-/// prints `WIRE_BYTES ...` for the record and checks the README bound `wire <= 3*S + 300 + id_len`. `tools/list` has no structured cap:
-/// it is printed and held under a 64 KiB regression ceiling.
+// ---- P2-01 / RT-05: complete wire output ---------------------------------------------------------------------------------------------
+/// Measures the RAW stdout line (JSON-RPC envelope + structuredContent + the SDK's text copy + the echoed id) of the largest answers the
+/// real process gives without a desktop export, prints `WIRE_BYTES ...` and checks the derived bounds of `atm_mcp::tools`
+/// (`tool_wire_bound`, `list_wire_bound`, `error_wire_bound`). RT-05 added: the proposal tool, `tools/list` and an unknown method with a
+/// long ESCAPED id (and method name). A SUCCESSFUL v2 answer is measured in `tests/wire_bounds.rs` (it needs a real export).
 #[test]
 fn p2_01_complete_wire_output_is_measured_and_within_the_documented_bound() {
     use atm_mcp::tools;
@@ -278,28 +279,25 @@ fn p2_01_complete_wire_output_is_measured_and_within_the_documented_bound() {
         s.recv_id(&id, 15_000).expect("answer");
         s.raw.last().expect("raw line").len()
     };
+    let enc = |v: &Value| serde_json::to_string(v).unwrap().len();
     let list = last(&mut s, modern(1, "tools/list", json!({})), json!(1));
     println!("WIRE_BYTES tools/list bytes={list}");
-    assert!(list <= 64 * 1024, "tools/list is {list} bytes");
+    assert!(list <= tools::list_wire_bound(1), "tools/list is {list} bytes");
+    let sha = "0123456789abcdef0123456789abcdef01234567";
     let cases: Vec<(&str, Value, usize)> = {
         let mut c = vec![
             (tools::T_STATUS, json!({}), tools::CAP_STATUS),
-            (
-                tools::T_CHECKPOINT,
-                json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 1, "runAttempt": 1}),
-                tools::CAP_CHECKPOINT,
-            ),
-            (
-                tools::T_CHECKPOINT_V2,
-                json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 1, "runAttempt": 1}),
-                tools::CAP_CHECKPOINT_V2,
-            ),
+            (tools::T_CHECKPOINT, json!({"commitSha": sha, "runId": 1, "runAttempt": 1}), tools::CAP_CHECKPOINT),
+            (tools::T_CHECKPOINT_V2, json!({"commitSha": sha, "runId": 1, "runAttempt": 1}), tools::CAP_CHECKPOINT_V2),
         ];
         for q in ["a", "e", "i", "o", "t"] {
             c.push((tools::T_SEARCH, json!({"query": q, "limit": 10}), tools::CAP_SEARCH));
         }
         for e in &atm_mcp::catalog::catalog().unwrap().entries {
             c.push((tools::T_GET, json!({"id": e.id}), tools::CAP_GET));
+            for op in ["install", "remove"] {
+                c.push((tools::T_PROPOSAL, json!({"id": e.id, "operation": op}), tools::CAP_PROPOSAL));
+            }
         }
         c
     };
@@ -307,21 +305,36 @@ fn p2_01_complete_wire_output_is_measured_and_within_the_documented_bound() {
     for (i, (name, args, cap)) in cases.into_iter().enumerate() {
         let id = 100 + i as i64;
         let n = last(&mut s, modern_call(id, name, args), json!(id));
-        assert!(n <= 3 * cap + 300 + 8, "{name}: {n} bytes over the bound for cap {cap}");
+        assert!(n <= tools::tool_wire_bound(cap, enc(&json!(id))), "{name}: {n} bytes over the bound for cap {cap}");
         let m = max.entry(name).or_insert(0);
         *m = (*m).max(n);
     }
     for (name, n) in &max {
         println!("WIRE_BYTES {name} max_bytes={n}");
     }
-    // The longest id a 16 KiB frame can carry is echoed back once in the answer.
-    let big_id = "x".repeat(15_000);
-    let line = json!({"jsonrpc": "2.0", "id": big_id, "method": "tools/call", "params": {"name": tools::T_STATUS, "arguments": {},
-        "_meta": meta("2026-07-28")}})
-    .to_string();
-    assert!(line.len() < 16 * 1024);
-    let n = last(&mut s, line, json!(big_id));
-    println!("WIRE_BYTES status_with_15000_byte_id bytes={n}");
-    assert!(n <= 3 * tools::CAP_STATUS + 300 + big_id.len());
+    // The longest ids a 16 KiB frame can carry, plain and escaped (each quote is 2 bytes on the wire), are echoed once in the answer.
+    for (label, big_id) in [("plain", "x".repeat(15_000)), ("escaped", "\"".repeat(7_500))] {
+        let id = json!(big_id);
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tools::T_STATUS, "arguments": {},
+            "_meta": meta("2026-07-28")}})
+        .to_string();
+        assert!(call.len() < 16 * 1024);
+        let n = last(&mut s, call, id.clone());
+        println!("WIRE_BYTES status_with_{label}_id bytes={n}");
+        assert!(n <= tools::tool_wire_bound(tools::CAP_STATUS, enc(&id)));
+        let listing = json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {"_meta": meta("2026-07-28")}}).to_string();
+        assert!(listing.len() < 16 * 1024);
+        let n = last(&mut s, listing, id.clone());
+        println!("WIRE_BYTES tools/list_with_{label}_id bytes={n}");
+        assert!(n <= tools::list_wire_bound(enc(&id)));
+    }
+    // An unknown method: the SDK echoes its name in the error. Id and name share one frame.
+    let (id, method) = (json!("\"".repeat(3_500)), "\"".repeat(3_500));
+    let unknown = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"_meta": meta("2026-07-28")}}).to_string();
+    assert!(unknown.len() < 16 * 1024);
+    let n = last(&mut s, unknown, id.clone());
+    println!("WIRE_BYTES unknown_method_with_escaped_id bytes={n}");
+    assert!(n <= tools::error_wire_bound(enc(&id) + enc(&json!(method))));
+    assert!(healthy(&mut s, 9_000), "the session is still in sync");
     let _ = s.finish();
 }

@@ -58,9 +58,9 @@ fn t22c_no_forbidden_apis_in_the_package_source() {
         "rusqlite",
         "tauri",
     ];
-    // S2-C2: the ONE reader file may use the read-side file API, environment, OS extensions and FFI; every other token stays forbidden
-    // there too, and `reader_file_is_read_only_and_every_unsafe_has_a_safety_comment` pins what it may do.
-    let reader_exempt = ["std::fs", "std::env::", "std::os::", "File::", "OpenOptions", "unsafe"];
+    // S2-C2: the ONE reader file may use the read-side file API, OS extensions and FFI; every other token stays forbidden there too
+    // (RT-02: also the environment), and `reader_file_is_read_only_and_every_unsafe_has_a_safety_comment` pins what it may do.
+    let reader_exempt = ["std::fs", "std::os::", "File::", "OpenOptions", "unsafe"];
     for (name, src) in sources() {
         let c = code(&src).replace("std::process::exit", "EXIT_ONLY");
         for f in forbidden {
@@ -86,7 +86,8 @@ fn reader_file_is_read_only_and_every_unsafe_has_a_safety_comment() {
         }
     }
     let reader = &files.iter().find(|(n, _)| n == "snapshot_reader.rs").expect("reader exists").1;
-    let c = code(reader);
+    // `NtCreateFile` is the reader's open call; it is pinned below to the one disposition FILE_OPEN (open existing, never create).
+    let c = code(reader).replace("NtCreateFile", "NT_OPEN_EXISTING_ONLY");
     for token in [
         ".write(",
         "write_all",
@@ -116,12 +117,31 @@ fn reader_file_is_read_only_and_every_unsafe_has_a_safety_comment() {
         "RegOpen",
         "fork",
         "exec",
+        "O_CREAT",
+        "O_WRONLY",
+        "O_RDWR",
+        "O_TRUNC",
+        "FILE_CREATE",
+        "FILE_OPEN_IF",
+        "FILE_OVERWRITE",
+        "FILE_SUPERSEDE",
+        "FILE_WRITE",
+        "GENERIC_WRITE",
+        "DELETE:",
     ] {
         assert!(!c.contains(token), "snapshot_reader.rs contains {token:?}");
     }
-    // exactly one environment read: HOME, macOS only
-    assert_eq!(c.matches("std::env::").count(), 1, "one environment access");
-    assert_eq!(c.matches("std::env::var_os(\"HOME\")").count(), 1, "the only environment variable is HOME");
+    // RT-02: no environment read at all; the location comes from the token / user database
+    assert_eq!(c.matches("std::env").count(), 0, "no environment access");
+    assert!(!c.contains("var_os") && !c.contains("HOME\""), "no environment variable");
+    // the only NT disposition: open an existing object; the one NtCreateFile call passes it
+    assert_eq!(c.matches("const FILE_OPEN: u32 = 1;").count(), 1);
+    assert_eq!(c.matches("NT_OPEN_EXISTING_ONLY(").count(), 2, "one declaration and one call");
+    assert!(c.contains("SHARE_ALL, FILE_OPEN, options"));
+    // every open below the root is relative to the checked parent handle, and no path-based open remains
+    assert!(c.contains("nt_open(parent.as_raw_handle()") && c.contains("nt_open(dir.as_raw_handle()"));
+    assert!(c.contains("openat(parent"));
+    assert!(!c.contains("OpenOptions") && !c.contains("symlink_metadata") && !c.contains("GetFinalPathNameByHandleW"));
     // every unsafe block has a SAFETY comment on one of the two lines above it
     let lines: Vec<&str> = reader.lines().collect();
     let mut blocks = 0;
@@ -136,15 +156,32 @@ fn reader_file_is_read_only_and_every_unsafe_has_a_safety_comment() {
     assert!(blocks >= 10, "the FFI calls are all inside unsafe blocks ({blocks})");
     // the FFI surface is exactly the reviewed list
     for decl in [
+        // Windows
         "fn SHGetKnownFolderPath(",
         "fn CoTaskMemFree(",
+        "fn GetUserProfileDirectoryW(",
         "fn GetFileInformationByHandle(",
-        "fn GetFinalPathNameByHandleW(",
+        "fn GetFileInformationByHandleEx(",
+        "fn GetDriveTypeW(",
+        "fn GetCurrentProcess(",
         "fn LocalFree(",
+        "fn OpenProcessToken(",
+        "fn GetTokenInformation(",
+        "fn EqualSid(",
         "fn GetSecurityInfo(",
         "fn ConvertSecurityDescriptorToStringSecurityDescriptorW(",
+        "fn NT_OPEN_EXISTING_ONLY(",
+        "fn NtQueryVolumeInformationFile(",
+        // macOS
         "fn geteuid(",
-        "fn fcntl(",
+        "fn getpwuid_r(",
+        "fn openat(",
+        "fn fstatfs(",
+        "fn acl_get_fd_np(",
+        "fn acl_get_entry(",
+        "fn acl_get_tag_type(",
+        "fn acl_free(",
+        "fn __error(",
     ] {
         assert_eq!(c.matches(decl).count(), 1, "FFI declaration {decl}");
     }
@@ -159,7 +196,7 @@ fn reader_file_is_read_only_and_every_unsafe_has_a_safety_comment() {
         fn drop(",
         )
         .count();
-    assert_eq!(declared, 9, "no other foreign function is declared");
+    assert_eq!(declared, 24, "no other foreign function is declared");
 }
 
 #[test]

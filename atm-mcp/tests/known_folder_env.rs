@@ -1,29 +1,31 @@
-//! S2-C2 evidence on Windows: the reader's base comes from `SHGetKnownFolderPath`. Review run 48075510495 REFUTED the first design claim:
-//! the process environment (`LOCALAPPDATA` / `USERPROFILE`) DOES move that base (`decoy_seen=true`). So the host that starts the server
-//! decides which folder is read, exactly like the desktop's own resolution. This test now pins the property that matters: a redirected
-//! base still goes through every check, so a decoy folder that is not owner-only is refused and its file is never returned.
-//! Own test binary because it changes the environment.
+//! RT-02 evidence: the per-user base of the reader does NOT follow the process environment. History: review run 48075510495 showed
+//! that `SHGetKnownFolderPath` with no token DID follow `LOCALAPPDATA`/`USERPROFILE`; the reader now asks with this process's token and
+//! requires the result to lie below the token's profile folder (Windows), and uses the user database instead of `HOME` (macOS).
+//! This test changes the environment of its own process and checks that the base stays the same. Own test binary for that reason.
+//! It prints only booleans (no path).
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
-fn a_redirected_windows_base_still_passes_every_check() {
-    use atm_mcp::snapshot_reader::{read_snapshot, APP_FOLDER, SNAPSHOT_DIR, SNAPSHOT_FILE};
-    let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
-    let text = tmp.to_string_lossy().to_string();
-    let root = std::path::PathBuf::from(text.strip_prefix(r"\?\").unwrap_or(&text)).join(format!("atm-kf-{}", std::process::id()));
-    let local = root.join("AppData").join("Local");
-    let folder = local.join(APP_FOLDER).join(SNAPSHOT_DIR);
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join(SNAPSHOT_FILE), b"{\"decoy\":true}").unwrap();
-    std::env::set_var("LOCALAPPDATA", &local);
-    std::env::set_var("USERPROFILE", &root);
-    let result = read_snapshot();
-    let _ = std::fs::remove_dir_all(&root);
-    let decoy_read = matches!(&result, Ok(b) if b.as_slice() == b"{\"decoy\":true}");
-    let decoy_seen = decoy_read || matches!(result, Err(atm_mcp::snapshot_reader::ReadFailure::FolderNotOwnerOnly));
-    println!("KNOWN_FOLDER_ENV decoy_seen={decoy_seen} result={:?}", result.as_ref().map(|b| b.len()));
-    assert!(!decoy_read, "the decoy file in a folder that is not owner-only must never be returned");
-    if decoy_seen {
-        assert_eq!(result, Err(atm_mcp::snapshot_reader::ReadFailure::FolderNotOwnerOnly));
+fn the_per_user_base_does_not_follow_the_process_environment() {
+    use atm_mcp::snapshot_reader::base_location;
+    let before = base_location();
+    println!("KNOWN_FOLDER_ENV base_resolved={}", before.is_some());
+    assert!(before.is_some(), "the runner's own per-user base resolves");
+    let decoy = std::env::temp_dir().join(format!("atm-kf-{}", std::process::id()));
+    #[cfg(windows)]
+    {
+        std::env::set_var("LOCALAPPDATA", decoy.join("AppData").join("Local"));
+        std::env::set_var("USERPROFILE", decoy.as_os_str());
+        std::env::set_var("HOMEDRIVE", "Z:");
+        std::env::set_var("HOMEPATH", r"\decoy");
     }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::set_var("HOME", decoy.as_os_str());
+    }
+    let after = base_location();
+    println!("KNOWN_FOLDER_ENV same_after_env_change={}", before == after);
+    assert_eq!(before, after, "the process environment moved the base");
+    #[cfg(target_os = "macos")]
+    assert!(after.unwrap().ends_with("Library/Application Support"));
 }

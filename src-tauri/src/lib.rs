@@ -52,6 +52,7 @@ mod ece_ci_serialization_tests;
 #[cfg(test)]
 mod ece_ci_tests;
 mod error;
+mod evidence_location;
 mod gate;
 mod github_url;
 mod health;
@@ -128,7 +129,8 @@ fn resolve_evidence_anchor(app: &AppHandle) -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("ATM_DATA_DIR") {
         return Some(PathBuf::from(dir));
     }
-    app.path().app_local_data_dir().ok()
+    // RT-02: the per-user contract shared with the MCP reader (no environment variable), + the bundle identifier.
+    evidence_location::per_user_local_base().map(|base| base.join(&app.config().identifier))
 }
 
 fn audit_event(conn: &rusqlite::Connection, outcome: &'static str, check_id: &'static str, code: Option<&'static str>) {

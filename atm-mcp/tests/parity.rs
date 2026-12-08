@@ -170,8 +170,28 @@ fn c2_reader_location_matches_the_desktop_writer() {
     assert_eq!(quoted(const_line(GUI_SNAPSHOT, "SNAPSHOT_DIR")), [r::SNAPSHOT_DIR]);
     assert_eq!(quoted(const_line(GUI_SNAPSHOT, "SNAPSHOT_FILE")), [r::SNAPSHOT_FILE]);
     assert_eq!(quoted(const_line(GUI_FS_WINDOWS, "OWNER_ONLY_SDDL")), [r::OWNER_ONLY_SDDL]);
-    // The desktop anchor is Tauri's app_local_data_dir (LocalAppData / Application Support + identifier) unless ATM_DATA_DIR isolates it.
+    // RT-02: the desktop anchor is the shared per-user contract (+ identifier) unless ATM_DATA_DIR isolates it; never Tauri's
+    // environment-dependent app_local_data_dir.
     let resolve = GUI_LIB.split("fn resolve_evidence_anchor").nth(1).expect("resolve_evidence_anchor").split("\n}").next().unwrap();
-    assert!(resolve.contains("app_local_data_dir()"));
+    assert!(resolve.contains("evidence_location::per_user_local_base()"));
     assert!(resolve.contains("ATM_DATA_DIR"));
+    assert!(!resolve.contains("app_local_data_dir"));
+    // both sides resolve the base with the same calls and flags, and neither reads an environment variable for it
+    const GUI_LOCATION: &str = include_str!("../../src-tauri/src/evidence_location.rs");
+    const READER: &str = include_str!("../src/snapshot_reader.rs");
+    for needle in [
+        "SHGetKnownFolderPath(&FOLDERID_LOCAL_APP_DATA, KF_FLAG_DONT_VERIFY, token.as_raw_handle(), &mut out)",
+        "const KF_FLAG_DONT_VERIFY: u32 = 0x0000_4000;",
+        "process_token(TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE)",
+        "strictly_below(&profile, &local).then_some(local)",
+        "getpwuid_r(",
+        "geteuid()",
+        "join(\"Library\").join(\"Application Support\")",
+    ] {
+        assert!(GUI_LOCATION.contains(needle), "desktop location lacks {needle}");
+        assert!(READER.contains(needle), "reader location lacks {needle}");
+    }
+    for side in [GUI_LOCATION, READER] {
+        assert!(!side.contains("std::env"), "no environment variable decides the location");
+    }
 }

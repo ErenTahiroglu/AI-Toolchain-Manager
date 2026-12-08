@@ -8,8 +8,10 @@ It is an interface proof only. It does **not** provide real ATM install state, a
 
 **S2-C2 (2026-12-08, author side, CI-verified only on the review branch; not independently reviewed).** The server now reads exactly ONE
 fixed local file: the checkpoint snapshot that the ATM desktop app writes when a person presses its explicit export button
-(`docs/mcp60/C1B_C2_STORAGE_AND_TRUST_CONTRACT.md`). `src/snapshot_reader.rs` is the only file with a file API, an environment read (`HOME`,
-macOS only) or `unsafe`; it never writes, lists, renames or deletes. The snapshot is an UNATTESTED same-user file: any program of the same
+(`docs/mcp60/C1B_C2_STORAGE_AND_TRUST_CONTRACT.md`). `src/snapshot_reader.rs` is the only file with a file API or `unsafe`; it never writes,
+lists, renames or deletes. RT-02: it reads no environment variable (the location comes from the process token on Windows and the user
+database on macOS), and it opens every folder and the file relative to the handle of the checked parent, so a replaced folder cannot
+redirect it. The snapshot is an UNATTESTED same-user file: any program of the same
 user can write it.
 
 ## What it does
@@ -91,32 +93,39 @@ Additional (P3 output schemas, NOT_RUN): `output_schema_accepts_every_real_succe
   and 34 wrong shapes must be rejected. **NOT_RUN** until built.
 - Not claimed: that any host validates or uses these schemas, or that a schema match shows the output is true.
 
-## Output size: what is limited and what is not (P3, source-only)
-- `dispatch` measures the compact serialized **structured JSON** of a result and refuses it above 16 / 8 / 2 / 2 KiB
-  (search / get / status / checkpoint). That is the only output limit.
-- The SDK then also copies the same JSON as text into `content[0].text` (INFERRED from reading `rmcp 3.9.0` `CallToolResult::structured`;
-  NOT_RUN). The copy is a JSON string, so every `"` and backslash in it is escaped again. Nothing limits the **whole serialized JSON-RPC
-  response envelope**, the copy, or the `tools/list` reply. The input frame cap (16 KiB) and the 1 KiB argument cap do not limit output.
-- Source-only upper bound, **INFERRED / NOT_MEASURED**: `wire <= S + 2*S + E + I`
-  - `S` = the structured cap of the tool; the copy is `<= 2*S` because escaping at most doubles a byte (loose: real JSON is far from all quotes);
-  - `E` = fixed envelope (`jsonrpc`, `resultType`, `isError`, key names), ASSUMED `<= 300` bytes;
-  - `I` = the request `id` echoed back, `<= 16384` bytes because a frame above 16 KiB is dropped before parsing (ASSUMED: re-encoding is not longer).
+## Output size and session bounds (RT-04, RT-05)
+- `dispatch` measures the compact serialized **structured JSON** of a result and refuses it above its cap `S`: 16 / 8 / 2 / 2 / 4 / 2 KiB
+  (search / get / status / checkpoint v1 / checkpoint v2 / proposal).
+- The SDK also copies the same JSON as text into `content[0].text`. Compact JSON has no raw control characters, so the escaped copy is at
+  most `2*S` (only `"` and a backslash grow). The echoed request id is never longer than it was in the request frame (16 KiB cap).
+- RT-05 derived bounds per answer class (`src/tools.rs`): tool answer `3*S + 300 + id`; `tools/list` `24 KiB + 300 + id`; protocol
+  error `300 + id + method` (the SDK puts the name of an unknown method into the message; id and name share one frame). `id` and `method`
+  are their encoded JSON lengths.
 
-  | Tool | S | 3*S | + E + I | Bound (bytes) |
-  |---|---|---|---|---|
-  | `atm_catalog_search_v1` | 16384 | 49152 | 16684 | 65836 |
-  | `atm_catalog_get_v1` | 8192 | 24576 | 16684 | 41260 |
-  | `atm_runtime_status_v2` | 2048 | 6144 | 16684 | 22828 |
-  | `atm_checkpoint_summary_v1` | 2048 | 6144 | 16684 | 22828 |
-  | `atm_checkpoint_summary_v2` | 4096 | 12288 | 16684 | 28972 |
-  | `atm_install_proposal_v1` | 2048 | 6144 | 16684 | 22828 |
+  | Answer class | S | Worst line with a 16 KiB id (bytes) |
+  |---|---|---|
+  | `atm_catalog_search_v1` | 16384 | 65836 |
+  | `atm_catalog_get_v1` | 8192 | 41260 |
+  | `atm_runtime_status_v2` | 2048 | 22828 |
+  | `atm_checkpoint_summary_v1` | 2048 | 22828 |
+  | `atm_checkpoint_summary_v2` | 4096 | 28972 |
+  | `atm_install_proposal_v1` | 2048 | 22828 |
+  | `tools/list` | 24576 (result) | 41260 |
+  | protocol error | - | 16684 |
 
-  P2-01 (2026-12-08): `tests/process.rs::p2_01_complete_wire_output_is_measured_and_within_the_documented_bound` now MEASURES the raw stdout
-  line of the largest answers on both CI runners, prints `WIRE_BYTES ...` and asserts this bound; see `docs/mcp60/TEST_AND_CI_EVIDENCE.md`.
-
-  These are not measured maxima, not a memory-safety claim and not a tested limit. The `tools/list` size is not derived here; it grew with the
-  closed schemas. **Required later:** measure the raw stdout bytes per line (largest `search`, `get`, `tools/list`, and an error with a 16 KiB
-  `id`) on the isolated Windows runner. If a hard whole-envelope limit is wanted, that is a functional change: DESIGN_DECISION_REQUIRED.
+- Tests: `tests/wire_bounds.rs` serializes EVERY answer class with the SDK's own encoding (rmcp writes `serde_json` + one newline), with
+  the longest plain, quote-escaped and control-character ids a frame can carry: largest search, every get, every proposal, status, v1,
+  successful v2 for every pinned desktop report class, v2 refusal, tool errors, `tools/list`, fixed protocol errors and the unknown-method
+  echo. `tests/process.rs::p2_01_complete_wire_output_is_measured_and_within_the_documented_bound` measures the real process stdout for
+  the classes it can produce without a desktop export (a successful v2 answer needs a real export in the per-user folder, which no test
+  writes), including `tools/list` and an unknown method with long escaped ids, and prints `WIRE_BYTES ...`.
+- Not enforced at run time: no supported host states a whole-line limit, so the bounds are derived and tested, not cut. If a host contract
+  needs a hard cap later, that is a functional change.
+- RT-04 session bounds (`src/guard.rs`, `Limits::DEFAULT`): at most 8 requests are handed to the SDK at a time (stdin is not read while
+  all 8 are open, so the pipe pushes back on the client); a slot is freed when its answer is written, or after 30 s; a request whose id is
+  still open is dropped without an answer (each id gets exactly one answer); every stdout write must finish within 5 s, else the session
+  ends and nothing more is written; `close` is bounded to 2 s. So memory is bounded by 8 handlers and answers, and shutdown with an
+  unread stdout by about 5 s + rmcp's 5 s drain + 2 s. Unit tests: `rt04_*` in `src/guard.rs`.
 
 ## Escape notation: three different things (P3, source-only)
 An earlier author note said that no escaped Unicode literal exists in the package. That was **false** and is withdrawn. Three levels must stay apart:

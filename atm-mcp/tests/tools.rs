@@ -323,7 +323,7 @@ fn status_v2_states_the_one_file_read_and_nothing_else() {
     assert_eq!(c["fileWrite"], "NONE_BY_DESIGN");
     assert_eq!(c["network"], "NONE_BY_DESIGN");
     assert_eq!(c["childProcesses"], "NONE_BY_DESIGN");
-    assert_eq!(c["environmentRead"], "HOME_ON_MACOS_ONLY");
+    assert_eq!(c["environmentRead"], "NONE_BY_DESIGN");
     assert_eq!(c["eceCheckpoint"], "DESKTOP_EXPORTED_SNAPSHOT_UNATTESTED");
     assert!(tools::dispatch("atm_runtime_status_v1", &Map::new()).is_none(), "v1 status is retired (D-C2-01)");
 }

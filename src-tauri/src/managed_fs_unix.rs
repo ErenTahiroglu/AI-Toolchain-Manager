@@ -14,6 +14,48 @@ use std::{
     path::{Component, Path},
 };
 
+/// RT-02: true when the object has an extended ACL with any entry that is not a DENY entry.
+#[cfg(target_os = "macos")]
+fn has_allow_acl(fd: libc::c_int) -> Result<bool, FsError> {
+    extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+        fn acl_get_entry(acl: *mut libc::c_void, entry_id: libc::c_int, entry: *mut *mut libc::c_void) -> libc::c_int;
+        fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_int) -> libc::c_int;
+        fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+    }
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_DENY: libc::c_int = 2;
+    // SAFETY: `fd` is a valid open descriptor owned by the caller.
+    let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        return match errno() {
+            0 | libc::ENOENT => Ok(false),
+            e => Err(map_errno(e)),
+        };
+    }
+    let mut found = false;
+    let mut id = ACL_FIRST_ENTRY;
+    loop {
+        let mut entry: *mut libc::c_void = std::ptr::null_mut();
+        // SAFETY: `acl` is a live ACL from acl_get_fd_np; `entry` is a valid out-parameter.
+        if unsafe { acl_get_entry(acl, id, &mut entry) } != 0 {
+            break;
+        }
+        id = ACL_NEXT_ENTRY;
+        let mut tag: libc::c_int = 0;
+        // SAFETY: `entry` was returned for the live `acl`; `tag` is a valid out-parameter.
+        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 || tag != ACL_EXTENDED_DENY {
+            found = true;
+            break;
+        }
+    }
+    // SAFETY: `acl` came from acl_get_fd_np and is freed exactly once.
+    unsafe { acl_free(acl) };
+    Ok(found)
+}
+
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
@@ -223,12 +265,19 @@ impl DirImp {
         Ok(d)
     }
 
-    /// Owner-only: owned by the effective user and no permission bits for group or others.
+    /// Owner-only: owned by the effective user, no permission bits for group or others, and (macOS, RT-02) no ALLOW entry in an
+    /// extended ACL, which could widen access beyond the mode bits. The MCP reader applies the same rule.
     pub fn verify_owner_only(&self) -> Result<(), FsError> {
         let (st, _) = fstat_fd(self.fd)?;
         // SAFETY: geteuid has no preconditions.
         if st.st_uid != unsafe { libc::geteuid() } || (st.st_mode & 0o077) != 0 {
             return Err(FsError::Denied);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if has_allow_acl(self.fd)? {
+                return Err(FsError::Denied);
+            }
         }
         Ok(())
     }

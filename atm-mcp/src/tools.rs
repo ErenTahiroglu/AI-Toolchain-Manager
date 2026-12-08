@@ -30,6 +30,34 @@ pub const CAP_CHECKPOINT: usize = 2 * 1024;
 pub const CAP_CHECKPOINT_V2: usize = 4 * 1024;
 pub const CAP_PROPOSAL: usize = 2 * 1024;
 
+// ---- RT-05: derived whole-line bounds --------------------------------------------------------------------------------------------------
+// One answer line = JSON-RPC envelope + the echoed request id + the result. A tool result carries the structured JSON (<= its cap S) AND
+// the SDK's text copy of the same compact JSON; compact JSON has no raw control characters, so escaping it at most doubles it (only `"` and
+// a backslash grow). The echoed id is never longer than it was in the request (re-encoding a decoded JSON string does not grow it), and a
+// request frame is at most 16 KiB. `tests/wire_bounds.rs` measures every answer class with the SDK's own encoding against these bounds.
+
+/// Fixed envelope allowance per answer line (key names, `jsonrpc`, `resultType`, `isError`, the newline).
+pub const ENVELOPE_BYTES: usize = 300;
+/// The static `tools/list` result (without the id). A test pins the real size below this.
+pub const CAP_TOOLS_LIST: usize = 24 * 1024;
+
+/// Bound for one tool answer line with structured cap `structured_cap` and an id that is `encoded_id_len` bytes as JSON.
+pub const fn tool_wire_bound(structured_cap: usize, encoded_id_len: usize) -> usize {
+    3 * structured_cap + ENVELOPE_BYTES + encoded_id_len
+}
+
+/// Bound for the `tools/list` answer line.
+pub const fn list_wire_bound(encoded_id_len: usize) -> usize {
+    CAP_TOOLS_LIST + ENVELOPE_BYTES + encoded_id_len
+}
+
+/// Bound for a protocol error line (guard `-32600`, `Unknown tool`, `Invalid parameters`, SDK `-32601`). The text is fixed, EXCEPT that
+/// the SDK puts the name of an unknown method into the message (rmcp 3.9.0 `on_custom_request`). `echoed_len` = the encoded id plus the
+/// encoded method name; both come from one request frame, so their sum is at most the 16 KiB frame cap.
+pub const fn error_wire_bound(echoed_len: usize) -> usize {
+    ENVELOPE_BYTES + echoed_len
+}
+
 pub const T_SEARCH: &str = "atm_catalog_search_v1";
 pub const T_GET: &str = "atm_catalog_get_v1";
 /// S2-C2 (decision D-C2-01): v2 replaces v1, whose facts ("no file read", "checkpoint offline") are no longer true.
@@ -294,7 +322,8 @@ fn status_success_schema() -> Value {
 }
 
 const FILE_READ: &str = "ONE_FIXED_SNAPSHOT_FILE_READ_ONLY";
-const ENVIRONMENT_READ: &str = "HOME_ON_MACOS_ONLY";
+/// RT-02: the location comes from the process token (Windows) or the user database (macOS); no environment variable is read.
+const ENVIRONMENT_READ: &str = "NONE_BY_DESIGN";
 const ECE_CHECKPOINT: &str = "DESKTOP_EXPORTED_SNAPSHOT_UNATTESTED";
 
 fn binding_schema() -> Value {

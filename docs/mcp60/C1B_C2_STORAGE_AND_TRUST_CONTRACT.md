@@ -39,14 +39,14 @@ ECE typed report (assess_atm_checkpoint, user click)
 | Item | Value |
 |---|---|
 | Application folder name | `com.erentahiroglu.aitoolchainmanager` (the Tauri `identifier`) |
-| Windows base | Known folder `FOLDERID_LocalAppData` (non-roaming). Writer: Tauri `app_local_data_dir()` (uses the same known folder). Reader: `SHGetKnownFolderPath(FOLDERID_LocalAppData)`. |
-| macOS base | `$HOME/Library/Application Support` (Tauri `app_local_data_dir()` and the reader both derive it from the home folder; it is the same as `app_data_dir()` on macOS). |
+| Windows base | RT-02, ONE per-user contract for writer and reader (`src-tauri/src/evidence_location.rs` and `atm-mcp/src/snapshot_reader.rs` `os::base`; `atm-mcp/tests/parity.rs` pins the same calls): `SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, <this process's token>)`, and the result must lie strictly below `GetUserProfileDirectoryW(<the same token>)`. The reader also requires a drive-letter path (never UNC) whose drive type (`GetDriveTypeW`) is removable, fixed or RAM disk, the same set as the writer, before anything on the volume is opened. No environment variable is read. |
+| macOS base | The effective user's home folder from the user database (`getpwuid_r(geteuid())`), never `HOME`, + `Library/Application Support`. Writer and reader use the same rule. |
 | Other OS | Reader: `SNAPSHOT_LOCATION_UNAVAILABLE`. Writer: not a supported product target. |
 | Relative layout | `mcp-evidence/ece-checkpoint.v1.json` (C1a constants `SNAPSHOT_DIR`, `SNAPSHOT_FILE`). |
 | Size | 1..=4096 bytes. |
-| Folder | `mcp-evidence` is created owner-only by C1a. Exact rule (writer and reader): Windows — the DACL rendered as SDDL equals `D:P(A;OICI;FA;;;OW)` (the owner SID itself is not compared); Unix — `st_uid == geteuid() && (st_mode & 0o077) == 0`. An existing folder that fails the rule is refused by the writer AND by the reader. Recovery: the person deletes `mcp-evidence` by hand; ATM never does. |
-| Links | No component of the path may be a symbolic link, junction or other reparse point. Writer: `Dir::open_anchor` handle-relative walk from the volume root. Reader: no-follow metadata of every component from the root, a no-follow open of the folder and the file, and then the OS-reported final path of each open handle (`GetFinalPathNameByHandleW` / `fcntl(F_GETPATH)`) must equal the expected path exactly. A redirected component makes the final path differ and is refused. Purpose: the server must not be steerable to other files (its reason codes must not become an oracle on other files); same-user forgery of the snapshot itself is out of scope (section 5). UNC/network paths are refused by the reader. |
-| Test override | Desktop: the existing `ATM_DATA_DIR` isolation variable. When it is set, the snapshot anchor is `ATM_DATA_DIR` (the same isolation folder as the database), never the real profile. The MCP reader has no ATM-specific override. Its only environment input is `HOME` on macOS, exactly as the desktop writer (Tauri/dirs uses `HOME` first); `HOME` must be non-empty and absolute, else `SNAPSHOT_LOCATION_UNAVAILABLE` (the reader has no `getpwuid` fallback; the writer does). A host that starts the server with another `HOME` gets `NO_SNAPSHOT`. CORRECTED by CI evidence (review run 48075510495, test `a_redirected_windows_base_still_passes_every_check`): on Windows the known-folder result DOES follow the process environment (`LOCALAPPDATA`/`USERPROFILE`), so the host that starts the server chooses the base on both OSes. This stays inside the same-user threat model (that host can already write the real file); a redirected base still passes every check, and a non-owner-only decoy is refused. Unit tests call the reader core with a temporary base. |
+| Folder | `mcp-evidence` is created owner-only by C1a. Exact rule: Windows — writer: the DACL rendered as SDDL equals `D:P(A;OICI;FA;;;OW)`; reader (RT-02): the same DACL rule AND the owner SID equals the TokenUser or the TokenOwner (default owner) SID of the reader's own process token; macOS (writer and reader, RT-02) — `st_uid == geteuid() && (st_mode & 0o077) == 0` AND no ALLOW entry in the extended ACL (`acl_get_fd_np`; DENY entries are allowed). An existing folder that fails the rule is refused. Recovery: the person deletes `mcp-evidence` by hand; ATM never does. |
+| Links | No component of the path may be a symbolic link, junction or other reparse point. Writer: `Dir::open_anchor` handle-relative walk from the volume root. Reader (RT-02): the same idea. The volume root is opened once; every folder below it and finally the file is opened RELATIVE TO THE HANDLE OF ITS CHECKED PARENT, without following a link (Windows `NtCreateFile` with a root handle, `FILE_OPEN` and `FILE_OPEN_REPARSE_POINT`; macOS `openat` with `O_NOFOLLOW`). A folder renamed or replaced at the same name after its check cannot redirect the read. Every opened folder and the file must be on a local volume (Windows: no `FILE_REMOTE_DEVICE` from `NtQueryVolumeInformationFile`; macOS: `MNT_LOCAL` from `fstatfs`), and the file must be on the same volume as the evidence folder. Purpose: the server must not be steerable to other files (its reason codes must not become an oracle on other files); same-user forgery of the snapshot itself is out of scope (section 5). |
+| Test override | Desktop: the existing `ATM_DATA_DIR` isolation variable. When it is set, the snapshot anchor is `ATM_DATA_DIR` (the same isolation folder as the database), never the real profile; the MCP reader then does not see that export. The MCP reader has NO override and reads NO environment variable (RT-02; history: review run 48075510495 showed that the known-folder call WITHOUT a token followed `LOCALAPPDATA`/`USERPROFILE`, and the reader used `HOME` on macOS). `atm-mcp/tests/known_folder_env.rs` changes `LOCALAPPDATA`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH` (Windows) or `HOME` (macOS) in its own process and requires the base to stay the same. Unit tests call the reader core `read_under` with a disposable base; `read_under_observed` adds step callbacks for replacement tests. |
 | Fallback | None. A missing or refused location is a closed error / `NOT_ASSESSED`, never another folder. |
 | Cleanup | None. The writer never lists or deletes other files (C1a). The reader never writes, creates, lists or deletes. |
 
@@ -156,40 +156,55 @@ installation authorization. One button, no automatic export.
 
 ### 4.1 Reader (`atm-mcp/src/snapshot_reader.rs`)
 
-`read_snapshot() -> Result<Vec<u8>, ReadFailure>` (production base) and the testable core `read_under(base: &Path)`. The algorithm
-mirrors the CONFIG-02C single-file reader `src-tauri/src/managed_fs_read.rs` (no-follow stat, open, handle checks, bounded read,
-re-check, second read, final name stat). The first failing step decides the reason:
+`read_snapshot() -> Result<Vec<u8>, ReadFailure>` (production base), the testable core `read_under(base: &Path)` and, for tests only,
+`read_under_observed(base, step_callback)` (steps `folder-checked`, `file-opened`). RT-02 rewrote the algorithm: every open is relative
+to an already checked handle. The first failing step decides the reason:
 
-1. Base: Windows `SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, NULL)`; macOS `HOME` (non-empty, absolute) + `Library/Application Support`;
-   other OS, a relative/UNC path or an API failure → `SNAPSHOT_LOCATION_UNAVAILABLE`.
-2. Every component from the root to `mcp-evidence`: no-follow metadata. Missing → `NO_SNAPSHOT`; a link/reparse point or not a
-   directory → `SNAPSHOT_PATH_REFUSED`.
-3. Open `mcp-evidence` (Windows: `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`, `READ_CONTROL | FILE_READ_ATTRIBUTES`;
-   macOS: `O_RDONLY | O_NOFOLLOW | O_DIRECTORY`). Its final path must equal the expected path (`SNAPSHOT_PATH_REFUSED`). Owner-only rule
-   of section 2 → else `SNAPSHOT_FOLDER_NOT_OWNER_ONLY`.
-4. No-follow name stat of the file: missing → `NO_SNAPSHOT`; link → `SNAPSHOT_PATH_REFUSED`; not a plain file → `SNAPSHOT_NOT_REGULAR_FILE`.
-5. Open the file read-only, no-follow (Windows `FILE_FLAG_OPEN_REPARSE_POINT`, share READ|WRITE|DELETE, no DELETE access, so a concurrent
-   export can still replace it; macOS `O_NOFOLLOW | O_NONBLOCK`, so a FIFO cannot hang the server). Through the handle: plain file
-   (`SNAPSHOT_NOT_REGULAR_FILE`), link count 1 (`SNAPSHOT_HARD_LINKED`), size 1..=4096 (`SNAPSHOT_TOO_LARGE`; size 0 → `SNAPSHOT_EMPTY`),
-   final path equals the expected path (`SNAPSHOT_PATH_REFUSED`), identity equals the step-4 name stat (`SNAPSHOT_CHANGED_DURING_READ`).
-6. Read at most 4097 bytes; the count must equal the size. Handle metadata again (size, identity, last-write time) must be unchanged. A second
-   read from offset 0 must be byte-identical. A final name stat must show the same identity, size and last-write time.
-   Any difference → `SNAPSHOT_CHANGED_DURING_READ`; an I/O error → `SNAPSHOT_READ_FAILED`.
+1. Base (section 2; any failure, another OS, a relative path, a `..` component or a non-drive-letter Windows path →
+   `SNAPSHOT_LOCATION_UNAVAILABLE`). Windows: the drive type must be removable, fixed or RAM disk (the writer's set) before the root is opened.
+2. The volume root is opened (Windows `\??\X:\`; macOS `/`); it must be local, else `SNAPSHOT_LOCATION_UNAVAILABLE`. Then each name
+   down to `mcp-evidence` is opened relative to the previous handle, as a directory, without following a link (Windows rights
+   `FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE`, plus `READ_CONTROL` for `mcp-evidence`; macOS
+   `O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK`). Missing → `NO_SNAPSHOT`; a link/reparse point, not a directory or a non-local
+   volume → `SNAPSHOT_PATH_REFUSED`.
+3. Owner-only rule of section 2 on the `mcp-evidence` handle → else `SNAPSHOT_FOLDER_NOT_OWNER_ONLY`.
+4. The file is opened relative to the `mcp-evidence` handle, read-only, no-follow (Windows `FILE_NON_DIRECTORY_FILE |
+   FILE_OPEN_REPARSE_POINT`, share READ|WRITE|DELETE, no DELETE access, so a concurrent export can still replace it; macOS
+   `O_NOFOLLOW | O_NONBLOCK`, so a FIFO cannot hang the server). Missing → `NO_SNAPSHOT`; a link → `SNAPSHOT_PATH_REFUSED`; a folder →
+   `SNAPSHOT_NOT_REGULAR_FILE`. Through the handle: plain file (`SNAPSHOT_NOT_REGULAR_FILE`), link count 1 (`SNAPSHOT_HARD_LINKED`), same
+   volume as the folder and local (`SNAPSHOT_PATH_REFUSED`), size 1..=4096 (`SNAPSHOT_TOO_LARGE`; size 0 → `SNAPSHOT_EMPTY`).
+   Identity: Windows volume serial + 128-bit file id (`FILE_ID_INFO`), size, last-write time, link count; macOS `st_dev`, `st_ino`,
+   size, `mtime` (ns), link count.
+5. Read at most 4097 bytes; the count must equal the size. Handle identity again must be unchanged. A second read from offset 0 must be
+   byte-identical. A final no-follow open of the name RELATIVE TO THE SAME FOLDER HANDLE must show the same identity. Any difference →
+   `SNAPSHOT_CHANGED_DURING_READ`; an I/O error → `SNAPSHOT_READ_FAILED`.
+6. There is no path comparison any more (`GetFinalPathNameByHandleW` / `F_GETPATH` are gone): the handle-relative walk replaces it.
 7. Handles are closed. Nothing is written, created, listed, renamed or deleted. The read is a blocking call of at most 8 KiB on the
    current-thread runtime (the S1 scan forbids `spawn_blocking`); the FIFO case cannot block because of `O_NONBLOCK`.
 
 FFI surface (the only `unsafe` in the package, all in `snapshot_reader.rs`, each call with a `SAFETY:` comment), declared with
-`#[link(kind = "raw-dylib")]` exactly like `src-tauri/src/managed_fs_windows.rs`, so NO new crate and no `Cargo.toml` change:
-Windows `shell32!SHGetKnownFolderPath`, `ole32!CoTaskMemFree`, `kernel32!GetFileInformationByHandle`, `kernel32!GetFinalPathNameByHandleW`,
-`kernel32!LocalFree`, `advapi32!GetSecurityInfo`, `advapi32!ConvertSecurityDescriptorToStringSecurityDescriptorW`; macOS (libSystem)
-`geteuid`, `fcntl(F_GETPATH)`. Clock: `std::time::SystemTime::now()` in the same file; a clock before 1970 → `CLOCK_UNAVAILABLE`.
+`#[link(kind = "raw-dylib")]` exactly like `src-tauri/src/managed_fs_windows.rs`, so NO new crate and no `Cargo.toml` change.
+Windows: `shell32!SHGetKnownFolderPath`, `ole32!CoTaskMemFree`, `userenv!GetUserProfileDirectoryW`, `kernel32!GetFileInformationByHandle`,
+`kernel32!GetFileInformationByHandleEx`, `kernel32!GetDriveTypeW`, `kernel32!GetCurrentProcess`, `kernel32!LocalFree`,
+`advapi32!OpenProcessToken`, `advapi32!GetTokenInformation`, `advapi32!EqualSid`, `advapi32!GetSecurityInfo`,
+`advapi32!ConvertSecurityDescriptorToStringSecurityDescriptorW`, `ntdll!NtCreateFile` (disposition `FILE_OPEN` only),
+`ntdll!NtQueryVolumeInformationFile`. macOS (libSystem): `geteuid`, `getpwuid_r`, `openat`, `fstatfs` (`fstatfs$INODE64` on x86_64),
+`acl_get_fd_np`, `acl_get_entry`, `acl_get_tag_type`, `acl_free`, `__error`. Clock: `std::time::SystemTime::now()` in the same file; a
+clock before 1970 → `CLOCK_UNAVAILABLE`.
 
 Source-scan change: the S1 test `t22c` keeps every forbidden token for every other file. `snapshot_reader.rs` is exempt only from
-`std::fs`, `std::env::`, `std::os::`, `File::`, `OpenOptions` and `unsafe`, and a new test requires that file to contain no write,
-create, rename, remove, `read_dir`, network, process or `spawn_blocking` token, to read exactly one environment variable (`HOME`), and
-to carry a `SAFETY:` comment for every `unsafe` block. A parity test pins the reader's names against `src-tauri/tauri.conf.json`
-(identifier, and no `appDirectoriesOverride`), `src-tauri/src/mcp_snapshot.rs` (`SNAPSHOT_DIR`, `SNAPSHOT_FILE`) and
-`src-tauri/src/managed_fs_windows.rs` (`OWNER_ONLY_SDDL`).
+`std::fs`, `std::os::`, `File::`, `OpenOptions` and `unsafe` (RT-02: no longer from `std::env::`), and
+`reader_file_is_read_only_and_every_unsafe_has_a_safety_comment` requires that file to contain no write, create, rename, remove,
+`read_dir`, network, process, `O_CREAT`/`O_WRONLY`/`O_RDWR`/`O_TRUNC` or non-`FILE_OPEN` disposition token, no environment access, exactly
+the 24 foreign functions above, handle-relative opens, and a `SAFETY:` comment for every `unsafe` block. A parity test pins the reader's
+names against `src-tauri/tauri.conf.json` (identifier, and no `appDirectoriesOverride`), `src-tauri/src/mcp_snapshot.rs`
+(`SNAPSHOT_DIR`, `SNAPSHOT_FILE`), `src-tauri/src/managed_fs_windows.rs` (`OWNER_ONLY_SDDL`), and the location calls against
+`src-tauri/src/evidence_location.rs`.
+
+RT-02 tests (`atm-mcp/tests/reader.rs`): an evidence folder and an ancestor folder replaced after the walk (the read stays in the checked
+folder); a file replaced after it was opened (`SNAPSHOT_CHANGED_DURING_READ`); a `..` component; macOS ALLOW versus DENY ACL entries;
+Windows a drive letter that is not a fixed drive and a `\\?\UNC\` path. NOT_TESTED on hosted runners: a remote or non-local volume
+and a Windows evidence folder owned by another account (no such volume or privilege there).
 
 ### 4.2 Tool contract
 
@@ -225,7 +240,7 @@ which also carries the envelope and a text copy; wire-size bounds are the separa
 
 `atm_runtime_status_v1` declares `tools: 4`, `fileRead: NONE_BY_DESIGN`, `eceCheckpoint: OFFLINE_NOT_ASSESSED`, which becomes false once
 v2 exists. It is REPLACED by `atm_runtime_status_v2` with true facts (`tools: 5`, `fileRead: ONE_FIXED_SNAPSHOT_FILE`,
-`environmentRead: HOME_ON_MACOS_ONLY`, `eceCheckpoint: DESKTOP_REPORTED_SNAPSHOT_V2`). Removing a v1 tool is a visible contract change;
+`environmentRead: NONE_BY_DESIGN` (RT-02; was `HOME_ON_MACOS_ONLY`), `eceCheckpoint: DESKTOP_REPORTED_SNAPSHOT_V2`). Removing a v1 tool is a visible contract change;
 keeping a false v1 status is worse. Hosts that cached the tool list (TTL one hour) get "Unknown tool" for v1 status until they refresh.
 (Decision D-C2-01, author-side, for independent review.)
 
@@ -249,8 +264,21 @@ typed report → serializer → writer → fixed file → reader → C0 → v2 w
 ## 5. Threat model and limits
 
 * Same-user processes can write the snapshot. The label stays `DESKTOP_REPORTED_UNATTESTED`; no signature exists.
-* A same-user process can swap a path component between the reader's checks and its open; the no-follow open and the identity re-check
-  narrow, but do not close, that window.
+* RT-02: a same-user process can no longer redirect the read by swapping a path component: every folder and the file are opened
+  relative to the handle of the checked parent, so a folder replaced at the same name after its check is never followed (tests:
+  `rt02_*` in `atm-mcp/tests/reader.rs`; on Windows NTFS already refuses to rename an ancestor while a handle below it is open, which
+  the ancestor test reports as `PROTECTED_BY_OS`). It can still replace the FILE ITSELF with other bytes: that is the same-user
+  forgery limit above, and a file replaced during the read is `SNAPSHOT_CHANGED_DURING_READ`.
+* RT-02 owner rule, Windows: the reader accepts an evidence folder whose owner is the reader's TokenUser OR TokenOwner SID. For an
+  elevated administrator the default owner (TokenOwner) can be `BUILTIN\Administrators`; then a folder owned by Administrators with the
+  owner-only DACL `D:P(A;OICI;FA;;;OW)` passes, and that DACL grants full access to every member of Administrators. This is accepted
+  because the desktop writer, when elevated, creates the folder with exactly that owner. Administrators are outside the trust boundary
+  of a same-user tool anyway.
+* RT-02 reason codes differ by OS in one case: a directory link (junction or symbolic link) AT the file name gives
+  `SNAPSHOT_NOT_REGULAR_FILE` on Windows (the NT open reports a directory first) and `SNAPSHOT_PATH_REFUSED` on macOS (`ELOOP`). Both
+  refuse; neither reads.
+* The base folder check on Windows compares the known-folder path with the profile folder by a case-insensitive prefix test. Both
+  values come from the same user's own profile registration, so this check is a consistency check, not a security boundary.
 * The snapshot is evidence about a historical run, never about the current HEAD, never an acceptance or an authorization.
 * The MCP server performs no network access; ECE stays reachable only through the human-triggered desktop button.
 * An exported snapshot is not withdrawn when the desktop later produces a different result for the same checkpoint; it stays

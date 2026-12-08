@@ -128,6 +128,9 @@ jobs:
           tr -d '\r' < "$RUNNER_TEMP/mcp-reader.log" | grep -E 'KNOWN_FOLDER_ENV' || echo "KNOWN_FOLDER_ENV not applicable on this OS"
           # P2-01: print the measured complete wire sizes (the bound is asserted by the test itself)
           cargo test --locked --target "$TARGET" --test process p2_01 -- --show-output 2>&1 | tr -d '\r' | grep -E '^WIRE_BYTES ' || { echo "no WIRE_BYTES output"; exit 1; }
+          # RT-05: derived bounds of every answer class on the SDK's own encoding (successful v2 included)
+          cargo test --locked --target "$TARGET" --test wire_bounds -- --show-output 2>&1 | tr -d '\r' | grep -E '^WIRE_BYTES_DERIVED ' || { echo "no WIRE_BYTES_DERIVED output"; exit 1; }
+          tr -d '\r' < "$RUNNER_TEMP/mcp-reader.log" | grep -E '^PROTECTED_BY_OS ' || echo "no PROTECTED_BY_OS marker"
           if tr -d '\r' < "$RUNNER_TEMP/mcp-reader.log" | grep -q 'NOT_RUN'; then tr -d '\r' < "$RUNNER_TEMP/mcp-reader.log" | grep 'NOT_RUN'; echo "NOT_RUN markers present: not a pass"; exit 1; fi
 
       - name: src-tauri strict Clippy (all targets, deny warnings)

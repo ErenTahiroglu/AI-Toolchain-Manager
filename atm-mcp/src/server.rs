@@ -29,6 +29,14 @@ fn tool_list() -> Vec<Tool> {
         .collect()
 }
 
+/// The complete `tools/list` result. Static: it does not depend on the request. Public so that `tests/wire_bounds.rs` measures the
+/// exact value the server sends (RT-05).
+pub fn list_tools_result() -> ListToolsResult {
+    let mut result = ListToolsResult::default().with_ttl_ms(3_600_000).with_cache_scope(CacheScope::Private);
+    result.tools = tool_list();
+    result
+}
+
 fn tool_error(e: ToolError) -> CallToolResult {
     CallToolResult::structured_error(tools::error_value(e))
 }
@@ -49,9 +57,7 @@ impl ServerHandler for AtmMcp {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let mut result = ListToolsResult::default().with_ttl_ms(3_600_000).with_cache_scope(CacheScope::Private);
-        result.tools = tool_list();
-        Ok(result)
+        Ok(list_tools_result())
     }
 
     async fn call_tool(&self, request: CallToolRequestParams, _context: RequestContext<RoleServer>) -> Result<CallToolResponse, McpError> {

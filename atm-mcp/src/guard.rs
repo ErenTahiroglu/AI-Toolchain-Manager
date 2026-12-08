@@ -13,6 +13,19 @@
 //!
 //! It does not implement JSON-RPC semantics. Rejections are answered with a fixed `-32600` error that carries the request id when the frame
 //! has exactly one readable `id`; otherwise the frame is dropped (the same behavior as the SDK for unreadable input).
+//!
+//! SESSION BOUNDS (RT-04). rmcp 3.9.0 spawns one handler task and one response-send task per request without a session cap, and its
+//! cancellation table is keyed by request id (a second request with an active id replaces the first entry). This shim bounds that from
+//! the outside:
+//!   5. ADMISSION: at most `Limits::max_in_flight` requests are handed to the SDK at a time. While the limit is reached, stdin is NOT read
+//!      (the OS pipe applies back-pressure to the client). A slot is released when the response or error for its id has been written, or
+//!      after `Limits::slot_ttl` (rmcp drops the response of a request a legacy peer cancelled, so a slot must not wait for it forever).
+//!   6. ACTIVE IDS: a request whose id is still active is dropped without an answer, so every id gets exactly one answer, from the first
+//!      request.
+//!   7. WRITES: every write (responses and rejection replies) must finish within `Limits::write_deadline`. A write that does not finish
+//!      (stdout not read) fails and ends the session: `receive` then reports the end of input, rmcp drains for at most 5 s, and `close`
+//!      is bounded by `Limits::close_deadline`. So memory is bounded by `max_in_flight` handlers and answers, and shutdown by about
+//!      `write_deadline + 5 s + close_deadline`.
 
 use rmcp::model::{ErrorData, JsonRpcMessage, RequestId};
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
@@ -20,14 +33,98 @@ use rmcp::transport::{async_rw::AsyncRwTransport, Transport};
 use rmcp::RoleServer;
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+use tokio::sync::Notify;
 
 /// Largest accepted frame (one JSON-RPC line), in bytes. Tool arguments are separately limited to 1 KiB.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024;
 /// Deepest accepted JSON nesting (serde_json's own limit is 128).
 pub const MAX_DEPTH: usize = 32;
+
+/// RT-04 session bounds (see the module text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub max_in_flight: usize,
+    pub write_deadline: Duration,
+    pub slot_ttl: Duration,
+    pub close_deadline: Duration,
+}
+
+impl Limits {
+    /// Production values. A tool answer takes milliseconds; 8 parallel requests are far more than a host needs.
+    pub const DEFAULT: Limits = Limits {
+        max_in_flight: 8,
+        write_deadline: Duration::from_secs(5),
+        slot_ttl: Duration::from_secs(30),
+        close_deadline: Duration::from_secs(2),
+    };
+}
+
+/// Shared between `receive` and the `'static` send futures.
+struct Session {
+    limits: Limits,
+    /// Admitted request ids and their admission time.
+    active: Mutex<HashMap<RequestId, Instant>>,
+    freed: Notify,
+    writer_dead: AtomicBool,
+}
+
+impl Session {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, Instant>> {
+        // A poisoned lock only means another thread panicked while holding it; the map itself stays usable (and panics abort anyway).
+        self.active.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Drops expired slots. `None` when a slot is free; otherwise how long until the oldest slot expires.
+    fn wait_for_slot(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut active = self.lock();
+        active.retain(|_, admitted| now.duration_since(*admitted) < self.limits.slot_ttl);
+        if active.len() < self.limits.max_in_flight {
+            return None;
+        }
+        let oldest = active.values().min().copied().unwrap_or(now);
+        Some(self.limits.slot_ttl.saturating_sub(now.duration_since(oldest)).max(Duration::from_millis(1)))
+    }
+
+    /// False when the id is already active (the request is then dropped).
+    fn admit(&self, id: &RequestId) -> bool {
+        let mut active = self.lock();
+        if active.contains_key(id) {
+            return false;
+        }
+        active.insert(id.clone(), Instant::now());
+        true
+    }
+
+    fn release(&self, id: &RequestId) {
+        self.lock().remove(id);
+        self.freed.notify_one();
+    }
+
+    fn writer_failed(&self) {
+        self.writer_dead.store(true, Ordering::SeqCst);
+        self.freed.notify_one();
+    }
+
+    fn is_dead(&self) -> bool {
+        self.writer_dead.load(Ordering::SeqCst)
+    }
+}
+
+/// The id a server message answers, if it is a response or an error with an id.
+fn answered_id(item: &TxJsonRpcMessage<RoleServer>) -> Option<RequestId> {
+    match item {
+        JsonRpcMessage::Response(r) => Some(r.id.clone()),
+        JsonRpcMessage::Error(e) => e.id.clone(),
+        _ => None,
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reject {
@@ -147,6 +244,7 @@ pub struct GuardedTransport<R: AsyncRead, W: AsyncWrite> {
     pending: VecDeque<TxJsonRpcMessage<RoleServer>>,
     inflight: Option<SendFuture>,
     out: AsyncRwTransport<RoleServer, tokio::io::Empty, W>,
+    session: Arc<Session>,
 }
 
 impl<R, W> GuardedTransport<R, W>
@@ -155,6 +253,11 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     pub fn new(read: R, write: W) -> Self {
+        Self::with_limits(read, write, Limits::DEFAULT)
+    }
+
+    /// Tests use short limits; production uses [`Limits::DEFAULT`] through [`GuardedTransport::new`].
+    pub fn with_limits(read: R, write: W, limits: Limits) -> Self {
         Self {
             read: BufReader::new(read),
             line: Vec::new(),
@@ -162,6 +265,41 @@ where
             pending: VecDeque::new(),
             inflight: None,
             out: AsyncRwTransport::new(tokio::io::empty(), write),
+            session: Arc::new(Session {
+                limits,
+                active: Mutex::new(HashMap::new()),
+                freed: Notify::new(),
+                writer_dead: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// One bounded write. `release` frees the slot of the answered id (only for answers to admitted requests, never for the guard's own
+    /// rejection replies, whose id may equal an active one). A write past the deadline, or a failed write, ends the session.
+    fn bounded_send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+        release: bool,
+    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'static {
+        let id = if release { answered_id(&item) } else { None };
+        let session = Arc::clone(&self.session);
+        let write = self.out.send(item);
+        async move {
+            // After a failed or late write the session is over: nothing more is written (rmcp still drains answers through `send`).
+            if session.is_dead() {
+                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "atm-mcp: session ended"));
+            }
+            let result = match tokio::time::timeout(session.limits.write_deadline, write).await {
+                Ok(result) => result,
+                Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "atm-mcp: stdout write deadline passed")),
+            };
+            if result.is_err() {
+                session.writer_failed();
+            }
+            if let Some(id) = id {
+                session.release(&id);
+            }
+            result
         }
     }
 
@@ -206,17 +344,21 @@ where
     type Error = std::io::Error;
 
     fn send(&mut self, item: TxJsonRpcMessage<RoleServer>) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
-        self.out.send(item)
+        self.bounded_send(item, true)
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
         loop {
+            // RT-04: a write that missed its deadline ends the session.
+            if self.session.is_dead() {
+                return None;
+            }
             // Rejection replies first. A reply is popped ONCE, turned into a send future that lives in `self.inflight`, and driven to
             // completion here. If `receive` is cancelled while that future is pending, the future stays stored and the next call resumes it
             // (the writer's partial-write state is inside the future). It is cleared in the same poll in which it completes.
             if self.inflight.is_none() {
                 if let Some(reply) = self.pending.pop_front() {
-                    self.inflight = Some(Box::pin(self.out.send(reply)));
+                    self.inflight = Some(Box::pin(self.bounded_send(reply, false)));
                 }
             }
             if let Some(fut) = self.inflight.as_mut() {
@@ -225,6 +367,11 @@ where
                 if sent.is_err() {
                     return None;
                 }
+                continue;
+            }
+            // RT-04 admission: while every slot is taken, stdin is not read. Cancel-safe: nothing is consumed while waiting.
+            if let Some(wait) = self.session.wait_for_slot() {
+                let _ = tokio::time::timeout(wait, self.session.freed.notified()).await;
                 continue;
             }
             match self.read_frame().await {
@@ -247,6 +394,13 @@ where
             match serde_json::from_slice::<RxJsonRpcMessage<RoleServer>>(&frame) {
                 // A JSON-RPC response or error from the client answers nothing (this server sends no requests): dropped.
                 Ok(JsonRpcMessage::Response(_)) | Ok(JsonRpcMessage::Error(_)) => continue,
+                // RT-04: a request with an id that is still active is dropped; the first request keeps its one answer.
+                Ok(JsonRpcMessage::Request(request)) => {
+                    if self.session.admit(&request.id) {
+                        return Some(JsonRpcMessage::Request(request));
+                    }
+                    continue;
+                }
                 Ok(message) => return Some(message),
                 Err(_) => {
                     if let Some(id) = readable_id(&frame) {
@@ -260,8 +414,12 @@ where
         }
     }
 
+    /// RT-04: bounded; a stdout that is not read cannot hold the process at shutdown.
     async fn close(&mut self) -> Result<(), Self::Error> {
-        self.out.close().await
+        match tokio::time::timeout(self.session.limits.close_deadline, self.out.close()).await {
+            Ok(result) => result,
+            Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "atm-mcp: close deadline passed")),
+        }
     }
 }
 
@@ -467,5 +625,123 @@ mod tests {
         let message = t.receive().await.expect("the frame after the oversized one is delivered");
         assert!(matches!(message, JsonRpcMessage::Request(_)));
         assert!(replies(&out).is_empty());
+    }
+
+    // ---- RT-04: session bounds ---------------------------------------------------------------------------------------------------------
+
+    fn ping(id: i64) -> Vec<u8> {
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n").into_bytes()
+    }
+
+    fn answer(id: i64) -> TxJsonRpcMessage<RoleServer> {
+        TxJsonRpcMessage::<RoleServer>::error(ErrorData::invalid_request("answer", None), Some(RequestId::Number(id)))
+    }
+
+    fn short(max_in_flight: usize) -> Limits {
+        Limits {
+            max_in_flight,
+            write_deadline: Duration::from_millis(200),
+            slot_ttl: Duration::from_secs(30),
+            close_deadline: Duration::from_millis(200),
+        }
+    }
+
+    fn request_id(message: RxJsonRpcMessage<RoleServer>) -> RequestId {
+        match message {
+            JsonRpcMessage::Request(r) => r.id,
+            _ => panic!("expected a request"),
+        }
+    }
+
+    /// A writer that never accepts a byte (a client that does not read stdout).
+    struct Stuck;
+
+    impl AsyncWrite for Stuck {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _data: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    /// CONTRACT (RT-04): at most `max_in_flight` requests are handed over; the next one waits (stdin is not read) until an answer for an
+    /// admitted id has been written.
+    #[tokio::test]
+    async fn rt04_admission_waits_for_a_free_slot() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let mut t = GuardedTransport::with_limits(rd, Throttled { out: out.clone(), flip: false }, short(2));
+        for id in 1..=3 {
+            peer.write_all(&ping(id)).await.unwrap();
+        }
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(2));
+        assert!(tokio::time::timeout(Duration::from_millis(300), t.receive()).await.is_err(), "the third request waits for a slot");
+        t.send(answer(1)).await.unwrap();
+        let third = tokio::time::timeout(Duration::from_secs(2), t.receive()).await.expect("a slot was freed").unwrap();
+        assert_eq!(request_id(third), RequestId::Number(3));
+    }
+
+    /// CONTRACT (RT-04): a request whose id is still active is dropped without an answer; after the answer the id can be used again.
+    #[tokio::test]
+    async fn rt04_a_request_with_an_active_id_is_dropped() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let mut t = GuardedTransport::with_limits(rd, Throttled { out: out.clone(), flip: false }, short(8));
+        peer.write_all(&ping(7)).await.unwrap();
+        peer.write_all(&ping(7)).await.unwrap();
+        peer.write_all(&ping(8)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(7));
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(8), "the second request with id 7 was dropped");
+        assert!(replies(&out).is_empty(), "the dropped request gets no answer of its own");
+        t.send(answer(7)).await.unwrap();
+        peer.write_all(&ping(7)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(7), "the id is free again after its answer");
+    }
+
+    /// CONTRACT (RT-04): a slot whose answer never comes is freed after `slot_ttl`.
+    #[tokio::test]
+    async fn rt04_an_unanswered_slot_expires() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let limits = Limits { slot_ttl: Duration::from_millis(300), ..short(1) };
+        let mut t = GuardedTransport::with_limits(rd, Throttled { out: out.clone(), flip: false }, limits);
+        peer.write_all(&ping(1)).await.unwrap();
+        peer.write_all(&ping(2)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        let second = tokio::time::timeout(Duration::from_secs(3), t.receive()).await.expect("the slot expired").unwrap();
+        assert_eq!(request_id(second), RequestId::Number(2));
+    }
+
+    /// CONTRACT (RT-04): a write that does not finish within `write_deadline` fails, ends the session (`receive` reports the end and later
+    /// writes are refused), and `close` returns within `close_deadline` although the writer is still blocked.
+    #[tokio::test]
+    async fn rt04_a_stdout_that_is_not_read_ends_the_session_in_bounded_time() {
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let mut t = GuardedTransport::with_limits(rd, Stuck, short(8));
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        let started = std::time::Instant::now();
+        let sent = tokio::time::timeout(Duration::from_secs(3), t.send(answer(1))).await.expect("the write deadline applies");
+        assert!(sent.is_err());
+        peer.write_all(&ping(2)).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), t.receive()).await.expect("no hang").is_none());
+        assert!(tokio::time::timeout(Duration::from_secs(1), t.send(answer(2))).await.expect("no hang").is_err());
+        assert!(tokio::time::timeout(Duration::from_secs(3), t.close()).await.is_ok(), "close is bounded");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// CONTRACT (RT-04): a rejection reply that cannot be written also ends the session instead of blocking `receive` forever.
+    #[tokio::test]
+    async fn rt04_a_rejection_reply_to_a_stuck_stdout_ends_the_session() {
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let mut t = GuardedTransport::with_limits(rd, Stuck, short(8));
+        peer.write_all(DUP_PING).await.unwrap();
+        peer.write_all(b"\n").await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(3), t.receive()).await.expect("no hang").is_none());
     }
 }

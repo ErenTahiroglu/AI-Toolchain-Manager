@@ -1,11 +1,13 @@
 //! S2-C2 reader tests on real folders. Author fixtures: they run only where cargo runs (CI; local Rust builds are blocked by Smart App
 //! Control on the author machine). A case that needs a privilege the runner lacks prints `NOT_RUN <case>` and returns; the CI log is the record.
-//! Not covered deterministically: a file swapped between the reads (`SNAPSHOT_CHANGED_DURING_READ`) — that needs a race hook the read-only
-//! reader does not have.
+//! RT-02: `read_under_observed` gives a step callback, so a folder or file replaced between the steps is tested deterministically.
+//! NOT_TESTED here (no such volume or privilege on a hosted runner): a remote or non-local volume, and a Windows evidence folder owned by
+//! another account.
 
 use atm_mcp::snapshot::MAX_SNAPSHOT_BYTES;
 use atm_mcp::snapshot_reader::{
-    now_unix, read_snapshot, read_under, ReadFailure, APP_FOLDER, OWNER_ONLY_SDDL, READ_FAILURES, SNAPSHOT_DIR, SNAPSHOT_FILE,
+    now_unix, read_snapshot, read_under, read_under_observed, ReadFailure, APP_FOLDER, OWNER_ONLY_SDDL, READ_FAILURES, SNAPSHOT_DIR,
+    SNAPSHOT_FILE,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -272,4 +274,109 @@ fn the_production_read_returns_a_closed_result() {
         Ok(bytes) => assert!(!bytes.is_empty() && bytes.len() <= MAX_SNAPSHOT_BYTES),
         Err(r) => assert!(READ_FAILURES.contains(&r)),
     }
+}
+
+// ---- RT-02: confinement to the checked handles ------------------------------------------------------------------------------------
+
+#[test]
+fn rt02_a_folder_replaced_after_its_check_cannot_redirect_the_read() {
+    let b = Base::new();
+    b.with_file(GOOD);
+    let decoy = Base::new();
+    decoy.with_file(br#"{"decoy":true}"#);
+    let (folder, moved, decoy_folder) = (b.folder(), b.app().join("moved-away"), decoy.folder());
+    let mut swapped = false;
+    let result = read_under_observed(&b.0, &mut |step| {
+        if step == "folder-checked" {
+            // the checked evidence folder leaves its name, and another owner-only folder with another file takes the name
+            swapped = std::fs::rename(&folder, &moved).is_ok() && std::fs::rename(&decoy_folder, &folder).is_ok();
+        }
+    });
+    if !swapped {
+        println!("NOT_RUN rt02_a_folder_replaced_after_its_check_cannot_redirect_the_read (the OS refused the rename)");
+        return;
+    }
+    assert_eq!(result, Ok(GOOD.to_vec()), "the read stays in the folder that was checked");
+}
+
+#[test]
+fn rt02_an_ancestor_replaced_after_the_walk_cannot_redirect_the_read() {
+    let b = Base::new();
+    b.with_file(GOOD);
+    let decoy = Base::new();
+    decoy.with_file(br#"{"decoy":true}"#);
+    let (app, moved, decoy_app) = (b.app(), b.0.join("moved-app"), decoy.app());
+    let mut swapped = false;
+    let result = read_under_observed(&b.0, &mut |step| {
+        if step == "folder-checked" {
+            swapped = std::fs::rename(&app, &moved).is_ok() && std::fs::rename(&decoy_app, &app).is_ok();
+        }
+    });
+    if !swapped && cfg!(windows) {
+        // NTFS refuses to rename a folder while a handle below it is open (the reader holds `mcp-evidence`): the OS itself prevents
+        // the substitution. The read must still be the checked file.
+        assert!(!moved.exists(), "nothing was moved");
+        assert_eq!(result, Ok(GOOD.to_vec()));
+        println!("PROTECTED_BY_OS rt02_an_ancestor_replaced_after_the_walk_cannot_redirect_the_read (Windows refused the rename)");
+        return;
+    }
+    if !swapped {
+        println!("NOT_RUN rt02_an_ancestor_replaced_after_the_walk_cannot_redirect_the_read (the OS refused the rename)");
+        return;
+    }
+    assert_eq!(result, Ok(GOOD.to_vec()));
+}
+
+#[test]
+fn rt02_a_file_replaced_after_it_was_opened_is_changed_during_read() {
+    let b = Base::new();
+    b.with_file(GOOD);
+    let (file, aside) = (b.file(), b.folder().join("aside.json"));
+    let mut swapped = false;
+    let result = read_under_observed(&b.0, &mut |step| {
+        if step == "file-opened" {
+            // same bytes, another file: only the identity differs
+            swapped = std::fs::rename(&file, &aside).is_ok() && std::fs::write(&file, GOOD).is_ok();
+        }
+    });
+    if !swapped {
+        println!("NOT_RUN rt02_a_file_replaced_after_it_was_opened_is_changed_during_read (the OS refused the rename)");
+        return;
+    }
+    assert_eq!(result, Err(ReadFailure::ChangedDuringRead));
+}
+
+#[test]
+fn rt02_a_base_with_a_parent_component_is_unavailable() {
+    let b = Base::new();
+    b.with_file(GOOD);
+    let dotted = b.0.join("..").join(b.0.file_name().unwrap());
+    assert_eq!(read_under(&dotted), Err(ReadFailure::LocationUnavailable));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rt02_an_allow_entry_in_the_folder_acl_is_refused_and_a_deny_entry_is_not() {
+    let chmod = |rule: &str, path: &Path| {
+        std::process::Command::new("/bin/chmod").arg("+a").arg(rule).arg(path).status().map(|s| s.success()).unwrap_or(false)
+    };
+    let b = Base::new();
+    b.with_file(GOOD);
+    if !chmod("everyone allow list,search", &b.folder()) {
+        println!("NOT_RUN rt02_an_allow_entry_in_the_folder_acl_is_refused_and_a_deny_entry_is_not (chmod +a refused)");
+        return;
+    }
+    assert_eq!(b.read(), Err(ReadFailure::FolderNotOwnerOnly), "mode 0700 with an ALLOW entry is not owner-only");
+    let c = Base::new();
+    c.with_file(GOOD);
+    assert!(chmod("everyone deny delete", &c.folder()));
+    assert_eq!(c.read(), Ok(GOOD.to_vec()), "a DENY entry does not widen access");
+}
+
+#[cfg(windows)]
+#[test]
+fn rt02_a_drive_root_that_is_not_a_fixed_local_drive_is_unavailable() {
+    // a drive letter that no hosted runner maps: GetDriveTypeW answers no local drive type, and nothing is opened
+    assert_eq!(read_under(Path::new(r"Q:\atm-no-such-drive\base")), Err(ReadFailure::LocationUnavailable));
+    assert_eq!(read_under(Path::new(r"\\?\UNC\server\share\base")), Err(ReadFailure::LocationUnavailable));
 }
