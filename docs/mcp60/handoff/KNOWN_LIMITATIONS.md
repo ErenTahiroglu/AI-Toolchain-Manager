@@ -29,6 +29,7 @@ Author document. "Implemented" and "tested by the author's CI" are NOT "independ
 | L-P-2 | No local Rust build/test on the author machine (SAC os error 4551). | All Rust evidence is from the review-branch CI on GitHub-hosted runners. |
 | L-P-3 | No real host smoke (Claude Code, Codex, Cursor) was run against the built binary. | Host compatibility is documented from official docs and protocol tests only (see HOST_COMPATIBILITY_MATRIX.md). BLOCKED / NOT_RUN. |
 | L-P-4 | Only `x86_64-pc-windows-msvc` is reported as a supported build target by the MCP status tool; macOS arm64 is tested in CI but reported as `other`. | Intentional Windows-first scope. |
+| L-P-6 | The declared MSRV (`rust-version = "1.90"`) was not built; CI uses stable 1.100.1 only. | A compiler between 1.90 and 1.100 may fail. |
 | L-P-5 | The proposal digest is bound to the catalog data bytes. Any catalog data change changes every digest (shared vectors must be regenerated in the same commit). | Intentional tripwire. |
 
 ## Not in scope (unsupported operations)

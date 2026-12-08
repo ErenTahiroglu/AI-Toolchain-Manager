@@ -1243,6 +1243,8 @@ impl InstallService {
     }
 
     /// Opens an installation (or removal) preview and the offer its confirmation is bound to. It changes nothing.
+    /// [`Self::prepare_with_proposal`] without a proposal (the tests' entry point; the command always goes through the other one).
+    #[cfg(test)]
     pub fn prepare(&self, conn: &Connection, req: &PrepareRequest) -> AppResult<InstallPreview> {
         self.prepare_with_proposal(conn, req, None)
     }
