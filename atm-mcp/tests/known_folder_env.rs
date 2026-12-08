@@ -1,10 +1,12 @@
-//! S2-C2 evidence for one design claim (contract section 2): on Windows the reader's base comes from `SHGetKnownFolderPath`, and the
-//! process environment (`LOCALAPPDATA`, `USERPROFILE`) does not move it. This is its own test binary because it changes the environment.
-//! The result is printed as `KNOWN_FOLDER_ENV ...` either way; the assertion records the claim.
+//! S2-C2 evidence on Windows: the reader's base comes from `SHGetKnownFolderPath`. Review run 48075510495 REFUTED the first design claim:
+//! the process environment (`LOCALAPPDATA` / `USERPROFILE`) DOES move that base (`decoy_seen=true`). So the host that starts the server
+//! decides which folder is read, exactly like the desktop's own resolution. This test now pins the property that matters: a redirected
+//! base still goes through every check, so a decoy folder that is not owner-only is refused and its file is never returned.
+//! Own test binary because it changes the environment.
 
 #[cfg(windows)]
 #[test]
-fn the_environment_does_not_move_the_windows_base() {
+fn a_redirected_windows_base_still_passes_every_check() {
     use atm_mcp::snapshot_reader::{read_snapshot, APP_FOLDER, SNAPSHOT_DIR, SNAPSHOT_FILE};
     let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
     let text = tmp.to_string_lossy().to_string();
@@ -20,5 +22,8 @@ fn the_environment_does_not_move_the_windows_base() {
     let decoy_read = matches!(&result, Ok(b) if b.as_slice() == b"{\"decoy\":true}");
     let decoy_seen = decoy_read || matches!(result, Err(atm_mcp::snapshot_reader::ReadFailure::FolderNotOwnerOnly));
     println!("KNOWN_FOLDER_ENV decoy_seen={decoy_seen} result={:?}", result.as_ref().map(|b| b.len()));
-    assert!(!decoy_seen, "the process environment moved the known-folder base");
+    assert!(!decoy_read, "the decoy file in a folder that is not owner-only must never be returned");
+    if decoy_seen {
+        assert_eq!(result, Err(atm_mcp::snapshot_reader::ReadFailure::FolderNotOwnerOnly));
+    }
 }

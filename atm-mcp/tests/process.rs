@@ -263,3 +263,65 @@ fn v2_on_the_built_process_gives_a_closed_not_assessed_answer_for_an_unexported_
         assert!(!all.contains(needle), "path fragment {needle:?} leaked");
     }
 }
+
+// ---- P2-01: complete wire output (master order 2026-12-08, Phase 4) -------------------------------------------------------------------
+/// Measures the RAW stdout line (JSON-RPC envelope + structuredContent + the SDK's text copy + the echoed id) of the largest known answers,
+/// prints `WIRE_BYTES ...` for the record and checks the README bound `wire <= 3*S + 300 + id_len`. `tools/list` has no structured cap:
+/// it is printed and held under a 64 KiB regression ceiling.
+#[test]
+fn p2_01_complete_wire_output_is_measured_and_within_the_documented_bound() {
+    use atm_mcp::tools;
+    let p = Probe::new();
+    let mut s = Session::start(&p, &[]);
+    let last = |s: &mut Session, line: String, id: Value| -> usize {
+        s.send(&line);
+        s.recv_id(&id, 15_000).expect("answer");
+        s.raw.last().expect("raw line").len()
+    };
+    let list = last(&mut s, modern(1, "tools/list", json!({})), json!(1));
+    println!("WIRE_BYTES tools/list bytes={list}");
+    assert!(list <= 64 * 1024, "tools/list is {list} bytes");
+    let cases: Vec<(&str, Value, usize)> = {
+        let mut c = vec![
+            (tools::T_STATUS, json!({}), tools::CAP_STATUS),
+            (
+                tools::T_CHECKPOINT,
+                json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 1, "runAttempt": 1}),
+                tools::CAP_CHECKPOINT,
+            ),
+            (
+                tools::T_CHECKPOINT_V2,
+                json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 1, "runAttempt": 1}),
+                tools::CAP_CHECKPOINT_V2,
+            ),
+        ];
+        for q in ["a", "e", "i", "o", "t"] {
+            c.push((tools::T_SEARCH, json!({"query": q, "limit": 10}), tools::CAP_SEARCH));
+        }
+        for e in &atm_mcp::catalog::catalog().unwrap().entries {
+            c.push((tools::T_GET, json!({"id": e.id}), tools::CAP_GET));
+        }
+        c
+    };
+    let mut max: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (i, (name, args, cap)) in cases.into_iter().enumerate() {
+        let id = 100 + i as i64;
+        let n = last(&mut s, modern_call(id, name, args), json!(id));
+        assert!(n <= 3 * cap + 300 + 8, "{name}: {n} bytes over the bound for cap {cap}");
+        let m = max.entry(name).or_insert(0);
+        *m = (*m).max(n);
+    }
+    for (name, n) in &max {
+        println!("WIRE_BYTES {name} max_bytes={n}");
+    }
+    // The longest id a 16 KiB frame can carry is echoed back once in the answer.
+    let big_id = "x".repeat(15_000);
+    let line = json!({"jsonrpc": "2.0", "id": big_id, "method": "tools/call", "params": {"name": tools::T_STATUS, "arguments": {},
+        "_meta": meta("2026-07-28")}})
+    .to_string();
+    assert!(line.len() < 16 * 1024);
+    let n = last(&mut s, line, json!(big_id));
+    println!("WIRE_BYTES status_with_15000_byte_id bytes={n}");
+    assert!(n <= 3 * tools::CAP_STATUS + 300 + big_id.len());
+    let _ = s.finish();
+}

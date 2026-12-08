@@ -210,6 +210,9 @@ fn t18_no_positive_trust_value_in_any_output() {
     }
     for e in &cat.entries {
         outputs.push(run(tools::T_GET, json!({"id": e.id})).unwrap());
+        for op in ["install", "remove"] {
+            outputs.push(run(tools::T_PROPOSAL, json!({"id": e.id, "operation": op})).unwrap());
+        }
     }
     let allowed = ["NOT_INSTALLED_OR_VERIFIED_BY_THIS_SERVER", "LIVE_VERIFICATION_NOT_AVAILABLE_IN_MCP_V1", "AUTHORIZATION_PENDING"];
     for out in &outputs {
@@ -315,7 +318,7 @@ fn status_v2_states_the_one_file_read_and_nothing_else() {
     let s = run(tools::T_STATUS, json!({})).unwrap();
     assert_eq!(s["schema"], "atm.mcp.runtime_status.v2");
     let c = &s["capabilities"];
-    assert_eq!(c["tools"], 5);
+    assert_eq!(c["tools"], 6);
     assert_eq!(c["fileRead"], "ONE_FIXED_SNAPSHOT_FILE_READ_ONLY");
     assert_eq!(c["fileWrite"], "NONE_BY_DESIGN");
     assert_eq!(c["network"], "NONE_BY_DESIGN");
@@ -337,7 +340,7 @@ fn status_reports_no_machine_specific_value() {
 #[test]
 fn tool_definitions_are_closed_and_strict() {
     let defs = tools::definitions();
-    assert_eq!(defs.len(), 5);
+    assert_eq!(defs.len(), 6);
     for (name, _, input, output) in &defs {
         assert!(tools::TOOL_NAMES.contains(name));
         assert_eq!(input["type"], "object");
@@ -578,6 +581,11 @@ fn real_outputs() -> Vec<(&'static str, Value)> {
         out.push((tools::T_GET, run(tools::T_GET, json!({"id": e.id})).unwrap()));
     }
     out.extend(v2_outputs().into_iter().map(|v| (tools::T_CHECKPOINT_V2, v)));
+    for e in &cat.entries {
+        for op in ["install", "remove"] {
+            out.push((tools::T_PROPOSAL, run(tools::T_PROPOSAL, json!({"id": e.id, "operation": op})).unwrap()));
+        }
+    }
     out
 }
 
@@ -864,5 +872,53 @@ fn input_schemas_are_unchanged_by_the_output_schema_work() {
         "commitSha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "runId": {"type": "integer", "minimum": 1, "maximum": 9_007_199_254_740_991u64},
         "runAttempt": {"type": "integer", "minimum": 1, "maximum": 1000}}})
+    );
+}
+
+// ---- MVP C (#61): the read-only proposal ---------------------------------------------------------------------------------------------
+#[test]
+fn proposals_are_always_blocked_bound_and_never_executable() {
+    let cat = catalog::catalog().unwrap();
+    let mut digests = std::collections::BTreeSet::new();
+    for e in &cat.entries {
+        for (op, upper) in [("install", "INSTALL"), ("remove", "REMOVE")] {
+            let v = run(tools::T_PROPOSAL, json!({"id": e.id, "operation": op})).unwrap();
+            assert_eq!(v, run(tools::T_PROPOSAL, json!({"id": e.id, "operation": op})).unwrap(), "deterministic");
+            assert_eq!(v["status"], "BLOCKED");
+            assert_eq!(v["canExecuteFromMcp"], false);
+            assert_eq!(v["operation"], upper);
+            assert!(v["reviewedRecipe"].is_null() && v["artifact"].is_null());
+            assert_eq!(v["target"]["catalogId"], json!(e.id));
+            assert_eq!(v["target"]["catalogDataSha256"], json!(cat.data_sha256));
+            assert_eq!(v["humanPath"], tools::PROPOSAL_HUMAN_PATH);
+            let blockers: Vec<&str> = v["blockers"].as_array().unwrap().iter().map(|b| b.as_str().unwrap()).collect();
+            assert!(blockers.starts_with(&["NO_RECIPE_REVIEW_IN_THIS_BUILD", "REAL_EXECUTION_NOT_PERMITTED"]));
+            assert!(blockers.iter().all(|b| tools::PROPOSAL_BLOCKERS.contains(b)));
+            assert_eq!(blockers.contains(&"REMOVAL_OWNERSHIP_GATES_UNRESOLVED"), op == "remove");
+            if e.review_state == "quarantined" {
+                assert!(blockers.contains(&"QUARANTINED_NO_EXECUTION"));
+            }
+            let d = v["proposalDigest"].as_str().unwrap().to_string();
+            assert_eq!(d.len(), 64);
+            assert!(digests.insert(d), "every (id, operation) has its own digest");
+            assert!(serde_json::to_vec(&v).unwrap().len() <= tools::CAP_PROPOSAL);
+        }
+    }
+}
+
+#[test]
+fn proposal_input_is_closed_and_hostile_input_is_refused() {
+    assert_eq!(code(run(tools::T_PROPOSAL, json!({"id": "graphify"}))), ("ATM_INPUT_INVALID", Some("operation")));
+    assert_eq!(code(run(tools::T_PROPOSAL, json!({"id": "graphify", "operation": "update"}))), ("ATM_INPUT_INVALID", Some("operation")));
+    assert_eq!(code(run(tools::T_PROPOSAL, json!({"id": "graphify", "operation": "INSTALL"}))), ("ATM_INPUT_INVALID", Some("operation")));
+    assert_eq!(code(run(tools::T_PROPOSAL, json!({"id": "../graphify", "operation": "install"}))), ("ATM_INPUT_INVALID", Some("id")));
+    assert_eq!(
+        code(run(tools::T_PROPOSAL, json!({"id": "nope-not-there", "operation": "install"}))),
+        ("ATM_UNKNOWN_CATALOG_ID", Some("id"))
+    );
+    assert_eq!(
+        code(run(tools::T_PROPOSAL, json!({"id": "graphify", "operation": "install", "approve": true}))),
+        ("ATM_INPUT_INVALID", None),
+        "no approval, nonce or path can be passed in"
     );
 }

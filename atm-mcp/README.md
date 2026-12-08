@@ -14,7 +14,7 @@ user can write it.
 
 ## What it does
 A locally spawned stdio child. One JSON-RPC message per stdout line. It embeds the public catalog (`data/catalog-*.json`, 24 entries) with
-`include_str!` and exposes five closed, versioned, read-only tools:
+`include_str!` and exposes six closed, versioned, read-only tools:
 
 | Tool | Result |
 |---|---|
@@ -23,11 +23,12 @@ A locally spawned stdio child. One JSON-RPC message per stdout line. It embeds t
 | `atm_runtime_status_v2` | Static capability facts (replaces v1, decision D-C2-01). No path, user, environment value, process or live ATM state. |
 | `atm_checkpoint_summary_v1` | Unchanged: validates commit/run/attempt; always `NOT_ASSESSED` + `LIVE_VERIFICATION_NOT_AVAILABLE_IN_MCP_V1`. |
 | `atm_checkpoint_summary_v2` | Reads the one desktop-exported snapshot and validates it with the C0 rules (`src/snapshot.rs`): `DESKTOP_REPORTED` with the ECE report copied unchanged, or `NOT_ASSESSED` with one closed reason. No ECE call, no network. |
+| `atm_install_proposal_v1` | MVP C (#61) safe part: `id` + `operation` (`install`/`remove`). A typed, digest-bound proposal; always `BLOCKED` with closed blockers, `canExecuteFromMcp: false`, no recipe/artifact/path/command. It cannot approve or execute anything. |
 
 Every result has three separate layers: `sourceDeclaration: PRESENT`, `machineObservation: NOT_OBSERVED` (v2 checkpoint: `DESKTOP_REPORTED_UNATTESTED`
 when it reports), `humanDecision: NOT_RECORDED`. No top-level value means accepted, installed, verified, reviewed or authorized; a v2 report may
 carry ECE's own values (for example `VERIFIED_PASS`) inside `observation.report`. Caller input is never echoed.
-Output caps: 16 / 8 / 2 / 2 / 4 KiB.
+Output caps: 16 / 8 / 2 / 2 / 4 / 2 KiB.
 Arguments are limited to 1 KiB. `readOnlyHint` etc. are advisory host hints, not operating-system protection.
 
 Protocols: 2026-07-28, 2025-11-25, 2025-06-18 (via `rmcp =3.9.0`, features `server` + `transport-io` only). Handshake, `server/discover`,
@@ -108,6 +109,10 @@ Additional (P3 output schemas, NOT_RUN): `output_schema_accepts_every_real_succe
   | `atm_runtime_status_v2` | 2048 | 6144 | 16684 | 22828 |
   | `atm_checkpoint_summary_v1` | 2048 | 6144 | 16684 | 22828 |
   | `atm_checkpoint_summary_v2` | 4096 | 12288 | 16684 | 28972 |
+  | `atm_install_proposal_v1` | 2048 | 6144 | 16684 | 22828 |
+
+  P2-01 (2026-12-08): `tests/process.rs::p2_01_complete_wire_output_is_measured_and_within_the_documented_bound` now MEASURES the raw stdout
+  line of the largest answers on both CI runners, prints `WIRE_BYTES ...` and asserts this bound; see `docs/mcp60/TEST_AND_CI_EVIDENCE.md`.
 
   These are not measured maxima, not a memory-safety claim and not a tested limit. The `tools/list` size is not derived here; it grew with the
   closed schemas. **Required later:** measure the raw stdout bytes per line (largest `search`, `get`, `tools/list`, and an error with a 16 KiB

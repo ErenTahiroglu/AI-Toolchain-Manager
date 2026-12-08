@@ -10,6 +10,9 @@
 //! * macOS: `$HOME/Library/Application Support` + the same three names. `HOME` must be absolute; there is no other fallback.
 //! * Any other OS: `SNAPSHOT_LOCATION_UNAVAILABLE`.
 //!
+//! On both OSes the host process environment can move the base (Windows: CI evidence shows `SHGetKnownFolderPath` follows
+//! `LOCALAPPDATA`/`USERPROFILE`). That is inside the same-user threat model; every check below still applies to a moved base.
+//!
 //! Trust: a `DesktopReported` result is still an UNATTESTED same-user file. These checks only stop the server from being steered to
 //! OTHER files (links, junctions, hard links, swapped files); they do not authenticate the writer.
 
