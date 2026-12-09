@@ -18,7 +18,7 @@ fn c1a_fixture_bytes_are_accepted_by_c0_and_reported_by_v2() {
     let now = m["evaluateAtUnix"].as_i64().unwrap();
     let request = CheckpointRequest::new(sha, run, attempt).expect("request");
     let cases = m["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 14, "4 report classes + provider failure without a kind + 9 provider-failure kinds");
+    assert_eq!(cases.len(), 16, "4 report classes + provider failure without a kind + 9 provider-failure kinds + 2 constructed (RT-10)");
     for c in cases {
         let name = c["name"].as_str().unwrap();
         let text = c["bytes"].as_str().unwrap();

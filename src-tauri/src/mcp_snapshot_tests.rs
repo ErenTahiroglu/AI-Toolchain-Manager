@@ -155,6 +155,22 @@ fn real_provider_failure() -> CiEvidenceReport {
     assess_ci_evidence(&p, &request())
 }
 
+/// CONSTRUCTED (RT-10): the assessed branch with outcome INSUFFICIENT_EVIDENCE (`ece_ci.rs` accepts it; no mocked case reaches it).
+fn insufficient_evidence_assessed() -> CiEvidenceReport {
+    let mut r = failed_job();
+    r.outcome = Outcome::InsufficientEvidence;
+    r.ci = CiResult::UnverifiedRun;
+    r.blocking = vec![BlockingClass::RunOrJobsNotCompleted];
+    r
+}
+
+/// CONSTRUCTED (RT-10): several policy failures at once, in the producer's push order.
+fn failed_mixed_policy() -> CiEvidenceReport {
+    let mut r = failed_job();
+    r.blocking = vec![BlockingClass::CommitNotVerified, BlockingClass::RequiredJobsFailedOrMissing, BlockingClass::WorkflowMismatch];
+    r
+}
+
 fn all_reports() -> Vec<(&'static str, CiEvidenceReport)> {
     vec![
         ("passed", passed()),
@@ -1159,6 +1175,9 @@ fn c1a_fixtures_equal_the_real_serializer_output() {
         let name = serde_json::to_value(kind).unwrap().as_str().unwrap().to_ascii_lowercase();
         cases.push((format!("provider_failure_{name}"), provider_failure(Some(kind))));
     }
+    // RT-10: two CONSTRUCTED shapes that the C0 rules accept but the mocked evaluator does not reach.
+    cases.push(("insufficient_evidence_assessed".into(), insufficient_evidence_assessed()));
+    cases.push(("failed_mixed_policy".into(), failed_mixed_policy()));
     let pinned = manifest["cases"].as_array().expect("cases");
     assert_eq!(pinned.len(), cases.len(), "one pinned fixture per case");
     let mut actual = String::new();

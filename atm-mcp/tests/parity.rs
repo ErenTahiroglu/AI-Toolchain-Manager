@@ -225,3 +225,23 @@ fn rt07_the_status_record_contract_matches_the_desktop_writer() {
     assert!(GUI_SNAPSHOT.contains("pub const MAX_SNAPSHOT_BYTES: usize = 4096;"));
     assert_eq!(s::MAX_STATUS_BYTES, 4096);
 }
+
+/// RT-10: C0 refuses four blocking classes without their state (`snapshot.rs::is_assessed_shape`). That is only correct while the
+/// desktop producer pushes each of them at exactly ONE site, guarded by that state. A second site in `ece_ci.rs` fails here first.
+#[test]
+fn rt10_inverse_rules_match_single_producer_sites() {
+    let sites = |class: &str| GUI_ECE.matches(&format!("push(BlockingClass::{class})")).count();
+    for (class, guard) in [
+        ("RunAttemptMismatch", "CiResult::AttemptMismatch => push(BlockingClass::RunAttemptMismatch)"),
+        ("RequiredJobsSkippedOrCancelled", "CiResult::IncompleteSkipped => push(BlockingClass::RequiredJobsSkippedOrCancelled)"),
+        ("RunOrJobsNotCompleted", "CiResult::UnverifiedRun => push(BlockingClass::RunOrJobsNotCompleted)"),
+    ] {
+        assert_eq!(sites(class), 1, "{class}: exactly one producer site");
+        assert!(GUI_ECE.contains(guard), "{class}: pushed only for its ci dimension");
+    }
+    assert_eq!(sites("ArtifactExpired"), 1, "ArtifactExpired: exactly one producer site");
+    let expired = GUI_ECE.split("if availability == EvidenceAvailability::Expired {").nth(1).expect("the expired guard");
+    assert!(expired.trim_start().starts_with("push(BlockingClass::ArtifactExpired);"), "ArtifactExpired: pushed only for EXPIRED");
+    // REQUIRED_JOBS_FAILED_OR_MISSING has two sources, so C0 must keep NO inverse rule for it.
+    assert_eq!(sites("RequiredJobsFailedOrMissing"), 2);
+}

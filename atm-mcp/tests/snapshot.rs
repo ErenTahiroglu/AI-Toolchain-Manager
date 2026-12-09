@@ -609,6 +609,20 @@ fn every_inconsistent_combination_is_refused() {
                 None,
             ),
         ),
+        // RT-10 inverse rules: each of these classes has ONE producer site, guarded by its state (tests/parity.rs pins that).
+        (
+            "RUN_ATTEMPT_MISMATCH without ci ATTEMPT_MISMATCH",
+            rep(fail("FAILED"), &SIX, &["REQUIRED_JOBS_FAILED_OR_MISSING", "RUN_ATTEMPT_MISMATCH"], None, None),
+        ),
+        (
+            "REQUIRED_JOBS_SKIPPED_OR_CANCELLED without ci INCOMPLETE_SKIPPED",
+            rep(fail("FAILED"), &SIX, &["REQUIRED_JOBS_FAILED_OR_MISSING", "REQUIRED_JOBS_SKIPPED_OR_CANCELLED"], None, None),
+        ),
+        (
+            "RUN_OR_JOBS_NOT_COMPLETED without ci UNVERIFIED_RUN",
+            rep(fail("VERIFIED_PASS"), &SIX, &["RUN_OR_JOBS_NOT_COMPLETED"], None, None),
+        ),
+        ("ARTIFACT_EXPIRED without EXPIRED availability", rep(fail("VERIFIED_PASS"), &SIX, &["ARTIFACT_EXPIRED"], None, None)),
         (
             "assessed report with review not evaluated",
             rep(

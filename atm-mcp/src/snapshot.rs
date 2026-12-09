@@ -608,7 +608,16 @@ fn is_assessed_shape(r: &Report) -> bool {
         Ci::VerifiedPass | Ci::NotEvaluated => true,
     };
     let expired_class_present = r.availability != Availability::Expired || r.blocking.contains(&Blocking::ArtifactExpired);
-    ci_class_present && expired_class_present
+    // RT-10 inverse rules, ONLY for classes that the producer pushes at exactly one site (`assess_ci_evidence` in ece_ci.rs):
+    // `RunAttemptMismatch` only for ci ATTEMPT_MISMATCH, `RequiredJobsSkippedOrCancelled` only for INCOMPLETE_SKIPPED,
+    // `RunOrJobsNotCompleted` only for UNVERIFIED_RUN, `ArtifactExpired` only for EXPIRED availability. REQUIRED_JOBS_FAILED_OR_MISSING
+    // has a second source (an ambiguous duplicate job), so it gets no inverse rule. `tests/parity.rs` pins the single sites.
+    let exclusive = |class: Blocking, state: bool| !r.blocking.contains(&class) || state;
+    let classes_exclusive = exclusive(Blocking::RunAttemptMismatch, r.ci == Ci::AttemptMismatch)
+        && exclusive(Blocking::RequiredJobsSkippedOrCancelled, r.ci == Ci::IncompleteSkipped)
+        && exclusive(Blocking::RunOrJobsNotCompleted, r.ci == Ci::UnverifiedRun)
+        && exclusive(Blocking::ArtifactExpired, r.availability == Availability::Expired);
+    ci_class_present && expired_class_present && classes_exclusive
 }
 
 #[cfg(test)]
