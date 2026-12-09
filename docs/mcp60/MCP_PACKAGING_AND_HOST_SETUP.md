@@ -17,13 +17,19 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 ```
 
 `Cargo.lock` is committed and `--locked` refuses any change. The binary is
-`atm-mcp/target/x86_64-pc-windows-msvc/release/atm-mcp.exe`. Record its SHA-256:
+`atm-mcp/target/x86_64-pc-windows-msvc/release/atm-mcp.exe`. Record its SHA-256 from the SAME folder (`atm-mcp`, where the build ran;
+RT-12: an earlier text named the path from the repository root after `cd atm-mcp`):
 
 ```
-certutil -hashfile atm-mcp\target\x86_64-pc-windows-msvc\release\atm-mcp.exe SHA256
+certutil -hashfile target\x86_64-pc-windows-msvc\release\atm-mcp.exe SHA256
 ```
 
-(macOS: `shasum -a 256 atm-mcp/target/aarch64-apple-darwin/release/atm-mcp`.)
+macOS (Apple silicon), also inside `atm-mcp`:
+
+```
+cargo build --release --locked --target aarch64-apple-darwin
+shasum -a 256 target/aarch64-apple-darwin/release/atm-mcp
+```
 
 ## 3. Signing and Smart App Control (honest limitation)
 

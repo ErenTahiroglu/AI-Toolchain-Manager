@@ -1,8 +1,15 @@
 # atm-mcp (S1 prototype): read-only stdio MCP server
 
-**Status: S1_NOT_COMPILED / T01–T25_NOT_RUN.** Author source, never built on the author's machine (Windows App Control blocked
-build scripts, os error 4551). Not independently reviewed. Not accepted. This is a standalone package: not a workspace member, no `src-tauri`
-dependency, no GUI.
+**Status (RT-12 correction, 2026-12-09): PROTOTYPE, CI-verified on the review branch only.** The package is built and its full test
+suite runs on GitHub-hosted Windows x64 and macOS arm64 runners (`.github/workflows/mcp-mvp-review.yml`). It is still never built on the
+author's machine (Smart App Control blocks Rust build scripts, os error 4551), it is not independently accepted, no real MCP host was
+used with it, and it is not a release: the binary is unsigned and no artifact is published. Version `0.2.0` (the status tool v1 → v2 break,
+`docs/mcp60/MCP_STATUS_V1_TO_V2_MIGRATION.md`). This is a standalone package: not a workspace member, no `src-tauri` dependency, no GUI.
+
+What needs the desktop GUI: the catalog tools, the runtime status and the proposal tool work without it. `atm_checkpoint_summary_v2` needs
+a person to run the CI assessment in the desktop app and press its export button. `atm_proposal_status_v1` needs a desktop confirmation
+of a preview opened with the selector (in this build only in test builds; section "What it does"). Local install state is never observed
+by MCP (`NOT_OBSERVED`); the 24 catalog records are embedded source declarations.
 
 It is an interface proof only. It does **not** provide real ATM install state, a database, or a real ECE verification, and it does not close #60.
 
@@ -31,7 +38,11 @@ A locally spawned stdio child. One JSON-RPC message per stdout line. It embeds t
 
 Every result has three separate layers: `sourceDeclaration: PRESENT`, `machineObservation: NOT_OBSERVED` (v2 checkpoint: `DESKTOP_REPORTED_UNATTESTED`
 when it reports), `humanDecision: NOT_RECORDED`. No top-level value means accepted, installed, verified, reviewed or authorized; a v2 report may
-carry ECE's own values (for example `VERIFIED_PASS`) inside `observation.report`. Caller input is never echoed.
+carry ECE's own values (for example `VERIFIED_PASS`) inside `observation.report`; only `machineCiSummary: REPORTED_PASS` is a reported pass,
+and it is still an unattested same-user file that can describe a historical run and is not withdrawn by a later assessment. Free caller
+text is never echoed. Echoed values (RT-12 correction of "never echoed"): the JSON-RPC request id (bounded by the 16 KiB frame cap); the
+accepted, validated `binding` (`commitSha`, `runId`, `runAttempt` in checkpoint v1/v2; `proposalDigest` in the proposal status tool);
+and an accepted catalog id inside get and proposal results.
 Output caps: 16 / 8 / 2 / 2 / 4 / 2 / 2 KiB.
 Arguments are limited to 1 KiB. `readOnlyHint` etc. are advisory host hints, not operating-system protection.
 
@@ -77,7 +88,7 @@ Relative paths must stay exactly as in the repository (`include_str!("../../..."
 | T24 deterministic + caps | `t24_deterministic_and_within_size_caps` | tools.rs |
 | T25 repository boundary | `#[ignore]` placeholder; checked with `git status`/`cargo metadata` in the worktree | source_scan.rs |
 
-Additional (P3 output schemas, NOT_RUN): `output_schema_accepts_every_real_success_output`, `output_schema_accepts_every_real_error_output_and_every_closed_error_shape`, `output_schema_rejects_representative_wrong_shapes`, `output_schemas_are_closed_object_schemas_with_a_success_and_an_error_alternative`, `output_schema_bounds_hold_for_the_embedded_catalog`, `input_schemas_are_unchanged_by_the_output_schema_work` (all in tests/tools.rs). Also: `status_build_target_requires_windows_x64_msvc`, `build_target_cfg_requires_target_env_msvc`, `deprecated_rmcp_server_info_alias_is_not_used`, `turkish_queries_work...`, `utf8_turkish_query_travels...` (Unicode/Windows encoding), manifest/lock checks, guard structure checks.
+Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every_real_success_output`, `output_schema_accepts_every_real_error_output_and_every_closed_error_shape`, `output_schema_rejects_representative_wrong_shapes`, `output_schemas_are_closed_object_schemas_with_a_success_and_an_error_alternative`, `output_schema_bounds_hold_for_the_embedded_catalog`, `input_schemas_are_unchanged_by_the_output_schema_work` (all in tests/tools.rs). Also: `status_build_target_requires_windows_x64_msvc`, `build_target_cfg_requires_target_env_msvc`, `deprecated_rmcp_server_info_alias_is_not_used`, `turkish_queries_work...`, `utf8_turkish_query_travels...` (Unicode/Windows encoding), manifest/lock checks, guard structure checks.
 
 ## Output schemas (P3, source-only): declarations, not proof
 - Each tool declares a closed `outputSchema`: the root is an object schema with exactly two alternatives (`oneOf`: the success shape, or the
@@ -92,7 +103,14 @@ Additional (P3 output schemas, NOT_RUN): `output_schema_accepts_every_real_succe
   has at most 6 rows per entry and no duplicate pair) and `limitations.maxItems = 7`. A test asserts both against all 24 entries.
 - Tests (`output_schema_*` in `tests/tools.rs`): real outputs of all four tools, and every error code with every fixed field name, are checked
   against the declared schemas with a small in-test validator (no new dependency; it panics on any keyword or pattern it does not implement),
-  and 34 wrong shapes must be rejected. **NOT_RUN** until built.
+  and the listed wrong shapes must be rejected. These tests run in the review CI on both runners.
+- RT-10: the v2 success shape is itself a pair of closed objects. `DESKTOP_REPORTED` has `reason: null`, an `observation` and
+  `machineObservation: DESKTOP_REPORTED_UNATTESTED`; `NOT_ASSESSED` has one closed `reason`, `observation: null` and `NOT_OBSERVED`. Every
+  report value is one of the closed C0 values. The relations inside a report (outcome, error, provider failure, blocking classes) are
+  checked at run time by C0 only, not in the schema.
+- Location (RT-12): the desktop writes the export, and the server reads it, in the per-user local folder of the desktop identifier. If the
+  desktop runs with `ATM_DATA_DIR` (a test and CI isolation setting), its export goes to that folder instead and this server never sees it
+  (`NOT_ASSESSED`, `NO_SNAPSHOT`). The server has no override.
 - Not claimed: that any host validates or uses these schemas, or that a schema match shows the output is true.
 
 ## Output size and session bounds (RT-04, RT-05)
@@ -172,6 +190,6 @@ exists on that host. There is no network assumption anywhere in this procedure.
 - The source scan is a supportive check, not a guarantee. `tokio` is built with `net` (via rmcp `transport-io`), which pulls `mio` and
   `socket2`; being compiled in does not show it is ever invoked.
 - Cancellation test `t21d` is weak: handlers finish instantly, so a real in-flight cancel cannot be staged from outside.
-- Tests assert SDK behavior that was read from `rmcp 3.9.0` source but never run (T05, T08a-c cite the exact source lines in comments). Those
-  expectations are INFERRED until a real run.
+- Tests assert SDK behavior that was read from `rmcp 3.9.0` source (T05, T08a-c cite the exact source lines in comments). They now pass in
+  CI against the built binary; that shows this SDK version behaves so, not that a host does.
 - No actual Claude Code or Codex host was used. Host behavior is UNKNOWN.
