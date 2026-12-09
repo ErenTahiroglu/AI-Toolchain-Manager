@@ -66,9 +66,18 @@ jobs:
           git log --oneline "$C1A..HEAD"
           echo "---- paths changed since C1a ----"
           git -c core.quotePath=true diff --no-renames --name-status "$C1A" HEAD | tee "$RUNNER_TEMP/paths.txt"
-          if grep -E '	(\.github/workflows/(ci|license-check|atm-gov-02-ci-pilot|mcp60-s1-windows-once|mcp60-c1a-dual-os-once|jq-pilot-[^/]*)\.yml|src-tauri/src/(jq_pilot|pilot_allowance|pilot_allowance_tests|pilot_supply)\.rs|tools/action_pins_allowlist\.json|tools/check_action_pins\.py)$' "$RUNNER_TEMP/paths.txt"; then
+          if grep -E '	(\.github/workflows/(license-check|atm-gov-02-ci-pilot|jq-pilot-[^/]*)\.yml|src-tauri/src/(jq_pilot|pilot_allowance|pilot_allowance_tests|pilot_supply)\.rs|tools/action_pins_allowlist\.json|tools/check_action_pins\.py)$' "$RUNNER_TEMP/paths.txt"; then
             fail "a protected path changed"
           fi
+          # Remediation Phase 8: the two historical one-run workflows may only be DELETED (history keeps them), never edited.
+          if grep -E '^[^D]	\.github/workflows/(mcp60-s1-windows-once|mcp60-c1a-dual-os-once)\.yml$' "$RUNNER_TEMP/paths.txt"; then
+            fail "a historical one-run workflow was edited instead of retired"
+          fi
+          # Phase 8 adds steps to ci.yml; the ECE policy (allow_extra_jobs=false) needs exactly the one job `desktop` with its two names.
+          jobs=$(awk '/^jobs:/{j=1; next} j && /^[^ #]/{j=0} j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/{print $1}' .github/workflows/ci.yml | tr '\n' ' ')
+          [ "$jobs" = "desktop: " ] || fail "ci.yml jobs are not exactly the one desktop job: $jobs"
+          grep -qE '^          - name: windows-x64$' .github/workflows/ci.yml || fail "ci.yml lost the windows-x64 job name"
+          grep -qE '^          - name: macos-arm64$' .github/workflows/ci.yml || fail "ci.yml lost the macos-arm64 job name"
           [ -z "$(git status --porcelain=v1 --untracked-files=all)" ] || fail "the checkout is not clean"
           grep -qxF 'source = "git+https://github.com/ErenTahiroglu/Evidence-Checkpoint-Engine?rev=9f4e53e0a944a7681fb49957f0d5e30597c3148a#9f4e53e0a944a7681fb49957f0d5e30597c3148a"' src-tauri/Cargo.lock || fail "ECE lock pin"
           echo "PREFLIGHT_OK"
@@ -177,7 +186,7 @@ jobs:
           [ "${#SEL}" -eq 64 ] || fail "no selector from step 1"
           # step 2: the desktop confirms the preview opened with that selector and CREATES the status record (guarded)
           (cd ../src-tauri && ATM_E2E_SELECTOR="$SEL" cargo test --locked --target "$TARGET" --lib rt07_e2e_chain_2_desktop -- --ignored --show-output) 2>&1 | tee "$RUNNER_TEMP/rt07-2.log"
-          LINE="$(tr -d '\r' < "$RUNNER_TEMP/rt07-2.log" | grep -E '^E2E_CHAIN_DESKTOP write=WRITTEN outcome=COMPLETED ' | head -n 1)"
+          LINE="$(tr -d '\r' < "$RUNNER_TEMP/rt07-2.log" | grep -E '^E2E_CHAIN_DESKTOP write=WRITTEN outcome=COMPLETED ' | head -n 1 || true)"
           [ -n "$LINE" ] || fail "the desktop step did not write the record"
           PLAN="$(echo "$LINE" | sed -n 's/.* planReference=\([0-9a-f]\{64\}\) .*/\1/p')"
           OPID="$(echo "$LINE" | sed -n 's/.* operationId=\([0-9a-f]\{32\}\) .*/\1/p')"
@@ -185,6 +194,62 @@ jobs:
           # step 3: the real binary reports the record, bound to the selector, the plan reference and the operation id
           ATM_E2E_SELECTOR="$SEL" ATM_E2E_PLAN_REFERENCE="$PLAN" ATM_E2E_OPERATION_ID="$OPID" cargo test --locked --target "$TARGET" --features synthetic-e2e --test e2e_chain e2e_chain_3_status -- --ignored --exact --show-output 2>&1 | tee "$RUNNER_TEMP/rt07-3.log"
           tr -d '\r' < "$RUNNER_TEMP/rt07-3.log" | grep -E '^E2E_CHAIN_STATUS statusState=DESKTOP_REPORTED outcome=COMPLETED planMatches=true operationMatches=true mismatchReason=STATUS_PROPOSAL_MISMATCH$' || fail "the MCP server did not report the record as bound"
+
+      - name: Phase 8 MCP release binary identification (unsigned; not uploaded)
+        working-directory: atm-mcp
+        run: |
+          cargo build --locked --release --target "$TARGET"
+          BIN="target/$TARGET/release/atm-mcp"; [ "$RUNNER_OS" = "Windows" ] && BIN="$BIN.exe"
+          if grep -a -q 'synthetic-hello' "$BIN"; then echo "the release binary contains the synthetic id"; exit 1; fi
+          if command -v sha256sum >/dev/null; then H=$(sha256sum "$BIN" | cut -d' ' -f1); else H=$(shasum -a 256 "$BIN" | cut -d' ' -f1); fi
+          echo "MCP_RELEASE commit=$GITHUB_SHA target=$TARGET rustc=$(rustc -V | cut -d' ' -f2) profile=release features=none locked=true sha256=$H bytes=$(wc -c < "$BIN" | tr -d ' ')"
+
+      - name: Phase 8 MSRV 1.90 (atm-mcp and src-tauri check with the declared rust-version)
+        # Evidence first: a FAIL is reported by its MSRV_1_90 marker and does not hide later steps. ci.yml runs the same check strictly.
+        continue-on-error: true
+        run: |
+          rustup toolchain install 1.90.0 --profile minimal --target "$TARGET"
+          (cd atm-mcp && cargo +1.90.0 check --locked --target "$TARGET" --all-targets) && A=PASS || A=FAIL
+          (cd src-tauri && cargo +1.90.0 check --locked --target "$TARGET" --all-targets) && D=PASS || D=FAIL
+          echo "MSRV_1_90 atm-mcp=$A src-tauri=$D"
+          [ "$A" = PASS ] && [ "$D" = PASS ]
+
+      - name: Phase 7 MSIX prototype (hosted Windows runner only; throw-away self-signed package; never published)
+        # Answers only what the documents do not: does an MCP host's stdio pipe reach the packaged server through its execution alias,
+        # and which evidence folder does the packaged server read. A FAIL is reported by its marker and does not hide other evidence.
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Native { param([string]$Exe, [string[]]$Arguments) & $Exe @Arguments; if ($LASTEXITCODE -ne 0) { throw "native step failed: $LASTEXITCODE" } }
+          Invoke-Native cargo @('build', '--locked', '--release', '--target', $env:TARGET, '--manifest-path', 'atm-mcp/Cargo.toml')
+          $makeappx = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\makeappx.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $makeappx) { Write-Output 'MSIX_PROTOTYPE result=NOT_RUN reason=MAKEAPPX_NOT_ON_IMAGE'; exit 1 }
+          $signtool = Join-Path $makeappx.DirectoryName 'signtool.exe'
+          $work = Join-Path $env:RUNNER_TEMP 'msix'
+          $pkg = Join-Path $work 'pkg'
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "atm-mcp/target/$env:TARGET/release/atm-mcp.exe" $pkg
+          Copy-Item '.github/msix-prototype/AppxManifest.xml' $pkg
+          Invoke-Native python @('-I', '.github/msix-prototype/probe.py', $pkg)
+          $msix = Join-Path $work 'atm-mcp-proto.msix'
+          Invoke-Native $makeappx.FullName @('pack', '/d', $pkg, '/p', $msix, '/o')
+          $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=ATM MCP Prototype' -KeyUsage DigitalSignature -FriendlyName 'ATM MCP prototype (CI only)' -CertStoreLocation 'Cert:\CurrentUser\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+          $plain = [guid]::NewGuid().ToString('N')
+          $pfx = Join-Path $work 'proto.pfx'
+          Export-PfxCertificate -Cert $cert -FilePath $pfx -Password (ConvertTo-SecureString $plain -AsPlainText -Force) | Out-Null
+          Invoke-Native $signtool @('sign', '/fd', 'SHA256', '/f', $pfx, '/p', $plain, $msix)
+          $cer = Join-Path $work 'proto.cer'
+          Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+          Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
+          Add-AppxPackage -Path $msix
+          Write-Output "MSIX_PROTOTYPE installed=$([bool](Get-AppxPackage -Name 'ATM.McpPrototype'))"
+          python -I .github/msix-prototype/probe.py --probe
+          $probe = $LASTEXITCODE
+          Get-AppxPackage -Name 'ATM.McpPrototype' | Remove-AppxPackage
+          Remove-Item -Force $pfx
+          exit $probe
 
       - name: Existing Python contract checks
         run: |

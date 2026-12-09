@@ -92,6 +92,36 @@ jobs:
           cargo clippy --target ${{ matrix.target }} --all-targets -- -D warnings
           cargo test --target ${{ matrix.target }}
 
+      # Remediation Phase 8 (RT-11): the standalone MCP server `atm-mcp/` in THIS job (the ECE policy atm-ci-two-runner-v1 allows no
+      # extra job). Same commands as the review-branch workflow `.github/workflows/mcp-mvp-review.yml`, where they ran first.
+      - name: MCP server (atm-mcp) format, strict lint, full tests and synthetic-e2e feature regressions
+        working-directory: atm-mcp
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --target ${{ matrix.target }} --all-targets -- -D warnings
+          cargo test --locked --target ${{ matrix.target }} 2>&1 | tee "$RUNNER_TEMP/mcp-tests.log"
+          test "${PIPESTATUS[0]}" -eq 0
+          tr -d '\r' < "$RUNNER_TEMP/mcp-tests.log" | grep -E '^test result:' | awk '{p+=$4; f+=$6; i+=$8; n+=1} END {printf "MCP_SUITE_TOTAL binaries=%d passed=%d failed=%d ignored=%d\n", n, p, f, i}'
+          tr -d '\r' < "$RUNNER_TEMP/mcp-tests.log" | grep -E ' \.\.\. ignored' || echo "no ignored atm-mcp test"
+          cargo clippy --locked --target ${{ matrix.target }} --all-targets --features synthetic-e2e -- -D warnings
+          cargo test --locked --target ${{ matrix.target }} --features synthetic-e2e --test e2e_chain
+
+      - name: MCP server release binary (unsigned; identified by SHA-256; not uploaded)
+        working-directory: atm-mcp
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }}
+          BIN="target/${{ matrix.target }}/release/atm-mcp"; [ "$RUNNER_OS" = "Windows" ] && BIN="$BIN.exe"
+          if grep -a -q 'synthetic-hello' "$BIN"; then echo "the release binary contains the synthetic id"; exit 1; fi
+          if command -v sha256sum >/dev/null; then H=$(sha256sum "$BIN" | cut -d' ' -f1); else H=$(shasum -a 256 "$BIN" | cut -d' ' -f1); fi
+          echo "MCP_RELEASE commit=$GITHUB_SHA target=${{ matrix.target }} rustc=$(rustc -V | cut -d' ' -f2) profile=release features=none locked=true sha256=$H bytes=$(wc -c < "$BIN" | tr -d ' ')"
+
+      - name: MSRV 1.90 (atm-mcp and src-tauri check with the declared rust-version)
+        run: |
+          rustup toolchain install 1.90.0 --profile minimal --target ${{ matrix.target }}
+          (cd atm-mcp && cargo +1.90.0 check --locked --target ${{ matrix.target }} --all-targets)
+          (cd src-tauri && cargo +1.90.0 check --locked --target ${{ matrix.target }} --all-targets)
+          echo "MSRV_1_90 atm-mcp=PASS src-tauri=PASS"
+
       # CONFIG-02C (Issue #40): machine-visible evidence per case and per operating system. Every Rust and vitest case prints one
       # `CONFIG02C_RESULT|<id>|<os>|<status>|<reason>` line; tools/config02c_results_check.py fails this step when an id has no line (NOT RUN),
       # has FAIL/BLOCKED, or is SKIPPED for a reason the manifest does not allow. A skipped case is listed as SKIPPED and is never counted as a pass.
