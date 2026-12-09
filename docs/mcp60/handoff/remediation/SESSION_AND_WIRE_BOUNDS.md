@@ -2,10 +2,10 @@
 
 ## Session bounds (RT-04, `atm-mcp/src/guard.rs`, `Limits::DEFAULT`)
 
-Tests in `atm-mcp/src/guard.rs` (unit) and `tests/process.rs` (built process), green on both runners:
+Unit tests in `atm-mcp/src/guard.rs`, green on both runners:
 `rt04_admission_waits_for_a_free_slot`, `rt04_a_request_with_an_active_id_is_dropped`, `rt04_an_unanswered_slot_expires`,
 `rt04_a_stdout_that_is_not_read_ends_the_session_in_bounded_time`, `rt04_a_rejection_reply_to_a_stuck_stdout_ends_the_session`.
-The proposal status tool is in the same session (the bounds are per session, not per tool) and in the P2-01 process cases.
+The bounds apply per session, to every tool, the proposal status tool included. The built-process tests (`tests/process.rs`) cover the proposal status tool in the P2-01 wire cases, not the RT-04 cases.
 
 ## Derived wire bounds (RT-05, `tests/wire_bounds.rs`; longest ids a 16 KiB frame can carry)
 

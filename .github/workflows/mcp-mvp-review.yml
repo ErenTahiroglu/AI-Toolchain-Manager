@@ -242,13 +242,22 @@ jobs:
           Invoke-Native $signtool @('sign', '/fd', 'SHA256', '/f', $pfx, '/p', $plain, $msix)
           $cer = Join-Path $work 'proto.cer'
           Export-Certificate -Cert $cert -FilePath $cer | Out-Null
-          Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
-          Add-AppxPackage -Path $msix
-          Write-Output "MSIX_PROTOTYPE installed=$([bool](Get-AppxPackage -Name 'ATM.McpPrototype'))"
-          python -I .github/msix-prototype/probe.py --probe
-          $probe = $LASTEXITCODE
-          Get-AppxPackage -Name 'ATM.McpPrototype' | Remove-AppxPackage
-          Remove-Item -Force $pfx
+          $probe = 1
+          try {
+            Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
+            Add-AppxPackage -Path $msix
+            Write-Output "MSIX_PROTOTYPE installed=$([bool](Get-AppxPackage -Name 'ATM.McpPrototype'))"
+            python -I .github/msix-prototype/probe.py --probe
+            $probe = $LASTEXITCODE
+          } finally {
+            # Remove everything this step added, even after a failure: the package, both certificate entries and the key files.
+            Get-AppxPackage -Name 'ATM.McpPrototype' | Remove-AppxPackage -ErrorAction SilentlyContinue
+            Remove-Item -Force -ErrorAction SilentlyContinue "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)"
+            Remove-Item -Force -ErrorAction SilentlyContinue "Cert:\CurrentUser\My\$($cert.Thumbprint)"
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfx, $cer
+            $left = [bool](Get-AppxPackage -Name 'ATM.McpPrototype') -or (Test-Path "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)") -or (Test-Path "Cert:\CurrentUser\My\$($cert.Thumbprint)") -or (Test-Path $pfx)
+            Write-Output "MSIX_PROTOTYPE cleanup_complete=$(-not $left)"
+          }
           exit $probe
 
       - name: Existing Python contract checks

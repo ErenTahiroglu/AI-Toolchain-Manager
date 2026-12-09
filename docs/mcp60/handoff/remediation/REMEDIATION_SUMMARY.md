@@ -4,8 +4,9 @@
 
 - Branch: `review/mcp60-s1-windows-v3`.
 - Code candidate: `82affafeae82495a87251c7f6d4a87c18dc180d5`; CI run 48197285155 green on Windows x64 and macOS arm64.
-- The handoff commit directly on top of `82affaf` changes only `docs/mcp60/handoff/remediation/`. Check with
-  `git diff --stat 82affaf..HEAD`.
+- Two commits follow `82affaf`: the handoff documents (`docs/mcp60/handoff/remediation/` only), then the EGM handoff-review
+  corrections (documents, plus a `finally` cleanup in the review workflow's MSIX prototype step). No product source changes. Check with
+  `git diff --stat 82affaf..HEAD`. The CI run for branch HEAD is recorded in `CI_EVIDENCE.md` only after it ends (local ledger).
 - Base: `863463447a0c` (Red Team verdict ATM_MCP_MVP_INDEPENDENT_CHANGES_REQUIRED).
 - Author classification: `ATM_MCP_REMEDIATION_COMPLETE_WITH_EXPLICIT_DELIVERY_BLOCKERS` (not an independent verdict).
 

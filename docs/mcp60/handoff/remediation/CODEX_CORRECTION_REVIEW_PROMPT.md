@@ -7,7 +7,8 @@ do not push, and do not run real installation, removal or the jq pilot.
 ## Target
 
 - Repository: ErenTahiroglu/AI-Toolchain-Manager (id 1413039335), branch `review/mcp60-s1-windows-v3`.
-- Candidate HEAD: the SHA in `REMEDIATION_SUMMARY.md` section 1 (same folder).
+- Code candidate: the SHA in `REMEDIATION_SUMMARY.md` section 1 (same folder). Branch HEAD adds only handoff documents and the MSIX
+  step cleanup; check with `git diff --stat <code candidate>..HEAD`.
 - Your earlier verdict: `ATM_MCP_MVP_INDEPENDENT_CHANGES_REQUIRED` on `863463447a0c` (findings RT-01..RT-13).
 - Review the WHOLE range `863463447a0c..HEAD`: `git log --oneline 863463447a0c..HEAD`, `git diff --stat 863463447a0c..HEAD`.
 - Author CI: `.github/workflows/mcp-mvp-review.yml`; runs listed in `CI_EVIDENCE.md`. Read the job logs yourself.

@@ -13,7 +13,7 @@ preflight (`PREFLIGHT_OK`).
 | 3–4 RT-02/04/05 `79efc1d` | 48147420904 | failed (E0700 in guard.rs), fixed by `77571e5` |
 | 3–4 `77571e5` | 48149154309 | green, both OS |
 | 5 RT-07 `6d1fafa` | 48154051230 | failed (protocol test still 6 tools; source scan matched `File::`), fixed by `ac60010` |
-| `2c96a5d` | 48195457183 | failed (two source pins found by the EGM review), fixed by `e583f8c`; cancelled before its end |
+| `2c96a5d` | 48195457183 | macOS failed (two source pins also found by the EGM review), fixed by `e583f8c`; Windows job cancelled |
 | **Candidate code `82affaf`** | **48197285155** | **green, both OS** |
 
 ## Candidate run 48197285155 (`82affafeae82495a87251c7f6d4a87c18dc180d5`)
@@ -23,13 +23,13 @@ preflight (`PREFLIGHT_OK`).
 | `MCP_SUITE_TOTAL` | 16 binaries, 151 passed, 0 failed, 2 ignored | 16 binaries, 152 passed, 0 failed, 2 ignored |
 | `DESKTOP_SUITE_TOTAL` | 3 binaries, 1102 passed, 0 failed, 4 ignored | 3 binaries, 1110 passed, 0 failed, 4 ignored |
 | `ADVISORY_CHECK_OK` (cargo-audit 0.23.0 both Rust locks; npm audit) | yes | yes |
-| `MSRV_1_90` | atm-mcp=PASS src-tauri=PASS | atm-mcp=PASS src-tauri=PASS |
+| `MSRV_1_90` (step is `continue-on-error`: the marker is the result) | atm-mcp=PASS src-tauri=PASS | atm-mcp=PASS src-tauri=PASS |
 | `MCP_RELEASE` (rustc 1.100.1, release, no features, locked) | sha256 `8177c7e51eb6bd3893fe74587b16d09ede3083ff70b281a6539dfe2b6e43d352`, 1,434,624 bytes | sha256 `40e9ad60acbc0cbfb42d47b620f1349729e1818889da5c5f563ffd778e839928`, 1,430,128 bytes |
 | `RT07_RELEASE_BINARY_WITHOUT_SYNTHETIC_ID` | yes | yes |
 | `E2E_EXPORT` | `Created` | `Created` |
 | `E2E_MCP` | `DESKTOP_REPORTED`, `REPORTED_PASS` | same |
-| `E2E_CHAIN_STATUS` | `DESKTOP_REPORTED COMPLETED planMatches=true operationMatches=true mismatchReason=STATUS_PROPOSAL_MISMATCH` | same |
-| `MSIX_PROTOTYPE` | `result=PASS` (section below) | not applicable |
+| `E2E_CHAIN_STATUS` | `statusState=DESKTOP_REPORTED outcome=COMPLETED planMatches=true operationMatches=true mismatchReason=STATUS_PROPOSAL_MISMATCH` (`mismatchReason` comes from a second, deliberate call with a wrong selector; it is the expected refusal) | same |
+| `MSIX_PROTOTYPE` (step is `continue-on-error`: the marker is the result) | `result=PASS` (`DELIVERY_DECISION.md`) | not applicable |
 | `PROTECTED_BY_OS` | `rt02_an_ancestor_replaced_after_the_walk_cannot_redirect_the_read` (Windows refused the rename; the case could not be staged) | – |
 
 Ignored tests (explicit, by name): MCP `e2e_v2_reports_the_desktop_export` (run by its own step) and the T25 placeholder; desktop

@@ -1,7 +1,7 @@
 # Dependency security report (RT-06 remediation)
 
 Author document. It records an advisory triage, not a complete dependency audit. The review CI repeats the advisory check at the
-final candidate (see `TEST_AND_CI_EVIDENCE.md` in this folder).
+final candidate (see `CI_EVIDENCE.md` in this folder).
 
 ## 1. Sources
 
