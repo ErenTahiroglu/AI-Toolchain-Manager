@@ -922,14 +922,9 @@ pub fn dispatch(name: &str, args: &Map<String, Value>) -> Option<Result<(Value, 
         T_CHECKPOINT => (checkpoint(args), CAP_CHECKPOINT),
         T_PROPOSAL => (proposal(args), CAP_PROPOSAL),
         T_CHECKPOINT_V2 => (checkpoint_v2(args, snapshot_reader::read_snapshot, snapshot_reader::now_unix()), CAP_CHECKPOINT_V2),
-        T_PROPOSAL_STATUS => (
-            proposal_status(
-                args,
-                || snapshot_reader::read_evidence(snapshot_reader::EvidenceFile::ProposalStatus),
-                snapshot_reader::now_unix(),
-            ),
-            CAP_PROPOSAL_STATUS,
-        ),
+        T_PROPOSAL_STATUS => {
+            (proposal_status(args, snapshot_reader::read_proposal_status, snapshot_reader::now_unix()), CAP_PROPOSAL_STATUS)
+        }
         _ => return None,
     };
     Some(result.and_then(|v| {

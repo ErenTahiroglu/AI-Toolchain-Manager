@@ -115,6 +115,11 @@ pub fn read_snapshot() -> Result<Vec<u8>, ReadFailure> {
     read_evidence(EvidenceFile::CheckpointSnapshot)
 }
 
+/// RT-07: the production read of the proposal status record (keeps the file selector inside this, the only file-API module).
+pub fn read_proposal_status() -> Result<Vec<u8>, ReadFailure> {
+    read_evidence(EvidenceFile::ProposalStatus)
+}
+
 /// RT-07: the production read of one of the closed evidence files.
 pub fn read_evidence(which: EvidenceFile) -> Result<Vec<u8>, ReadFailure> {
     let base = os::base().ok_or(ReadFailure::LocationUnavailable)?;
