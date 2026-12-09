@@ -149,9 +149,10 @@ fn rt07_the_status_write_exists_in_test_builds_only() {
         }
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("Target { anchor"), "{file} builds a status target");
+        // mcp_snapshot.rs is the writer itself: it defines the slot and the file selector
         if file != "mcp_snapshot.rs" {
             assert!(!text.contains("Slot::CreateOnly"), "{file} names the create-only slot");
+            assert!(!text.contains("EvidenceFile::ProposalStatus"), "{file} names the status file");
         }
-        assert!(!text.contains("EvidenceFile::ProposalStatus"), "{file} names the status file");
     }
 }

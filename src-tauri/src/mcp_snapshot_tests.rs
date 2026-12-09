@@ -1087,6 +1087,8 @@ fn only_the_explicit_export_module_reaches_the_snapshot_module() {
         "mcp_export_tests.rs",
         "mcp_status.rs",
         "mcp_status_tests.rs",
+        // RT-07 test-only: the status target, the E2E chain step and the fixed names
+        "install_flow_tests.rs",
     ];
     for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
         let path = entry.unwrap().path();

@@ -380,3 +380,26 @@ fn rt02_a_drive_root_that_is_not_a_fixed_local_drive_is_unavailable() {
     assert_eq!(read_under(Path::new(r"Q:\atm-no-such-drive\base")), Err(ReadFailure::LocationUnavailable));
     assert_eq!(read_under(Path::new(r"\\?\UNC\server\share\base")), Err(ReadFailure::LocationUnavailable));
 }
+
+/// RT-07 (review MINOR 5): the second fixed file goes through the SAME confined reader. Each file is read only under its own name.
+#[test]
+fn rt07_the_status_file_is_read_by_the_same_reader_and_only_under_its_own_name() {
+    use atm_mcp::snapshot_reader::{read_file_under, EvidenceFile, STATUS_FILE};
+    let read = |b: &Base| read_file_under(&b.0, EvidenceFile::ProposalStatus, &mut |_| {});
+    let b = Base::new();
+    assert_eq!(read(&b), Err(ReadFailure::Missing), "no app folder");
+    b.with_file(GOOD);
+    assert_eq!(read(&b), Err(ReadFailure::Missing), "the snapshot is not the status file");
+    let status = b.folder().join(STATUS_FILE);
+    std::fs::write(&status, b"{\"status\":1}").unwrap();
+    assert_eq!(read(&b).as_deref(), Ok(&b"{\"status\":1}"[..]));
+    assert_eq!(b.read().as_deref(), Ok(GOOD), "the snapshot read still gives the snapshot");
+    std::fs::write(&status, b"").unwrap();
+    assert_eq!(read(&b), Err(ReadFailure::Empty));
+    std::fs::write(&status, b"{}").unwrap();
+    if std::fs::hard_link(&status, b.0.join("status-second-name")).is_err() {
+        println!("NOT_RUN rt07_status_hard_link (hard link not possible here)");
+        return;
+    }
+    assert_eq!(read(&b), Err(ReadFailure::HardLinked));
+}

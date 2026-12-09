@@ -396,7 +396,16 @@ fn e2e_export_writes_the_snapshot_for_the_mcp_reader() {
     let s = ExportService::new(Some(anchor));
     let id = s.recorder().record(request(), passed(), now);
     let p = s.prepare(&shown(&id), now).unwrap();
-    let r = write_prepared(s.anchor(), &p).expect("export into the runner's local application folder");
+    // review MINOR 3: the real serializer output, written CREATE-ONLY (an entry that appears after the check is refused, never replaced)
+    let dir = Dir::open_anchor(s.anchor().unwrap()).expect("the runner's application folder");
+    let written = crate::mcp_snapshot::write_file(
+        &dir,
+        crate::mcp_snapshot::EvidenceFile::CheckpointSnapshot,
+        crate::mcp_snapshot::Slot::CreateOnly,
+        &p.bytes,
+    )
+    .expect("export into the runner's local application folder");
+    let r = result_of(written, p.recorded_at_unix).unwrap();
     assert_eq!(r.outcome, ExportOutcome::Created, "the step creates the snapshot; it never replaces one");
     println!(
         "E2E_EXPORT outcome={:?} recordedAt={} commit={COMMIT} run={RUN_ID} attempt=1 bytes={}",
