@@ -377,15 +377,26 @@ fn checkpoint_success_schema() -> Value {
     )
 }
 
-fn code_schema() -> Value {
-    json!({"type": "string", "pattern": PAT_CODE, "maxLength": 64})
+/// RT-10: the closed value set of one C0 enum, as a schema `enum`.
+fn values<T: serde::Serialize>(all: &[T]) -> Vec<Value> {
+    all.iter().filter_map(|v| serde_json::to_value(v).ok()).collect()
 }
 
-fn code_list_schema(max: usize) -> Value {
-    json!({"type": "array", "maxItems": max, "uniqueItems": true, "items": code_schema()})
+fn closed_list(all: Vec<Value>, max: usize) -> Value {
+    json!({"type": "array", "maxItems": max, "uniqueItems": true, "items": {"enum": all}})
 }
 
+fn nullable(mut all: Vec<Value>) -> Value {
+    all.push(Value::Null);
+    json!({"enum": all})
+}
+
+/// RT-10: every value is one of the closed C0 values. The relations INSIDE a report (outcome, error, provider failure, blocking
+/// classes) are enforced at run time by C0 only (`snapshot.rs::is_consistent`); encoding them here would multiply the schema.
 fn report_schema() -> Value {
+    use crate::snapshot::{
+        Authorization, Availability, Blocking, Ci, ErrorClass, Freshness, Limitation, Outcome, ProviderFailureKind, Review,
+    };
     let provenance = closed(
         &["eceRevision", "policyId", "policyFileSha256", "repository", "repositoryId", "workflowPath", "commitSha", "runId", "runAttempt"],
         json!({"eceRevision": {"const": ECE_REVISION}, "policyId": {"const": POLICY_ID}, "policyFileSha256": {"const": POLICY_FILE_SHA256},
@@ -393,7 +404,6 @@ fn report_schema() -> Value {
             "commitSha": {"type": "string", "pattern": PAT_COMMIT},
             "runId": {"type": "integer", "minimum": 1, "maximum": MAX_SAFE_RUN_ID}, "runAttempt": {"type": "integer", "minimum": 1, "maximum": MAX_RUN_ATTEMPT}}),
     );
-    let nullable_code = json!({"type": ["string", "null"], "pattern": PAT_CODE, "maxLength": 64});
     closed(
         &[
             "schemaVersion",
@@ -409,10 +419,13 @@ fn report_schema() -> Value {
             "error",
             "providerFailure",
         ],
-        json!({"schemaVersion": {"const": crate::snapshot::REPORT_SCHEMA_VERSION}, "provenance": provenance, "outcome": code_schema(), "ci": code_schema(),
-            "availability": code_schema(), "review": code_schema(), "authorization": code_schema(), "freshness": code_schema(),
-            "limitations": code_list_schema(crate::snapshot::MAX_LIMITATIONS), "blocking": code_list_schema(crate::snapshot::MAX_BLOCKING),
-            "error": nullable_code, "providerFailure": nullable_code}),
+        json!({"schemaVersion": {"const": crate::snapshot::REPORT_SCHEMA_VERSION}, "provenance": provenance,
+            "outcome": {"enum": values(&Outcome::ALL)}, "ci": {"enum": values(&Ci::ALL)}, "availability": {"enum": values(&Availability::ALL)},
+            "review": {"enum": values(&Review::ALL)}, "authorization": {"enum": values(&Authorization::ALL)},
+            "freshness": {"enum": values(&Freshness::ALL)},
+            "limitations": closed_list(values(&Limitation::ALL), crate::snapshot::MAX_LIMITATIONS),
+            "blocking": closed_list(values(&Blocking::ALL), crate::snapshot::MAX_BLOCKING),
+            "error": nullable(values(&ErrorClass::ALL)), "providerFailure": nullable(values(&ProviderFailureKind::ALL))}),
     )
 }
 
@@ -451,20 +464,24 @@ fn checkpoint_v2_success_schema() -> Value {
             "ageSeconds": {"type": "integer", "minimum": 0, "maximum": crate::snapshot::MAX_AGE_SECONDS},
             "machineCiSummary": {"enum": ["REPORTED_PASS", "NOT_REPORTED_PASS"]}, "report": report_schema()}),
     );
-    let mut reasons: Vec<Value> = V2_REASONS.iter().map(|r| json!(r)).collect();
-    reasons.push(Value::Null);
-    let layers = closed(
-        &["sourceDeclaration", "machineObservation", "humanDecision"],
-        json!({"sourceDeclaration": {"const": "PRESENT"}, "machineObservation": {"enum": ["NOT_OBSERVED", crate::snapshot::SOURCE_LABEL]},
-            "humanDecision": {"const": "NOT_RECORDED"}}),
-    );
-    closed(
-        &["schema", "binding", "snapshotStatus", "reason", "observation", "limitations", "humanPath", "layers"],
-        json!({"schema": {"const": "atm.mcp.checkpoint_summary.v2"}, "binding": binding_schema(),
-            "snapshotStatus": {"enum": ["DESKTOP_REPORTED", "NOT_ASSESSED"]}, "reason": {"enum": reasons},
-            "observation": {"oneOf": [{"type": "null"}, observation]},
-            "limitations": {"const": V2_LIMITATIONS}, "humanPath": {"const": V2_HUMAN_PATH}, "layers": layers}),
-    )
+    // RT-10: the status decides which fields are null. Reported: no reason, an observation, the unattested label. Not assessed: one
+    // closed reason, no observation, NOT_OBSERVED. Two closed alternatives; exactly one matches through `snapshotStatus`.
+    let variant = |status: &str, reason: Value, observation: Value, machine: &str| {
+        let layers = closed(
+            &["sourceDeclaration", "machineObservation", "humanDecision"],
+            json!({"sourceDeclaration": {"const": "PRESENT"}, "machineObservation": {"const": machine},
+                "humanDecision": {"const": "NOT_RECORDED"}}),
+        );
+        closed(
+            &["schema", "binding", "snapshotStatus", "reason", "observation", "limitations", "humanPath", "layers"],
+            json!({"schema": {"const": "atm.mcp.checkpoint_summary.v2"}, "binding": binding_schema(),
+                "snapshotStatus": {"const": status}, "reason": reason, "observation": observation,
+                "limitations": {"const": V2_LIMITATIONS}, "humanPath": {"const": V2_HUMAN_PATH}, "layers": layers}),
+        )
+    };
+    let reported = variant("DESKTOP_REPORTED", json!({"type": "null"}), observation, crate::snapshot::SOURCE_LABEL);
+    let not_assessed = variant("NOT_ASSESSED", json!({"enum": V2_REASONS}), json!({"type": "null"}), "NOT_OBSERVED");
+    json!({"type": "object", "oneOf": [reported, not_assessed]})
 }
 
 /// (name, description, input schema, output schema). The input schemas are unchanged from S1 V2.
@@ -510,7 +527,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             T_CHECKPOINT_V2,
-            "Report the CI checkpoint result that a person exported from the ATM desktop app within the last hour, for exactly this commit, run and attempt. Read-only and offline: it reads one fixed local file and never contacts GitHub. The result is an UNATTESTED desktop report (same-user writable), never a review, an acceptance or an authorization; otherwise NOT_ASSESSED with a closed reason.",
+            "Report the CI checkpoint record in the fixed ATM desktop export file when it is for exactly this commit, run and attempt and at most one hour old. Read-only and offline: it reads one fixed local file and never contacts GitHub. Any program of the same user can write that file, so the result is an UNATTESTED desktop report, never a review, an acceptance or an authorization. Only machineCiSummary REPORTED_PASS is a reported pass; report.ci alone is one dimension. The record can describe a historical run, and a later assessment does not withdraw it. Otherwise NOT_ASSESSED with a closed reason.",
             checkpoint_input(),
             one_of(checkpoint_v2_success_schema()),
         ),

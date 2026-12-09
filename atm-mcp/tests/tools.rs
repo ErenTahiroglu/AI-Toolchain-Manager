@@ -835,6 +835,18 @@ fn output_schema_rejects_representative_wrong_shapes() {
     variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["limitations"] = json!(["NOT_HUMAN_AUTHORIZATION"]));
     variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["layers"]["humanDecision"] = json!("RECORDED"));
     variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["reason"] = json!("STATUS_OK"));
+    // RT-10: the v2 status decides which fields are null, and every report value is closed
+    let v2 = v2_outputs();
+    let v2_reported = v2.iter().find(|v| v["snapshotStatus"] == "DESKTOP_REPORTED").expect("a reported v2 answer").clone();
+    let v2_refused = v2.iter().find(|v| v["snapshotStatus"] == "NOT_ASSESSED").expect("a refused v2 answer").clone();
+    variant(tools::T_CHECKPOINT_V2, &v2_reported, &|v| v["reason"] = json!("SNAPSHOT_STALE"));
+    variant(tools::T_CHECKPOINT_V2, &v2_reported, &|v| v["layers"]["machineObservation"] = json!("NOT_OBSERVED"));
+    variant(tools::T_CHECKPOINT_V2, &v2_reported, &|v| v["observation"]["report"]["outcome"] = json!("SOMETHING_ELSE"));
+    variant(tools::T_CHECKPOINT_V2, &v2_reported, &|v| v["observation"]["report"]["blocking"] = json!(["NEW_CLASS"]));
+    variant(tools::T_CHECKPOINT_V2, &v2_reported, &|v| v["observation"]["report"]["error"] = json!("NEW_ERROR"));
+    variant(tools::T_CHECKPOINT_V2, &v2_refused, &|v| v["observation"] = v2_reported["observation"].clone());
+    variant(tools::T_CHECKPOINT_V2, &v2_refused, &|v| v["layers"]["machineObservation"] = json!(atm_mcp::snapshot::SOURCE_LABEL));
+    variant(tools::T_CHECKPOINT_V2, &v2_refused, &|v| v["reason"] = Value::Null);
     // error shapes: unknown code, unknown field name, extra key, wrong schema constant
     let err = tools::error_value(ToolError { code: "ATM_INPUT_INVALID", field: Some("query") });
     variant(tools::T_SEARCH, &err, &|v| v["error"]["code"] = json!("ATM_OK"));
@@ -887,7 +899,19 @@ fn output_schemas_are_closed_object_schemas_with_a_success_and_an_error_alternat
         let schema = output_schema(name);
         assert_closed(&schema, name, true);
         let alts = schema["oneOf"].as_array().unwrap();
-        let tags: Vec<&str> = alts.iter().map(|a| a["properties"]["schema"]["const"].as_str().unwrap()).collect();
+        // RT-10: a success alternative may itself be a pair of closed objects (v2: reported / not assessed) with one schema constant
+        let tag = |a: &Value| -> String {
+            match a.get("oneOf").and_then(Value::as_array) {
+                Some(inner) => {
+                    let t: Vec<&str> = inner.iter().map(|i| i["properties"]["schema"]["const"].as_str().unwrap()).collect();
+                    assert!(t.windows(2).all(|w| w[0] == w[1]), "{name}: nested alternatives share one schema constant");
+                    t[0].to_string()
+                }
+                None => a["properties"]["schema"]["const"].as_str().unwrap().to_string(),
+            }
+        };
+        let owned: Vec<String> = alts.iter().map(tag).collect();
+        let tags: Vec<&str> = owned.iter().map(String::as_str).collect();
         assert_eq!(tags.len(), 2);
         assert_ne!(tags[0], tags[1], "the alternatives must differ by their schema constant so exactly one matches");
         assert_eq!(tags[1], "atm.mcp.error.v1");

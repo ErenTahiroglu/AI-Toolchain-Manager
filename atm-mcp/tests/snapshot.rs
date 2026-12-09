@@ -1083,3 +1083,73 @@ fn v2_dispatch_on_this_machine_is_closed() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+/// RT-10: the advertised v2 schema uses `ALL` of each C0 enum. An exhaustive `match` lists the variants, so a new variant breaks
+/// compilation here until it is listed; the list must then equal `ALL` exactly (same values, same order, no duplicates).
+#[test]
+fn rt10_every_closed_value_list_names_each_variant_once() {
+    use atm_mcp::snapshot::{
+        Authorization, Availability, Blocking, Ci, ErrorClass, Freshness, Limitation, Outcome, ProviderFailureKind, Review,
+    };
+    macro_rules! check {
+        ($ty:ident: $($v:ident),+) => {{
+            fn exhaustive(x: $ty) {
+                match x {
+                    $($ty::$v => {}),+
+                }
+            }
+            let _ = exhaustive;
+            assert_eq!($ty::ALL.as_slice(), [$($ty::$v),+].as_slice(), stringify!($ty));
+        }};
+    }
+    check!(Outcome: AssessedLimitations, AssessedFail, InsufficientEvidence, NotAssessed);
+    check!(Ci: VerifiedPass, Failed, IncompleteSkipped, AttemptMismatch, UnverifiedRun, NotEvaluated);
+    check!(Availability: NotProvided, Available, PartiallyAvailable, Expired, Unreachable, NotEvaluated);
+    check!(Review: Unreviewed, NotEvaluated);
+    check!(Authorization: AuthorizationPending);
+    check!(Freshness: HistoricalBaseline, NotEvaluated);
+    check!(
+        Limitation: NoIndependentReview,
+        NoHumanAuthorization,
+        NotCurrentHeadAttestation,
+        StandaloneRunAssessment,
+        CommitSignatureNotVerified,
+        HostedRunnersOnly
+    );
+    check!(
+        Blocking: RepositoryIdentityMismatch,
+        CommitNotVerified,
+        WorkflowMismatch,
+        RunAttemptMismatch,
+        RequiredJobsFailedOrMissing,
+        RequiredJobsSkippedOrCancelled,
+        RunOrJobsNotCompleted,
+        ArtifactExpired,
+        UnexpectedJobSet,
+        Unclassified
+    );
+    check!(
+        ErrorClass: PolicyIntegrity,
+        SchemaUnavailable,
+        OutputSchemaViolation,
+        EvaluatorFailure,
+        ProviderFailure,
+        UnsupportedSchemaVersion,
+        MalformedAssessment,
+        BindingMismatch,
+        AttemptNotLatest,
+        ProviderIdentityInconsistent,
+        ClientInitFailure
+    );
+    check!(
+        ProviderFailureKind: RateLimited,
+        NetworkUnavailable,
+        Timeout,
+        Forbidden,
+        NotFound,
+        HttpError,
+        InvalidResponse,
+        ResponseTooLarge,
+        IncompleteResponse
+    );
+}

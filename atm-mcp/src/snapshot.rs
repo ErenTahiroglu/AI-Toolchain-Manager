@@ -169,6 +169,68 @@ pub enum ProviderFailureKind {
     IncompleteResponse,
 }
 
+/// RT-10: every value of each closed enum, in declaration order, for the advertised v2 output schema (`tools.rs`). `tests/snapshot.rs`
+/// proves with an exhaustive `match` that each list names every variant once.
+macro_rules! all_values {
+    ($($ty:ident: [$($v:ident),+]),+ $(,)?) => {
+        $(impl $ty {
+            pub const ALL: [$ty; [$(stringify!($v)),+].len()] = [$($ty::$v),+];
+        })+
+    };
+}
+all_values!(
+    Outcome: [AssessedLimitations, AssessedFail, InsufficientEvidence, NotAssessed],
+    Ci: [VerifiedPass, Failed, IncompleteSkipped, AttemptMismatch, UnverifiedRun, NotEvaluated],
+    Availability: [NotProvided, Available, PartiallyAvailable, Expired, Unreachable, NotEvaluated],
+    Review: [Unreviewed, NotEvaluated],
+    Authorization: [AuthorizationPending],
+    Freshness: [HistoricalBaseline, NotEvaluated],
+    Limitation: [
+        NoIndependentReview,
+        NoHumanAuthorization,
+        NotCurrentHeadAttestation,
+        StandaloneRunAssessment,
+        CommitSignatureNotVerified,
+        HostedRunnersOnly
+    ],
+    Blocking: [
+        RepositoryIdentityMismatch,
+        CommitNotVerified,
+        WorkflowMismatch,
+        RunAttemptMismatch,
+        RequiredJobsFailedOrMissing,
+        RequiredJobsSkippedOrCancelled,
+        RunOrJobsNotCompleted,
+        ArtifactExpired,
+        UnexpectedJobSet,
+        Unclassified
+    ],
+    ErrorClass: [
+        PolicyIntegrity,
+        SchemaUnavailable,
+        OutputSchemaViolation,
+        EvaluatorFailure,
+        ProviderFailure,
+        UnsupportedSchemaVersion,
+        MalformedAssessment,
+        BindingMismatch,
+        AttemptNotLatest,
+        ProviderIdentityInconsistent,
+        ClientInitFailure
+    ],
+    ProviderFailureKind: [
+        RateLimited,
+        NetworkUnavailable,
+        Timeout,
+        Forbidden,
+        NotFound,
+        HttpError,
+        InvalidResponse,
+        ResponseTooLarge,
+        IncompleteResponse
+    ],
+);
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The input: one closed object. Unknown keys are refused by serde; missing keys are refused by the exact key-set check below.
 // ---------------------------------------------------------------------------------------------------------------------
