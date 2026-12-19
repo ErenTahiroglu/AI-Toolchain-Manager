@@ -749,6 +749,7 @@ mod os {
 /// CR-02: the one Windows owner rule, written as data so it can be tested without a token. The evidence folder and its files must be owned
 /// by this process's user. There is NO group exception: the desktop writer creates every folder and file with the token's user SID as its
 /// explicit owner, so an elevated token does not produce an Administrators-owned object. Any other owner is refused.
+#[cfg(any(windows, test))]
 pub(crate) fn owner_principal_accepted(owner_is_token_user: bool) -> bool {
     owner_is_token_user
 }
