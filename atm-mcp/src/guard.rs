@@ -12,7 +12,8 @@
 //!   4. sends every line through the ONE `writer::Writer` thread (same bytes as rmcp's codec: compact JSON plus `\n`).
 //!
 //! It does not implement JSON-RPC semantics. Rejections are answered with a fixed `-32600` error that carries the request id when the frame
-//! has exactly one readable `id` and that id is not active; otherwise the frame is dropped.
+//! has exactly one readable `id` and that id is neither admitted NOR parked (waiting for a slot); otherwise the frame is dropped. An id that
+//! is admitted or parked already has its one answer coming (R2-01).
 //!
 //! SESSION BOUNDS (RT-04, CR-01).
 //!   5. ADMISSION: at most `Limits::max_in_flight` requests are handed to the SDK at a time. While the limit is reached, stdin is NOT read
@@ -21,9 +22,11 @@
 //!      release: work that does not finish is bounded by the watchdog (`supervisor`), which ends the process.
 //!   6. ACTIVE IDS: a request whose id is still active is dropped without an answer, and no guard reply is sent for an active id, so every
 //!      admitted request gets exactly one answer.
-//!   7. NOTIFICATIONS: every client notification is dropped here, including `notifications/cancelled`. rmcp 3.9 needs none of them (no
-//!      initialization gate), and a forwarded cancel makes rmcp discard the answer of the cancelled request, which would leave its slot
-//!      charged for ever. DELIBERATE DEVIATION from the MCP cancellation text ("SHOULD NOT answer"): a cancelled request is still answered.
+//!   7. NOTIFICATIONS: `notifications/cancelled` is handled HERE and never forwarded (a forwarded cancel makes rmcp discard the answer, which
+//!      would leave the slot charged for ever); `initialized` is forwarded once; every other notification is dropped. Cancellation has ONE
+//!      decision point (R2-01): the writer thread, when it takes the answer, retires the id and learns in the same step whether the id was
+//!      cancelled. A cancelled answer is then NOT written (it is acknowledged as done). A parked request that is cancelled is removed
+//!      silently. A cancel that arrives after the writer took the answer is ignored: that write has started and cannot be taken back.
 //!   8. WRITES: the writer thread owns stdout. `send` completes when the line is written and flushed. A failed, partial or late write
 //!      makes the session terminal, and nothing is written after it. Queued bytes are capped by the writer's budget.
 
@@ -86,6 +89,14 @@ impl Session {
     fn release(&self, id: &RequestId) {
         self.sup.release(id);
         self.freed.notify_one();
+    }
+
+    /// The writer took the answer for `id`: retire the id, and say whether the answer may be written. False when the client cancelled
+    /// `id` before this point (R2-01): the answer is then withdrawn, nothing goes on the wire, and the id is still retired here, once.
+    fn retire_for_write(&self, id: &RequestId) -> bool {
+        let cancelled = self.sup.retire(id);
+        self.freed.notify_one();
+        !cancelled
     }
 
     /// The session is over and nothing more is written.
@@ -305,12 +316,6 @@ where
         });
         let mut guard = ReleaseGuard { session: Arc::clone(&session), id: id.clone() };
         async move {
-            // A cancelled request is retired internally: nothing goes on the wire, and the guard below frees its slot.
-            if let Some(id) = &id {
-                if session.sup.take_cancelled(id) {
-                    return Ok(());
-                }
-            }
             if session.is_dead() {
                 return Err(io_err(std::io::ErrorKind::BrokenPipe, "atm-mcp: session ended"));
             }
@@ -321,9 +326,11 @@ where
                     return Err(io_err(std::io::ErrorKind::InvalidData, "atm-mcp: answer not encodable"));
                 }
             };
-            let hook: Option<Box<dyn FnOnce() + Send>> = id.clone().map(|id| {
+            // The cancellation decision is made by the writer thread when it takes the line (`retire_for_write`): that is the last point
+            // before the first byte, so a cancel that arrives while the answer waits in the queue still withdraws it.
+            let hook: Option<Box<dyn FnOnce() -> bool + Send>> = id.clone().map(|id| {
                 let s = Arc::clone(&session);
-                Box::new(move || s.release(&id)) as Box<dyn FnOnce() + Send>
+                Box::new(move || s.retire_for_write(&id)) as Box<dyn FnOnce() -> bool + Send>
             });
             let mut ack = match session.writer.submit(line, hook) {
                 Ok(ack) => ack,
@@ -397,7 +404,8 @@ where
 
     fn reject(&mut self, frame: &[u8]) {
         if let Some(id) = readable_id(frame) {
-            if !self.session.sup.is_active(&id) {
+            let parked = self.parked.iter().any(|m| matches!(m, JsonRpcMessage::Request(r) if r.id == id));
+            if !parked && !self.session.sup.is_active(&id) {
                 self.pending
                     .push_back(TxJsonRpcMessage::<RoleServer>::error(ErrorData::invalid_request("Invalid request", None), Some(id)));
             }
@@ -1178,5 +1186,85 @@ mod tests {
             delivered.push(next);
         }
         assert_eq!(delivered, (1..=14).collect::<Vec<i64>>());
+    }
+
+    /// CONTRACT (R2-01): a guard rejection for an id that is PARKED (waiting for a slot) is suppressed. That id has its one answer coming
+    /// when it is admitted, so it must never get a second terminal message.
+    #[tokio::test]
+    async fn a_rejection_for_a_parked_id_is_suppressed() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, _sup) = transport(rd, w, short(1));
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        peer.write_all(&ping(2)).await.unwrap(); // parked: the only slot is taken
+        nothing_arrives(&mut t).await;
+        assert_eq!(t.parked.len(), 1);
+        peer.write_all(br#"{"jsonrpc":"2.0","id":2,"method":"ping","method":"ping"}"#).await.unwrap();
+        peer.write_all(b"\n").await.unwrap();
+        nothing_arrives(&mut t).await;
+        assert!(replies(&out).is_empty(), "no rejection for the parked id 2: {:?}", replies(&out));
+        t.send(answer(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(2));
+        t.send(answer(2)).await.unwrap();
+        let got = replies(&out);
+        assert_eq!(got.iter().filter(|v| v["id"] == 2).count(), 1, "one terminal message for id 2: {got:?}");
+    }
+
+    /// CONTRACT (R2-01): a cancellation that arrives AFTER the answer was queued, but BEFORE the writer starts it, suppresses the answer.
+    /// The id is retired when the writer takes the line. Staged with a blocked writer: id 1 is mid-write, id 2 waits in the queue.
+    #[tokio::test]
+    async fn cancel_while_the_answer_waits_in_the_writer_queue_suppresses_it() {
+        let open = Arc::new(AtomicBool::new(false));
+        let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
+        let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET);
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, sup) = transport(rd, w, Limits::DEFAULT);
+        peer.write_all(&ping(1)).await.unwrap();
+        peer.write_all(&ping(2)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(2));
+        let first = tokio::spawn(t.send(answer(1)));
+        let start = Instant::now();
+        while sup.is_active(&RequestId::Number(1)) && start.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let second = tokio::spawn(t.send(answer(2))); // queued behind the blocked write of id 1
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        peer.write_all(&cancel(2)).await.unwrap();
+        nothing_arrives(&mut t).await;
+        open.store(true, Ordering::SeqCst);
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let lines = bytes.lock().unwrap().iter().filter(|b| **b == b'\n').count();
+        assert_eq!(lines, 1, "only the answer to id 1 is written");
+        assert!(!sup.is_active(&RequestId::Number(2)), "the cancelled id is retired");
+    }
+
+    /// CONTRACT (R2-01): a cancellation after the write STARTED does not stop the answer (the wire write cannot be taken back).
+    #[tokio::test]
+    async fn cancel_after_the_write_started_does_not_stop_that_answer() {
+        let open = Arc::new(AtomicBool::new(false));
+        let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
+        let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET);
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, sup) = transport(rd, w, Limits::DEFAULT);
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        let send = tokio::spawn(t.send(answer(1)));
+        let start = Instant::now();
+        while sup.is_active(&RequestId::Number(1)) && start.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        peer.write_all(&cancel(1)).await.unwrap(); // late: the id is already retired
+        nothing_arrives(&mut t).await;
+        open.store(true, Ordering::SeqCst);
+        send.await.unwrap().unwrap();
+        assert_eq!(bytes.lock().unwrap().iter().filter(|b| **b == b'\n').count(), 1, "the started write completes");
+        // The late cancel must not stick to a later use of the id.
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        t.send(answer(1)).await.unwrap();
+        assert_eq!(bytes.lock().unwrap().iter().filter(|b| **b == b'\n').count(), 2, "the reused id is answered");
     }
 }

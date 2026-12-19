@@ -179,3 +179,15 @@ fn cancellation_stuck_native_reads_a_full_table_and_eof_together_end_in_bounded_
         assert!(seen.insert(*id), "id {id} answered twice: {ids:?}");
     }
 }
+
+/// R2-02: when the watchdog cannot start, the process does not serve. It ends with one fixed stderr line and exit code 1, before it reads
+/// or writes any protocol byte. The exit is observed from the real child.
+#[test]
+fn a_watchdog_that_cannot_start_ends_the_process_without_serving() {
+    let p = Proc::spawn(&[("ATM_TEST_WATCHDOG_FAIL", "1")], Consumer::Normal);
+    let (out, parsed, _) = p.finish(Duration::from_secs(20));
+    assert!(!out.killed, "the child ends on its own");
+    assert_eq!(out.code, Some(1), "closed exit code: {:?} {}", out.code, out.stderr);
+    assert_eq!(out.stderr.trim(), "atm-mcp: watchdog start failed");
+    assert!(parsed.is_empty(), "no protocol output: {parsed:?}");
+}

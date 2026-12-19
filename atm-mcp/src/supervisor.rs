@@ -115,24 +115,29 @@ impl Supervisor {
     }
 
     pub fn release(&self, id: &RequestId) {
-        lock(&self.admitted).remove(id);
-        // A cancel mark never outlives its admission, so it cannot stick to a later use of the id.
-        lock(&self.cancelled).remove(id);
+        self.retire(id);
+    }
+
+    /// Retires `id` and reports whether it had been cancelled. The admission and the cancel mark change under ONE lock order
+    /// (admitted, then cancelled), so a cancel can never be recorded for an id that is already retired, and a mark never outlives its
+    /// admission. Retiring an id that is not admitted changes nothing and reports false.
+    pub fn retire(&self, id: &RequestId) -> bool {
+        let mut admitted = lock(&self.admitted);
+        if admitted.remove(id).is_none() {
+            return false;
+        }
+        lock(&self.cancelled).remove(id)
     }
 
     /// The client cancelled `id`. Marks it only when it is admitted now (unknown and finished ids are ignored). True when marked.
     pub fn cancel(&self, id: &RequestId) -> bool {
-        if lock(&self.admitted).contains_key(id) {
+        let admitted = lock(&self.admitted);
+        if admitted.contains_key(id) {
             lock(&self.cancelled).insert(id.clone());
             true
         } else {
             false
         }
-    }
-
-    /// True once, when `id` was cancelled: its answer is then retired without being written.
-    pub fn take_cancelled(&self, id: &RequestId) -> bool {
-        lock(&self.cancelled).remove(id)
     }
 
     pub fn admitted_count(&self) -> usize {
@@ -199,14 +204,27 @@ impl Supervisor {
 }
 
 /// Starts the watchdog thread. `on_expire` runs once, on the watchdog thread, and in production never returns (process exit).
-pub fn spawn_watchdog(sup: Arc<Supervisor>, on_expire: impl Fn(Reason) + Send + 'static) {
-    let _ = std::thread::Builder::new().name("atm-mcp-watchdog".into()).spawn(move || loop {
-        std::thread::sleep(sup.bounds.tick);
-        if let Some(reason) = sup.check(Instant::now()) {
-            on_expire(reason);
-            return;
-        }
-    });
+/// R2-02: an `Err` means NO independent deadline enforcement exists. The caller must then not serve any request.
+pub fn spawn_watchdog(sup: Arc<Supervisor>, on_expire: impl Fn(Reason) + Send + 'static) -> std::io::Result<()> {
+    start_watchdog(sup, on_expire, |name, body| std::thread::Builder::new().name(name.into()).spawn(body).map(|_| ()))
+}
+
+/// `spawn_watchdog` with the thread start injected, so a start failure can be tested without exhausting the machine.
+pub fn start_watchdog(
+    sup: Arc<Supervisor>,
+    on_expire: impl Fn(Reason) + Send + 'static,
+    start: impl FnOnce(&str, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    start(
+        "atm-mcp-watchdog",
+        Box::new(move || loop {
+            std::thread::sleep(sup.bounds.tick);
+            if let Some(reason) = sup.check(Instant::now()) {
+                on_expire(reason);
+                return;
+            }
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -279,6 +297,16 @@ mod tests {
         assert!(!sup.admit(&RequestId::String("a".into()), now));
     }
 
+    /// CONTRACT (R2-02): when the watchdog thread cannot be started, the start reports an error. The caller must then not serve.
+    #[test]
+    fn a_watchdog_that_cannot_start_is_reported() {
+        let sup = Supervisor::new(short());
+        let failing = |_name: &str, _body: Box<dyn FnOnce() + Send>| -> std::io::Result<()> {
+            Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "injected: no thread"))
+        };
+        assert!(start_watchdog(sup, |_| {}, failing).is_err());
+    }
+
     /// CONTRACT: the watchdog thread calls `on_expire` once the bound passes, without any runtime.
     #[test]
     fn the_watchdog_thread_fires_without_a_runtime() {
@@ -288,7 +316,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         spawn_watchdog(Arc::clone(&sup), move |r| {
             let _ = tx.send(r);
-        });
+        })
+        .expect("the watchdog thread starts");
         sup.mark_terminal(Instant::now());
         assert!(sup.is_terminal());
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Reason::Shutdown);

@@ -20,6 +20,11 @@ pub fn native_delay() -> Option<Duration> {
     ms("ATM_TEST_NATIVE_DELAY_MS")
 }
 
+/// R2-02: makes the start of the watchdog fail, so the process must refuse to serve.
+pub fn watchdog_start_fails() -> bool {
+    std::env::var("ATM_TEST_WATCHDOG_FAIL").is_ok_and(|v| v == "1")
+}
+
 pub fn bounds(mut b: Bounds) -> Bounds {
     if let Some(d) = ms("ATM_TEST_WORKER_DEADLINE_MS") {
         b.worker_deadline = d;

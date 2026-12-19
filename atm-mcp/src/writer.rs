@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::oneshot;
 
-type OnDequeue = Box<dyn FnOnce() + Send>;
+/// Runs on the writer thread when it takes a line, before any byte of it is written. Returns false to SKIP the line (it is then acknowledged
+/// as done and nothing is written). This is the last point where a line can still be withdrawn: once it returns true the write has started.
+type OnDequeue = Box<dyn FnOnce() -> bool + Send>;
 
 struct Job {
     line: Vec<u8>,
@@ -65,13 +67,11 @@ impl Writer {
             while let Ok(job) = rx.recv() {
                 let Job { line, on_dequeue, ack } = job;
                 let len = line.len();
-                if let Some(f) = on_dequeue {
-                    f();
-                }
+                let write_it = on_dequeue.is_none_or(|f| f());
                 let result = if worker.dead.load(Ordering::SeqCst) {
                     Err(io::Error::new(io::ErrorKind::BrokenPipe, "atm-mcp: writer ended"))
-                } else if line.is_empty() {
-                    Ok(()) // flush marker: everything before it is already written
+                } else if line.is_empty() || !write_it {
+                    Ok(()) // flush marker (everything before it is already written), or a line withdrawn at the dequeue point
                 } else {
                     *worker.writing_since.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
                     let r = out.write_all(&line).and_then(|()| out.flush());
@@ -191,7 +191,15 @@ mod tests {
         let (out, log, _) = recording();
         let w = Writer::spawn(out, 1024);
         let l = log.clone();
-        let ack = w.submit(b"x\n".to_vec(), Some(Box::new(move || l.push("dequeue")))).unwrap();
+        let ack = w
+            .submit(
+                b"x\n".to_vec(),
+                Some(Box::new(move || {
+                    l.push("dequeue");
+                    true
+                })),
+            )
+            .unwrap();
         ack.blocking_recv().unwrap().unwrap();
         assert_eq!(log.all(), ["dequeue", "write", "flush"]);
     }

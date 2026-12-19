@@ -33,11 +33,24 @@ fn main() {
     let bounds = atm_mcp::test_hooks::bounds(bounds);
     let sup = Supervisor::new(bounds);
     // The watchdog ends the process FIRST; the fixed stderr line is written by a helper thread so a stderr nobody reads cannot hold the exit.
-    spawn_watchdog(std::sync::Arc::clone(&sup), |_reason| {
-        let _ = std::thread::Builder::new().spawn(|| fixed_stderr("atm-mcp: session bound passed"));
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        std::process::exit(3);
-    });
+    #[cfg(feature = "supervised-tests")]
+    let watchdog_fails = atm_mcp::test_hooks::watchdog_start_fails();
+    #[cfg(not(feature = "supervised-tests"))]
+    let watchdog_fails = false;
+    // R2-02: without the watchdog there is no independent deadline, so the server does not serve. One fixed line, exit code 1.
+    let watchdog = if watchdog_fails {
+        Err(std::io::Error::other("watchdog start refused"))
+    } else {
+        spawn_watchdog(std::sync::Arc::clone(&sup), |_reason| {
+            let _ = std::thread::Builder::new().spawn(|| fixed_stderr("atm-mcp: session bound passed"));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::process::exit(3);
+        })
+    };
+    if watchdog.is_err() {
+        fixed_stderr("atm-mcp: watchdog start failed");
+        std::process::exit(1);
+    }
     let code = runtime.block_on({
         let sup = std::sync::Arc::clone(&sup);
         async move {
