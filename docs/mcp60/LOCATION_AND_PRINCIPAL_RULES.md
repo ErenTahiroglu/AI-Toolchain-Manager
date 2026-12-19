@@ -1,6 +1,6 @@
 # Evidence location, volume and principal rules (CR-02, CR-08)
 
-Status: author documentation, 2026-12-19. Not independently accepted.
+Status: author documentation, 2026-12-19. Not independently accepted. The `src-tauri` parts compile and run only on hosted CI (EL-02).
 
 ## 1. Location (CR-08)
 
@@ -9,41 +9,49 @@ then `mcp-evidence`. `ATM_DATA_DIR` is a test-isolation override on the desktop 
 reports `locationMode = ISOLATED_NOT_VISIBLE_TO_MCP`. Otherwise it reports `NATIVE`. The reader never reads `ATM_DATA_DIR`. A caller cannot
 select a path through MCP arguments.
 
-## 2. Owner rule on Windows
+## 2. Principal rule on Windows (one rule, both sides)
 
-The folder DACL must be exactly `D:P(A;OICI;FA;;;OW)` (full access for the owner only, protected). The reader also requires that the
-folder owner is this process's token user, or this process's token default owner (`owner_principal_accepted` in `snapshot_reader.rs`).
+Rule: the owner of the evidence folder AND of the evidence file is this process's token USER. The folder DACL is exactly
+`D:P(A;OICI;FA;;;OW)` (full access for the owner only, protected).
 
-Stated exception: the default owner of an elevated token is the Administrators group. The desktop creates the folder as itself, so the
-folder it makes has that same default owner. No other group and no other account is accepted.
+- There is NO group exception. An earlier draft accepted the token's default owner as a stated exception. It was removed because it is not
+  necessary: a creator may always set the owner of a new object to its own user SID, and an owner that is a group (Administrators in an
+  elevated token) would extend "owner only" to every member of that group.
+- Writer (`managed_fs_windows.rs`): `create_child_dir` and `create_file`, the only two creation sites, pass a creation descriptor with the
+  token user as explicit owner (`owner_descriptor`). `verify_owner_only` reads OWNER and DACL (`GetSecurityInfo` info 5) and requires the DACL
+  text AND the owner rule.
+- Reader (`snapshot_reader.rs`): the folder check (`is_owner_only`) and the new file check (`is_owned_by_principal`, file opened with
+  `READ_CONTROL`) apply the same rule. A foreign file owner is refused as `SNAPSHOT_PATH_REFUSED` (the closed error vocabulary is unchanged).
+- One rule text: `owner_principal_accepted` is the same function text in both crates. `tests/parity.rs` pins that, pins the explicit owner at
+  creation, and pins that neither side mentions the token's default owner.
+- Effect on existing data: a folder created by an older build in an ELEVATED context is owned by the Administrators group and is now refused
+  (fail closed, evidence unavailable) until it is recreated. A non-elevated folder is owned by the user and stays valid. The data is synthetic
+  and re-creatable. This is stated, not hidden.
+- Test fixtures (`atm-mcp/tests/reader.rs`) create folders and files with the user SID as explicit owner, as the writer does. This is a fixture
+  detail, not a weakening: the product code has no special case for test environments or for any sandbox group.
 
-Why the writer's DACL-only check is sound, and what it does not prove:
+## 3. Principal rule on macOS
 
-- The writer creates the folder with the SDDL above, so the owner is the creating token's default owner. That value is inside the set the
-  reader accepts.
-- With `OW` as the only entry, a principal that is not the owner has no access. If a foreign principal owned the folder, the writer could not
-  read its DACL and would refuse it as denied.
-- The writer does NOT read the owner SID and compare it with its token. A same-privilege or administrator actor that can take ownership is
-  outside this guarantee. This is a residual risk, stated here and not closed. Closing it needs new Windows token FFI on the writer side.
+The reader requires the evidence folder owned by the effective user, no group or other permission bit, and no ALLOW entry in an extended
+ACL. New in this round: the evidence file must be owned by the effective user. macOS compiles only on hosted CI.
 
-## 3. Volume rules
+## 4. Volume rules (both operating systems)
 
-- Reader (both OS): every opened level must be a local volume; the file must be on the same volume as the evidence folder; a remote volume
-  refuses the read.
-- macOS writer rule: a local mount at `mcp-evidence` is refused by the writer (child-volume rule). The reader compares the file to the evidence
-  folder, not the evidence folder to its application parent. This difference is a known mismatch. It is the safe direction: the writer refuses
-  first, so no file is written there. It is not closed in this round.
-- Windows: the drive letter is opened through the DOS namespace and the opened handle is checked as non-remote. No canonical volume root is
-  proven. No claim is made for subst or mapped drives.
+- Every opened level must be a local volume, and the evidence file must be on the same volume as the evidence folder (unchanged).
+- New: the evidence folder must be on the same volume as its application parent, as the desktop writer already requires. A local mount at
+  `mcp-evidence` is therefore refused by the reader too (`SNAPSHOT_PATH_REFUSED`). The earlier mismatch (reader accepted, writer refused) is closed.
+- Windows: the drive letter is still opened through the DOS namespace and the opened handle is checked as non-remote. No canonical volume
+  root is proven. No claim is made for `subst` or mapped drives.
 
-## 4. What is NOT RUN
+## 5. What is NOT RUN (stated, not closed)
 
-Foreign-principal, mapped-drive, remote-volume and real-mount cases were not run. A remote filesystem may be contacted by `openat` before
-`fstatfs` refuses it on macOS. The reader never claims otherwise. Read results stay unattested: a same-user process can forge the files.
+- A foreign owner, a foreign principal with access, a mapped or remote volume, and a real mount at `mcp-evidence` were not run on any machine.
+  The decision logic is covered by unit tests; the native calls are covered only on the happy path (hosted CI). Creating a foreign-owner
+  object needs privileges that neither the author's machine nor a hosted job should be asked for.
+- A remote filesystem may be contacted by `openat` before `fstatfs` refuses it on macOS.
+- Read results stay unattested: a process of the same user can forge the files.
 
-## 5. Tests
+## 6. Environment observation (not a test, no code change)
 
-- Unit: `owner_rule_tests` (user, default owner, foreign principal) run with no token and no network.
-- Contract: `atm-mcp/tests/parity.rs` pins the shared writer/reader constants and location functions by source text.
-- Environment observation (not a test): a foreign local group (`CodexSandboxUsers`) has write rights on profile ancestor folders on the
-  author's machine. ATM checks were not weakened for it.
+A foreign local group (`CodexSandboxUsers`) has write rights on profile ancestor folders on the author's machine. ATM checks were not
+weakened for it and contain no case for it.

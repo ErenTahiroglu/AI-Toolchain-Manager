@@ -164,13 +164,21 @@ pub fn read_file_under(base: &Path, which: EvidenceFile, observe: &mut dyn FnMut
     // Step 2: from the root down, each folder relative to the handle of its checked parent; no link is followed.
     let mut dir = os::open_root(&root)?;
     let last = names.len() - 1;
+    let mut parent_volume = None;
     for (i, name) in names.iter().enumerate() {
+        if i == last {
+            // CR-02: the evidence folder must be on the same volume as its application parent, as the writer requires (no mount at the folder).
+            parent_volume = Some(os::handle_identity(&dir)?.volume);
+        }
         dir = os::open_child_dir(&dir, name, i == last)?;
     }
 
     // Step 3: the evidence folder's owner-only protection.
     if !os::is_owner_only(&dir)? {
         return Err(ReadFailure::FolderNotOwnerOnly);
+    }
+    if Some(os::handle_identity(&dir)?.volume) != parent_volume {
+        return Err(ReadFailure::PathRefused);
     }
     observe("folder-checked");
 
@@ -183,6 +191,10 @@ pub fn read_file_under(base: &Path, which: EvidenceFile, observe: &mut dyn FnMut
     }
     if first.links != 1 {
         return Err(ReadFailure::HardLinked);
+    }
+    // CR-02: the final file must belong to the same principal rule as its folder (a foreign owner is refused like any refused path).
+    if !os::is_owned_by_principal(&file)? {
+        return Err(ReadFailure::PathRefused);
     }
     if first.volume != os::handle_identity(&dir)?.volume || !os::is_local(&file)? {
         return Err(ReadFailure::PathRefused);
@@ -388,7 +400,6 @@ mod os {
     const TOKEN_IMPERSONATE: u32 = 0x4;
     const TOKEN_QUERY: u32 = 0x8;
     const TOKEN_USER_CLASS: i32 = 1;
-    const TOKEN_OWNER_CLASS: i32 = 4;
     /// The writer's set (`managed_fs_windows.rs`): DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_RAMDISK. Network, CD-ROM, unknown: refused.
     const LOCAL_DRIVE_TYPES: [u32; 3] = [2, 3, 6];
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -615,11 +626,13 @@ mod os {
     pub fn open_child_file(dir: &File, name: &str) -> Result<File, ReadFailure> {
         let w: Vec<u16> = name.encode_utf16().collect();
         let options = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT;
-        let f = nt_open(dir.as_raw_handle(), &w, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, options).map_err(|st| match st {
-            STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND => ReadFailure::Missing,
-            STATUS_FILE_IS_A_DIRECTORY => ReadFailure::NotRegularFile,
-            _ => ReadFailure::ReadFailed,
-        })?;
+        let f = nt_open(dir.as_raw_handle(), &w, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL, options).map_err(
+            |st| match st {
+                STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND => ReadFailure::Missing,
+                STATUS_FILE_IS_A_DIRECTORY => ReadFailure::NotRegularFile,
+                _ => ReadFailure::ReadFailed,
+            },
+        )?;
         if by_handle(&f)?.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(ReadFailure::PathRefused);
         }
@@ -679,6 +692,20 @@ mod os {
         Ok(!token_sid.is_null() && unsafe { EqualSid(token_sid, sid) } != 0)
     }
 
+    /// CR-02: the file's owner satisfies the same principal rule as the evidence folder (this process's user, or its default owner).
+    pub fn is_owned_by_principal(f: &File) -> Result<bool, ReadFailure> {
+        let mut owner: *mut c_void = null_mut();
+        let mut sd: *mut c_void = null_mut();
+        // SAFETY: valid handle opened with READ_CONTROL; 1 = OWNER_SECURITY_INFORMATION; unused out-parameters are null.
+        let rc = unsafe { GetSecurityInfo(f.as_raw_handle(), 1, 1, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd) };
+        let _sd = LocalBuf(sd);
+        if rc != 0 || sd.is_null() || owner.is_null() {
+            return Err(ReadFailure::ReadFailed);
+        }
+        let token = process_token(TOKEN_QUERY).ok_or(ReadFailure::ReadFailed)?;
+        Ok(super::owner_principal_accepted(token_sid_is(&token, TOKEN_USER_CLASS, owner)?))
+    }
+
     /// Exact rule: the owner is this process's user (or its default owner) AND the DACL rendered as SDDL equals `OWNER_ONLY_SDDL`.
     pub fn is_owner_only(dir: &File) -> Result<bool, ReadFailure> {
         let mut owner: *mut c_void = null_mut();
@@ -702,9 +729,7 @@ mod os {
             return Err(ReadFailure::ReadFailed);
         }
         let token = process_token(TOKEN_QUERY).ok_or(ReadFailure::ReadFailed)?;
-        let is_user = token_sid_is(&token, TOKEN_USER_CLASS, owner)?;
-        let is_default_owner = token_sid_is(&token, TOKEN_OWNER_CLASS, owner)?;
-        if !super::owner_principal_accepted(is_user, is_default_owner) {
+        if !super::owner_principal_accepted(token_sid_is(&token, TOKEN_USER_CLASS, owner)?) {
             return Ok(false);
         }
         let mut text: *mut u16 = null_mut();
@@ -721,12 +746,11 @@ mod os {
     }
 }
 
-/// CR-02: the one Windows owner rule, written as data so it can be tested without a token. The evidence folder's owner must be this process's
-/// user, or this process's DEFAULT OWNER. The second case is a stated exception: in an elevated token the default owner is the Administrators
-/// group, and the writer creates the folder as itself, so the folder it makes is owned by that same default owner. Any other owner is refused.
-/// There is no "any administrator" or "any group" case.
-pub(crate) fn owner_principal_accepted(owner_is_token_user: bool, owner_is_token_default_owner: bool) -> bool {
-    owner_is_token_user || owner_is_token_default_owner
+/// CR-02: the one Windows owner rule, written as data so it can be tested without a token. The evidence folder and its files must be owned
+/// by this process's user. There is NO group exception: the desktop writer creates every folder and file with the token's user SID as its
+/// explicit owner, so an elevated token does not produce an Administrators-owned object. Any other owner is refused.
+pub(crate) fn owner_principal_accepted(owner_is_token_user: bool) -> bool {
+    owner_is_token_user
 }
 
 #[cfg(test)]
@@ -735,17 +759,12 @@ mod owner_rule_tests {
 
     #[test]
     fn the_token_user_is_accepted() {
-        assert!(accepted(true, false));
+        assert!(accepted(true));
     }
 
     #[test]
-    fn the_default_owner_is_accepted_as_the_stated_exception() {
-        assert!(accepted(false, true));
-    }
-
-    #[test]
-    fn a_foreign_principal_is_refused() {
-        assert!(!accepted(false, false));
+    fn any_other_owner_including_a_group_is_refused() {
+        assert!(!accepted(false));
     }
 }
 
@@ -950,6 +969,13 @@ mod os {
         Ok(found)
     }
 
+    /// CR-02: the file is owned by the effective user (the folder rule requires the same owner).
+    pub fn is_owned_by_principal(f: &File) -> Result<bool, ReadFailure> {
+        let m = f.metadata().map_err(|_| ReadFailure::ReadFailed)?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        Ok(m.uid() == unsafe { geteuid() })
+    }
+
     /// Exact rule: owned by the effective user, no group/other permission bit, and no ALLOW entry in an extended ACL.
     pub fn is_owner_only(dir: &File) -> Result<bool, ReadFailure> {
         let m = dir.metadata().map_err(|_| ReadFailure::ReadFailed)?;
@@ -993,6 +1019,9 @@ mod os {
         Err(ReadFailure::LocationUnavailable)
     }
     pub fn is_local(_: &File) -> Result<bool, ReadFailure> {
+        Err(ReadFailure::LocationUnavailable)
+    }
+    pub fn is_owned_by_principal(_: &File) -> Result<bool, ReadFailure> {
         Err(ReadFailure::LocationUnavailable)
     }
     pub fn is_owner_only(_: &File) -> Result<bool, ReadFailure> {

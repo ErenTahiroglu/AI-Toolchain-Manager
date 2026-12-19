@@ -247,3 +247,24 @@ fn rt10_inverse_rules_match_single_producer_sites() {
     // REQUIRED_JOBS_FAILED_OR_MISSING has two sources, so C0 must keep NO inverse rule for it.
     assert_eq!(sites("RequiredJobsFailedOrMissing"), 2);
 }
+
+/// CR-02: the Windows owner rule (token user only, no group exception) has ONE text, in the reader and in the writer, and the writer really reads the owner (info 5 = OWNER | DACL)
+/// and compares it with the token. Source-text contract: the native behaviour itself is exercised by hosted CI.
+#[test]
+fn cr02_the_owner_rule_is_the_same_in_reader_and_writer() {
+    let reader = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/snapshot_reader.rs")).expect("reader");
+    let writer = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../src-tauri/src/managed_fs_windows.rs")).expect("writer");
+    let rule = |text: &str| -> String {
+        let start = text.find("fn owner_principal_accepted(").expect("rule present");
+        let body_start = text[start..].find('{').expect("body") + start;
+        let end = text[body_start..].find('}').expect("end") + body_start;
+        text[start..=end].split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(rule(&reader), rule(&writer), "reader and writer must apply the same owner rule");
+    assert!(writer.contains("GetSecurityInfo(self.h, 1, 5, &mut owner"), "the writer must read OWNER and DACL");
+    assert!(writer.contains("TOKEN_USER_CLASS") && writer.contains("owner_is_accepted_principal(owner)"));
+    assert!(writer.contains("fn owner_descriptor(") && writer.contains("explicit owner"), "creation sets the owner explicitly");
+    assert!(reader.contains("TOKEN_USER_CLASS"));
+    // there is no group exception on either side
+    assert!(!writer.contains("TOKEN_OWNER_CLASS") && !reader.contains("TOKEN_OWNER_CLASS") && !reader.contains("is_default_owner"));
+}

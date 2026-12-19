@@ -90,11 +90,17 @@ extern "system" {
         sacl: *mut *mut c_void,
         sd: *mut *mut c_void,
     ) -> u32;
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+    fn GetTokenInformation(token: Handle, class: i32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+    fn EqualSid(a: *mut c_void, b: *mut c_void) -> i32;
+    fn ConvertSidToStringSidW(sid: *mut c_void, out: *mut *mut u16) -> i32;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    fn GetCurrentProcess() -> Handle;
+    fn CloseHandle(h: Handle) -> i32;
 }
 
 // access rights
@@ -273,14 +279,110 @@ impl Drop for SecurityDescriptor {
     }
 }
 
-fn owner_only_descriptor() -> Result<SecurityDescriptor, FsError> {
-    let sddl: Vec<u16> = OWNER_ONLY_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
+const TOKEN_QUERY: u32 = 0x8;
+const TOKEN_USER_CLASS: i32 = 1;
+
+struct TokenHandle(Handle);
+impl Drop for TokenHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from OpenProcessToken and is closed exactly once.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// CR-02: the one owner rule, the SAME text as `owner_principal_accepted` in `atm-mcp/src/snapshot_reader.rs` (pinned by `parity.rs`).
+/// The owner must be this process's user. There is NO group exception: every folder and file this writer creates is created with the
+/// token's user SID as its explicit owner (`owner_descriptor`), so an elevated token no longer produces an Administrators-owned object.
+pub(crate) fn owner_principal_accepted(owner_is_token_user: bool) -> bool {
+    owner_is_token_user
+}
+
+/// True when the token's SID of `class` (TokenUser or TokenOwner; both structures start with the SID pointer) equals `sid`.
+fn token_sid_is(token: &TokenHandle, class: i32, sid: *mut c_void) -> Result<bool, FsError> {
+    let mut need = 0u32;
+    // SAFETY: a null buffer of length 0 asks for the needed size; `need` is a valid out-parameter.
+    unsafe { GetTokenInformation(token.0, class, null_mut(), 0, &mut need) };
+    if need == 0 || need > 4096 {
+        return Err(FsError::Io);
+    }
+    let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+    // SAFETY: `buf` is 8-byte aligned and has at least `need` writable bytes.
+    if unsafe { GetTokenInformation(token.0, class, buf.as_mut_ptr() as *mut c_void, need, &mut need) } == 0 {
+        return Err(FsError::Io);
+    }
+    // SAFETY: TOKEN_USER and TOKEN_OWNER both begin with a SID pointer, which points into `buf` (alive for this scope).
+    let token_sid = unsafe { *(buf.as_ptr() as *const *mut c_void) };
+    // SAFETY: both SIDs are valid for this scope (one inside `buf`, one inside the caller's security descriptor).
+    Ok(!token_sid.is_null() && unsafe { EqualSid(token_sid, sid) } != 0)
+}
+
+fn owner_is_accepted_principal(owner: *mut c_void) -> Result<bool, FsError> {
+    if owner.is_null() {
+        return Err(FsError::Io);
+    }
+    let mut t: Handle = null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that is never closed; `t` is a valid out-parameter.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) } == 0 || t.is_null() {
+        return Err(FsError::Io);
+    }
+    let token = TokenHandle(t);
+    Ok(owner_principal_accepted(token_sid_is(&token, TOKEN_USER_CLASS, owner)?))
+}
+
+/// The token user's SID as text (`S-1-5-...`), for an explicit owner in a creation descriptor.
+fn user_sid_text() -> Result<String, FsError> {
+    let mut t: Handle = null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that is never closed; `t` is a valid out-parameter.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) } == 0 || t.is_null() {
+        return Err(FsError::Io);
+    }
+    let token = TokenHandle(t);
+    let mut need = 0u32;
+    // SAFETY: a null buffer of length 0 asks for the needed size; `need` is a valid out-parameter.
+    unsafe { GetTokenInformation(token.0, TOKEN_USER_CLASS, null_mut(), 0, &mut need) };
+    if need == 0 || need > 4096 {
+        return Err(FsError::Io);
+    }
+    let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+    // SAFETY: `buf` is 8-byte aligned and has at least `need` writable bytes.
+    if unsafe { GetTokenInformation(token.0, TOKEN_USER_CLASS, buf.as_mut_ptr() as *mut c_void, need, &mut need) } == 0 {
+        return Err(FsError::Io);
+    }
+    // SAFETY: TOKEN_USER begins with a SID pointer, which points into `buf` (alive for this scope).
+    let sid = unsafe { *(buf.as_ptr() as *const *mut c_void) };
+    let mut out: *mut u16 = null_mut();
+    // SAFETY: `sid` is a valid SID inside `buf`; `out` receives a LocalAlloc'd NUL-terminated string.
+    if sid.is_null() || unsafe { ConvertSidToStringSidW(sid, &mut out) } == 0 || out.is_null() {
+        return Err(FsError::Io);
+    }
+    let _free = SecurityDescriptor(out as *mut c_void);
+    let mut len = 0usize;
+    // SAFETY: the string is NUL-terminated; the bound keeps a corrupt value from running away.
+    while len < 256 && unsafe { *out.add(len) } != 0 {
+        len += 1;
+    }
+    if len == 256 {
+        return Err(FsError::Io);
+    }
+    // SAFETY: `out` points to `len` initialized units.
+    Ok(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(out, len) }))
+}
+
+/// A creation descriptor with the token user as EXPLICIT owner, followed by `dacl` (an SDDL DACL part, or empty for "inherit").
+fn owner_descriptor(dacl: &str) -> Result<SecurityDescriptor, FsError> {
+    let sddl: Vec<u16> = format!("O:{}{dacl}", user_sid_text()?).encode_utf16().chain(std::iter::once(0)).collect();
     let mut sd: *mut c_void = null_mut();
     // SAFETY: `sddl` is NUL-terminated; `sd` receives a LocalAlloc'd descriptor.
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, null_mut()) } == 0 {
         return Err(FsError::Io);
     }
     Ok(SecurityDescriptor(sd))
+}
+
+fn owner_only_descriptor() -> Result<SecurityDescriptor, FsError> {
+    owner_descriptor(OWNER_ONLY_SDDL)
 }
 
 fn open_dir_handle(root: Handle, name: &str, access: u32, share: u32) -> Result<DirImp, FsError> {
@@ -375,8 +477,8 @@ impl DirImp {
     }
 
     pub fn create_child_dir(&self, name: &str, owner_only: bool) -> Result<DirImp, FsError> {
-        let sd = if owner_only { Some(owner_only_descriptor()?) } else { None };
-        let sdp = sd.as_ref().map(|s| s.0 as *const c_void).unwrap_or(null());
+        let sd = if owner_only { owner_only_descriptor()? } else { owner_descriptor("")? };
+        let sdp = sd.0 as *const c_void;
         let h = nt_open(
             self.h,
             &wide(name),
@@ -394,12 +496,14 @@ impl DirImp {
         Ok(d)
     }
 
-    /// Reads the DACL back and requires exactly the owner-only protected form that was requested.
+    /// Reads the owner and the DACL back. The DACL must be exactly the owner-only protected form that was requested (CR-02), AND the owner
+    /// must be this process's user or its default owner (the same rule as the `atm-mcp` reader).
     pub fn verify_owner_only(&self) -> Result<(), FsError> {
         let mut sd: *mut c_void = null_mut();
         let mut dacl: *mut c_void = null_mut();
-        // SAFETY: out-parameters are valid locals; `self.h` is a valid handle opened with READ_CONTROL.
-        let rc = unsafe { GetSecurityInfo(self.h, 1, 4, null_mut(), null_mut(), &mut dacl, null_mut(), &mut sd) };
+        let mut owner: *mut c_void = null_mut();
+        // SAFETY: out-parameters are valid locals; `self.h` is a valid handle opened with READ_CONTROL. 5 = OWNER (1) | DACL (4).
+        let rc = unsafe { GetSecurityInfo(self.h, 1, 5, &mut owner, null_mut(), &mut dacl, null_mut(), &mut sd) };
         if rc != 0 {
             return Err(FsError::Denied);
         }
@@ -413,7 +517,11 @@ impl DirImp {
         let _free_str = SecurityDescriptor(out as *mut c_void);
         // SAFETY: `out` points to `len` UTF-16 units (including the NUL) written by the call above.
         let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(out, len.saturating_sub(1) as usize) });
-        if text == OWNER_ONLY_SDDL {
+        if text != OWNER_ONLY_SDDL {
+            return Err(FsError::Denied);
+        }
+        // `owner` points into `sd`, which is alive until `_free_sd` drops at the end of this function.
+        if owner_is_accepted_principal(owner)? {
             Ok(())
         } else {
             Err(FsError::Denied)
@@ -421,6 +529,8 @@ impl DirImp {
     }
 
     pub fn create_file(&self, name: &str) -> Result<std::fs::File, FsError> {
+        // CR-02: explicit owner = the token user (the DACL is inherited from the folder)
+        let sd = owner_descriptor("")?;
         let h = nt_open(
             self.h,
             &wide(name),
@@ -429,7 +539,7 @@ impl DirImp {
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             0x80,
-            null(),
+            sd.0 as *const c_void,
         )?;
         // SAFETY: the handle was just created and is owned by no one else; `File` takes ownership.
         Ok(unsafe { std::fs::File::from_raw_handle(h) })

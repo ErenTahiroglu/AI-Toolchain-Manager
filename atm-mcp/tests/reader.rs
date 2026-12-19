@@ -39,13 +39,13 @@ impl Base {
     }
     /// app folder + owner-only evidence folder, as the desktop creates them.
     fn ready(&self) -> &Base {
-        std::fs::create_dir(self.app()).expect("app folder");
+        create_dir_mine(self.app()).expect("app folder");
         create_owner_only(&self.folder());
         self
     }
     fn with_file(&self, bytes: &[u8]) -> &Base {
         self.ready();
-        std::fs::write(self.file(), bytes).expect("snapshot");
+        write_mine(self.file(), bytes).expect("snapshot");
         self
     }
     fn read(&self) -> Result<Vec<u8>, ReadFailure> {
@@ -66,8 +66,11 @@ fn create_owner_only(path: &Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("0700");
 }
 
+/// CR-02: fixtures are created with the user's SID as EXPLICIT owner, exactly as the desktop writer now creates its objects. On an elevated
+/// hosted runner the default owner of a new object is the Administrators group, which the reader (token user only) refuses by design.
 #[cfg(windows)]
-fn create_owner_only(path: &Path) {
+mod owned {
+    use super::{Path, OWNER_ONLY_SDDL};
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     #[repr(C)]
@@ -79,23 +82,116 @@ fn create_owner_only(path: &Path) {
     #[link(name = "advapi32", kind = "raw-dylib")]
     extern "system" {
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(s: *const u16, rev: u32, sd: *mut *mut c_void, size: *mut u32) -> i32;
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(token: *mut c_void, class: i32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, out: *mut *mut u16) -> i32;
     }
     #[link(name = "kernel32", kind = "raw-dylib")]
     extern "system" {
         fn CreateDirectoryW(path: *const u16, sa: *const SecurityAttributes) -> i32;
+        fn CreateFileW(
+            path: *const u16,
+            access: u32,
+            share: u32,
+            sa: *const SecurityAttributes,
+            disp: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+        fn WriteFile(h: *mut c_void, buf: *const u8, len: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
         fn LocalFree(mem: *mut c_void) -> *mut c_void;
     }
-    let sddl: Vec<u16> = OWNER_ONLY_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let mut sd: *mut c_void = std::ptr::null_mut();
-    // SAFETY: NUL-terminated inputs; `sd` receives a LocalAlloc'd descriptor that is freed below.
-    unsafe {
-        assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()), 0);
-        let sa = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32, descriptor: sd, inherit: 0 };
-        let ok = CreateDirectoryW(wide.as_ptr(), &sa);
-        LocalFree(sd);
+
+    fn user_sid_text() -> String {
+        // SAFETY: standard token query; every out-parameter is a valid local and every buffer is large enough for the reported size.
+        unsafe {
+            let mut t: *mut c_void = std::ptr::null_mut();
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), 0x8, &mut t), 0, "OpenProcessToken");
+            let mut need = 0u32;
+            GetTokenInformation(t, 1, std::ptr::null_mut(), 0, &mut need);
+            let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+            assert_ne!(GetTokenInformation(t, 1, buf.as_mut_ptr() as *mut c_void, need, &mut need), 0, "GetTokenInformation");
+            let sid = *(buf.as_ptr() as *const *mut c_void);
+            let mut out: *mut u16 = std::ptr::null_mut();
+            assert_ne!(ConvertSidToStringSidW(sid, &mut out), 0, "ConvertSidToStringSidW");
+            let mut len = 0usize;
+            while *out.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(out, len));
+            LocalFree(out as *mut c_void);
+            CloseHandle(t);
+            text
+        }
+    }
+
+    fn with_descriptor<R>(dacl: &str, f: impl FnOnce(*const SecurityAttributes) -> R) -> R {
+        let sddl: Vec<u16> = format!("O:{}{dacl}", user_sid_text()).encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        // SAFETY: NUL-terminated input; `sd` receives a LocalAlloc'd descriptor that is freed after `f`.
+        unsafe {
+            assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()), 0);
+            let sa = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32, descriptor: sd, inherit: 0 };
+            let r = f(&sa);
+            LocalFree(sd);
+            r
+        }
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn create_dir(path: &Path, dacl: &str) {
+        let w = wide(path);
+        // SAFETY: `w` is NUL-terminated; the attributes outlive the call.
+        let ok = with_descriptor(dacl, |sa| unsafe { CreateDirectoryW(w.as_ptr(), sa) });
         assert_ne!(ok, 0, "CreateDirectoryW");
     }
+
+    pub fn owner_only_dir(path: &Path) {
+        create_dir(path, OWNER_ONLY_SDDL);
+    }
+
+    pub fn write(path: &Path, bytes: &[u8]) {
+        let w = wide(path);
+        // SAFETY: `w` is NUL-terminated; CREATE_ALWAYS (2) with GENERIC_WRITE (0x4000_0000); the handle is closed once.
+        with_descriptor("", |sa| unsafe {
+            let h = CreateFileW(w.as_ptr(), 0x4000_0000, 0, sa, 2, 0x80, std::ptr::null_mut());
+            assert!(h as isize != -1, "CreateFileW");
+            let mut done = 0u32;
+            assert_ne!(WriteFile(h, bytes.as_ptr(), bytes.len() as u32, &mut done, std::ptr::null_mut()), 0, "WriteFile");
+            assert_eq!(done as usize, bytes.len());
+            CloseHandle(h);
+        });
+    }
+}
+
+#[cfg(windows)]
+fn create_owner_only(path: &Path) {
+    owned::owner_only_dir(path);
+}
+
+#[cfg(windows)]
+fn write_mine(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    owned::write(path.as_ref(), bytes.as_ref());
+    Ok(())
+}
+#[cfg(not(windows))]
+fn write_mine(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    std::fs::write(path, bytes)
+}
+
+#[cfg(windows)]
+fn create_dir_mine(path: impl AsRef<Path>) -> std::io::Result<()> {
+    owned::create_dir(path.as_ref(), "");
+    Ok(())
+}
+#[cfg(not(windows))]
+fn create_dir_mine(path: impl AsRef<Path>) -> std::io::Result<()> {
+    std::fs::create_dir(path)
 }
 
 #[cfg(unix)]
@@ -129,7 +225,7 @@ fn the_names_are_the_desktop_names() {
 fn every_missing_part_is_no_snapshot() {
     let b = Base::new();
     assert_eq!(b.read(), Err(ReadFailure::Missing), "no app folder");
-    std::fs::create_dir(b.app()).unwrap();
+    create_dir_mine(b.app()).unwrap();
     assert_eq!(b.read(), Err(ReadFailure::Missing), "no evidence folder");
     create_owner_only(&b.folder());
     assert_eq!(b.read(), Err(ReadFailure::Missing), "no file");
@@ -154,11 +250,11 @@ fn the_size_limit_is_exact() {
     let b = Base::new();
     b.with_file(&vec![b'x'; MAX_SNAPSHOT_BYTES]);
     assert_eq!(b.read().map(|v| v.len()), Ok(MAX_SNAPSHOT_BYTES));
-    std::fs::write(b.file(), vec![b'x'; MAX_SNAPSHOT_BYTES + 1]).unwrap();
+    write_mine(b.file(), vec![b'x'; MAX_SNAPSHOT_BYTES + 1]).unwrap();
     assert_eq!(b.read(), Err(ReadFailure::TooLarge));
-    std::fs::write(b.file(), vec![b'x'; 1 << 20]).unwrap();
+    write_mine(b.file(), vec![b'x'; 1 << 20]).unwrap();
     assert_eq!(b.read(), Err(ReadFailure::TooLarge));
-    std::fs::write(b.file(), b"").unwrap();
+    write_mine(b.file(), b"").unwrap();
     assert_eq!(b.read(), Err(ReadFailure::Empty));
 }
 
@@ -166,7 +262,7 @@ fn the_size_limit_is_exact() {
 fn a_folder_at_the_file_name_is_not_a_regular_file() {
     let b = Base::new();
     b.ready();
-    std::fs::create_dir(b.file()).unwrap();
+    create_dir_mine(b.file()).unwrap();
     assert_eq!(b.read(), Err(ReadFailure::NotRegularFile));
 }
 
@@ -184,14 +280,14 @@ fn a_hard_linked_file_is_refused() {
 #[test]
 fn an_evidence_folder_that_is_not_owner_only_is_refused() {
     let b = Base::new();
-    std::fs::create_dir(b.app()).unwrap();
-    std::fs::create_dir(b.folder()).unwrap(); // inherited ACL / umask mode: not owner-only
+    create_dir_mine(b.app()).unwrap();
+    create_dir_mine(b.folder()).unwrap(); // inherited ACL / umask mode: not owner-only
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(b.folder(), std::fs::Permissions::from_mode(0o750)).unwrap();
     }
-    std::fs::write(b.file(), GOOD).unwrap();
+    write_mine(b.file(), GOOD).unwrap();
     assert_eq!(b.read(), Err(ReadFailure::FolderNotOwnerOnly));
 }
 
@@ -201,7 +297,7 @@ fn a_linked_component_is_refused() {
     let b = Base::new();
     let elsewhere = Base::new();
     elsewhere.with_file(GOOD);
-    std::fs::create_dir(b.app()).unwrap();
+    create_dir_mine(b.app()).unwrap();
     if !link_dir(&elsewhere.folder(), &b.folder()) {
         println!("NOT_RUN a_linked_component_is_refused (symbolic links not permitted here)");
         return;
@@ -336,7 +432,7 @@ fn rt02_a_file_replaced_after_it_was_opened_is_changed_during_read() {
     let result = read_under_observed(&b.0, &mut |step| {
         if step == "file-opened" {
             // same bytes, another file: only the identity differs
-            swapped = std::fs::rename(&file, &aside).is_ok() && std::fs::write(&file, GOOD).is_ok();
+            swapped = std::fs::rename(&file, &aside).is_ok() && write_mine(&file, GOOD).is_ok();
         }
     });
     if !swapped {
@@ -392,12 +488,12 @@ fn rt07_the_status_file_is_read_by_the_same_reader_and_only_under_its_own_name()
     b.with_file(GOOD);
     assert_eq!(read(&b), Err(ReadFailure::Missing), "the snapshot is not the status file");
     let status = b.folder().join(STATUS_FILE);
-    std::fs::write(&status, b"{\"status\":1}").unwrap();
+    write_mine(&status, b"{\"status\":1}").unwrap();
     assert_eq!(read(&b).as_deref(), Ok(&b"{\"status\":1}"[..]));
     assert_eq!(b.read().as_deref(), Ok(GOOD), "the snapshot read still gives the snapshot");
-    std::fs::write(&status, b"").unwrap();
+    write_mine(&status, b"").unwrap();
     assert_eq!(read(&b), Err(ReadFailure::Empty));
-    std::fs::write(&status, b"{}").unwrap();
+    write_mine(&status, b"{}").unwrap();
     if std::fs::hard_link(&status, b.0.join("status-second-name")).is_err() {
         println!("NOT_RUN rt07_status_hard_link (hard link not possible here)");
         return;
