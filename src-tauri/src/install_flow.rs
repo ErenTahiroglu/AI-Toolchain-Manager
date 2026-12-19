@@ -693,6 +693,7 @@ impl InstallService {
     ///   Native confirmation provenance is deferred work. This gate therefore never grants anything the flow did not already allow.
     /// * `GATE_REAL_OPERATION` is `false` because every real operation is closed elsewhere (`production_adapter_not_enabled`); this gate
     ///   handles the synthetic flow only. It is not a license to run a real operation, and the closure below does not depend on it.
+    ///
     /// The platform user verification does not exist yet, so D2 denies. No D0 grant can exist: the flow has no code that creates one.
     fn policy_gate(&self, b: &Binding) -> Result<(), &'static str> {
         use crate::confirmation_policy::{decide, Confirmation, Decision, Op, Request};
