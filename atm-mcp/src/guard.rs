@@ -97,6 +97,28 @@ impl Session {
     }
 }
 
+/// Frees an admitted id unless the line was queued (then the writer's dequeue hook frees it). It also covers a send future that is
+/// dropped before its first poll, and every early return before the queue.
+struct ReleaseGuard {
+    session: Arc<Session>,
+    id: Option<RequestId>,
+}
+
+impl ReleaseGuard {
+    /// The line was queued: the writer's dequeue hook now owns the release.
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.session.release(&id);
+        }
+    }
+}
+
 /// The id a server message answers, if it is a response or an error with an id.
 fn answered_id(item: &TxJsonRpcMessage<RoleServer>) -> Option<RequestId> {
     match item {
@@ -253,7 +275,11 @@ where
     }
 
     /// One line through the writer thread. `release` frees the id of the answered request, and ONLY through the writer's dequeue hook
-    /// (exactly once, right before the write starts), or directly when the line was never queued. Rejection replies never release.
+    /// (exactly once, right before the write starts), or directly when the line was never queued (including a future that is dropped
+    /// before its first poll: `ReleaseGuard`). Rejection replies never release.
+    ///
+    /// The write deadline counts from the START of the write, as published by the writer thread (`Writer::writing_since`), never from the
+    /// moment the line was queued: a host that reads steadily but slowly must not lose the session because lines wait in the queue.
     fn send_line(
         &self,
         item: TxJsonRpcMessage<RoleServer>,
@@ -265,19 +291,14 @@ where
             v.push(b'\n');
             v
         });
+        let mut guard = ReleaseGuard { session: Arc::clone(&session), id: id.clone() };
         async move {
             if session.is_dead() {
-                if let Some(id) = &id {
-                    session.release(id);
-                }
                 return Err(io_err(std::io::ErrorKind::BrokenPipe, "atm-mcp: session ended"));
             }
             let line = match encoded {
                 Ok(line) => line,
                 Err(_) => {
-                    if let Some(id) = &id {
-                        session.release(id);
-                    }
                     session.fail();
                     return Err(io_err(std::io::ErrorKind::InvalidData, "atm-mcp: answer not encodable"));
                 }
@@ -286,30 +307,32 @@ where
                 let s = Arc::clone(&session);
                 Box::new(move || s.release(&id)) as Box<dyn FnOnce() + Send>
             });
-            let ack = match session.writer.submit(line, hook) {
+            let mut ack = match session.writer.submit(line, hook) {
                 Ok(ack) => ack,
                 Err(_) => {
-                    // Never queued: the hook was dropped, so free the id here.
-                    if let Some(id) = &id {
-                        session.release(id);
-                    }
                     session.fail();
                     return Err(io_err(std::io::ErrorKind::BrokenPipe, "atm-mcp: writer ended"));
                 }
             };
-            match tokio::time::timeout(session.limits.write_deadline, ack).await {
-                Ok(Ok(Ok(()))) => Ok(()),
-                Ok(Ok(Err(e))) => {
-                    session.fail();
-                    Err(e)
-                }
-                Ok(Err(_)) => {
-                    session.fail();
-                    Err(io_err(std::io::ErrorKind::BrokenPipe, "atm-mcp: writer ended"))
-                }
-                Err(_) => {
-                    session.fail();
-                    Err(io_err(std::io::ErrorKind::TimedOut, "atm-mcp: stdout write deadline passed"))
+            // Queued: from here the dequeue hook owns the release.
+            guard.disarm();
+            loop {
+                match tokio::time::timeout(Duration::from_millis(50), &mut ack).await {
+                    Ok(Ok(Ok(()))) => return Ok(()),
+                    Ok(Ok(Err(e))) => {
+                        session.fail();
+                        return Err(e);
+                    }
+                    Ok(Err(_)) => {
+                        session.fail();
+                        return Err(io_err(std::io::ErrorKind::BrokenPipe, "atm-mcp: writer ended"));
+                    }
+                    Err(_) => {
+                        if session.writer.writing_since().is_some_and(|t| t.elapsed() > session.limits.write_deadline) {
+                            session.fail();
+                            return Err(io_err(std::io::ErrorKind::TimedOut, "atm-mcp: stdout write deadline passed"));
+                        }
+                    }
                 }
             }
         }
@@ -898,5 +921,53 @@ mod tests {
             "close returned only after the queued line was written"
         );
         send.await.unwrap().unwrap();
+    }
+
+    /// Each write takes 120 ms; never stuck, just slow.
+    struct Slow(Bytes);
+    impl Write for Slow {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(120));
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// CONTRACT (CR-01 review): the write deadline counts from the START of a write, not from queueing. Four answers queued behind a
+    /// slow-but-reading host (4 x 120 ms = 480 ms in total) all succeed with a 300 ms write deadline.
+    #[tokio::test]
+    async fn queue_time_does_not_count_against_the_write_deadline() {
+        let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
+        let w = Writer::spawn(Slow(Arc::clone(&bytes)), WRITER_BUDGET);
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, sup) = transport(rd, w, short(8));
+        for id in 1..=4 {
+            peer.write_all(&ping(id)).await.unwrap();
+        }
+        for id in 1..=4 {
+            assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(id));
+        }
+        let sends: Vec<_> = (1..=4).map(|id| tokio::spawn(t.send(answer(id)))).collect();
+        for s in sends {
+            s.await.unwrap().expect("a slow reader must not end the session");
+        }
+        assert!(!sup.is_terminal());
+        assert_eq!(bytes.lock().unwrap().iter().filter(|b| **b == b'\n').count(), 4);
+    }
+
+    /// CONTRACT (CR-01 review): a send future dropped before its first poll still frees the id (no leak into the admission watchdog).
+    #[tokio::test]
+    async fn a_send_future_dropped_before_its_first_poll_frees_the_id() {
+        let (w, _out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, sup) = transport(rd, w, short(8));
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        assert!(sup.is_active(&RequestId::Number(1)));
+        drop(t.send(answer(1)));
+        assert!(!sup.is_active(&RequestId::Number(1)));
     }
 }

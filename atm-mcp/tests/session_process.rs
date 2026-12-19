@@ -31,11 +31,12 @@ fn pipelining_below_at_and_above_the_admission_limit_answers_every_request_once(
         assert!(p.wait_lines(n, Duration::from_secs(20)), "n={n}: answers arrived");
         assert_one_answer_each(&mut p, 1..=n as i64);
         p.close_stdin();
-        let (out, _, _) = p.finish(OUTER);
+        let (out, parsed, _) = p.finish(OUTER);
+        assert_eq!(parsed.len(), n, "n={n}: no late or duplicate response after exit");
         report(&format!("pipelining n={n}"), &out, "");
         assert!(!out.killed && out.success, "n={n}: clean exit on EOF: {:?} {}", out.code, out.stderr);
         assert!(out.elapsed < Duration::from_secs(10), "n={n}: elapsed {:?}", out.elapsed);
-        assert!(out.peak_bytes.is_none_or(|b| b < MEMORY_BOUND));
+        assert!(out.memory_within(MEMORY_BOUND));
     }
 }
 
@@ -45,7 +46,7 @@ fn pipelining_below_at_and_above_the_admission_limit_answers_every_request_once(
 fn notification_pressure_creates_no_work_and_no_output() {
     let mut p = Proc::spawn(&[], Consumer::Normal);
     let flood: Vec<String> =
-        (0..3000).map(|i| notification(if i % 2 == 0 { "notifications/cancelled" } else { "notifications/progress" })).collect();
+        (0..3000).map(|i| notification(if i % 2 == 0 { "notifications/cancelled" } else { "notifications/progress" }, 1 + i % 7)).collect();
     p.send(&flood.join("\n"));
     p.send(&get(1));
     assert!(p.wait_lines(1, Duration::from_secs(20)));
@@ -55,7 +56,7 @@ fn notification_pressure_creates_no_work_and_no_output() {
     report("notification flood", &out, "");
     assert!(!out.killed && out.success, "{:?} {}", out.code, out.stderr);
     assert_eq!(parsed.len(), 1, "no output for notifications: {parsed:?}");
-    assert!(out.peak_bytes.is_none_or(|b| b < MEMORY_BOUND));
+    assert!(out.memory_within(MEMORY_BOUND));
 }
 
 /// A slow stdout consumer (4 KiB per 20 ms) still receives every answer in order, the child stays bounded and exits cleanly after EOF.
@@ -70,7 +71,7 @@ fn a_slow_stdout_consumer_gets_every_answer() {
     let (out, _, _) = p.finish(OUTER);
     report("slow consumer", &out, "");
     assert!(!out.killed && out.success, "{:?} {}", out.code, out.stderr);
-    assert!(out.peak_bytes.is_none_or(|b| b < MEMORY_BOUND));
+    assert!(out.memory_within(MEMORY_BOUND));
 }
 
 /// A stopped stdout consumer (the pipe stays open, nobody reads): the child must end ITSELF within the write deadline plus the shutdown
@@ -83,9 +84,9 @@ fn a_stopped_stdout_consumer_ends_the_child_in_bounded_time() {
     let (out, _, _) = p.finish(OUTER);
     report("stopped consumer", &out, "");
     assert!(!out.killed, "the child had to be killed by the outer supervisor: bound failed");
-    assert!(!out.success, "a session that lost its stdout must not report success");
+    assert!(matches!(out.code, Some(1) | Some(3)), "a session that lost its stdout ends with its own failure code, got {:?}", out.code);
     assert!(out.elapsed < END_BOUND, "elapsed {:?}", out.elapsed);
-    assert!(out.peak_bytes.is_none_or(|b| b < MEMORY_BOUND));
+    assert!(out.memory_within(MEMORY_BOUND));
 }
 
 /// EOF under back-pressure: stdout is stopped AND stdin is closed right after the requests. The child still ends itself in bounded time.
@@ -111,7 +112,7 @@ fn a_host_that_closes_stdout_mid_answer_ends_the_child() {
     let (out, _, raw) = p.finish(OUTER);
     report("stdout closed mid-answer", &out, &format!("lines_seen={}", raw.len()));
     assert!(!out.killed, "outer kill needed: bound failed");
-    assert!(!out.success);
+    assert!(matches!(out.code, Some(1) | Some(3)), "got {:?}", out.code);
     assert!(out.elapsed < END_BOUND, "elapsed {:?}", out.elapsed);
 }
 

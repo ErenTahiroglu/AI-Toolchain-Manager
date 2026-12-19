@@ -38,6 +38,7 @@ pub struct Proc {
     lines: Receiver<(Instant, String)>,
     stderr: Arc<Mutex<Vec<u8>>>,
     _held_stdout: Option<ChildStdout>,
+    reader: Option<std::thread::JoinHandle<()>>,
     pub started: Instant,
     pub got: Vec<(Instant, String)>,
     root: std::path::PathBuf,
@@ -52,6 +53,16 @@ pub struct Outcome {
     pub elapsed: Duration,
     pub peak_bytes: Option<u64>,
     pub stderr: String,
+}
+
+impl Outcome {
+    /// Memory regression bound. On Windows a missing sample is a failure (the peak working set always exists); elsewhere `ps` may be absent.
+    pub fn memory_within(&self, bound: u64) -> bool {
+        match self.peak_bytes {
+            Some(b) => b < bound,
+            None => !cfg!(windows),
+        }
+    }
 }
 
 impl Proc {
@@ -101,11 +112,12 @@ impl Proc {
 
         let (line_tx, lines) = channel();
         let mut held = None;
+        let mut reader = None;
         match consumer {
             Consumer::Stopped => held = Some(stdout),
             other => {
                 let mut stdout = stdout;
-                std::thread::spawn(move || {
+                reader = Some(std::thread::spawn(move || {
                     let mut pending: Vec<u8> = Vec::new();
                     let mut chunk = [0u8; 4096];
                     let mut total = 0usize;
@@ -129,10 +141,10 @@ impl Proc {
                             _ => {}
                         }
                     }
-                });
+                }));
             }
         }
-        Proc { child, input: Some(in_tx), lines, stderr, _held_stdout: held, started, got: Vec::new(), root, peak_sample: 0 }
+        Proc { child, input: Some(in_tx), lines, stderr, _held_stdout: held, reader, started, got: Vec::new(), root, peak_sample: 0 }
     }
 
     pub fn send(&self, text: &str) {
@@ -208,7 +220,7 @@ impl Proc {
             match self.child.try_wait() {
                 Ok(Some(s)) => break Some(s),
                 Ok(None) => {}
-                Err(_) => break None,
+                Err(e) => panic!("supervisor cannot observe the child: {e}"),
             }
             if Instant::now() >= end {
                 killed = true;
@@ -219,8 +231,16 @@ impl Proc {
         };
         let elapsed = self.started.elapsed();
         self.sample_memory();
-        // Let the reader thread deliver what the pipe still holds.
-        std::thread::sleep(Duration::from_millis(100));
+        // The child is gone, so its stdout pipe reaches EOF: wait for the reader thread (bounded) so no line is missed.
+        if let Some(handle) = self.reader.take() {
+            let join_end = Instant::now() + Duration::from_secs(5);
+            while !handle.is_finished() && Instant::now() < join_end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
         self.drain();
         let stderr = String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned();
         let parsed: Vec<Value> = self.got.iter().filter_map(|(_, l)| serde_json::from_str(l).ok()).collect();
@@ -305,8 +325,8 @@ pub fn native(id: i64) -> String {
     call(id, "atm_checkpoint_summary_v2", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 77, "runAttempt": 3}))
 }
 
-pub fn notification(method: &str) -> String {
-    json!({"jsonrpc": "2.0", "method": method, "params": {"requestId": 1}}).to_string()
+pub fn notification(method: &str, request_id: i64) -> String {
+    json!({"jsonrpc": "2.0", "method": method, "params": {"requestId": request_id}}).to_string()
 }
 
 pub fn report(name: &str, out: &Outcome, extra: &str) {

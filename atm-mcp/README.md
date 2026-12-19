@@ -151,7 +151,7 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
     deviation from the MCP cancellation text ("SHOULD NOT answer"): a cancelled request is still answered, because rmcp 3.9 would otherwise
     discard the answer and leave the slot charged.
   - **Writer.** One writer thread owns stdout. `send` completes when the line is written and flushed. A failed, partial or late (5 s) write
-    ends the session and nothing is written after it. Queued bytes are capped at 8 x 65,836 + 16 KiB. `close` waits for the queue, at most 2 s.
+    ends the session and nothing is written after it. The 5 s counts from the START of that write, not from queueing, so a host that reads slowly but steadily keeps its session. Queued bytes are capped at 8 x 65,836 + 16 KiB. `close` waits for the queue, at most 2 s.
   - **Native reads.** `atm_checkpoint_summary_v2` and `atm_proposal_status_v1` read a file on the blocking pool (2 permits; the pool has 3 threads,
     one is the stdin read). Arguments are checked inline first. With no free permit, or after 10 s, the request is answered `ATM_INTERNAL`;
     catalog tools keep answering meanwhile. A blocked OS call is NOT cancelled; the worker keeps its permit until the call returns.
@@ -159,6 +159,10 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
     when: the oldest admitted request is older than 20 s, a native worker ran longer than 30 s, one stdout write ran longer than 6 s, or
     the session ended and the process is still alive after 8 s (rmcp drain 5 s + close 2 s + 1 s). Honest limit: on Windows the process
     teardown itself can stall behind a thread in an uninterruptible call; the supervising host must also be able to terminate the child.
+  - **Unanswered requests.** An admitted request that never gets an answer (an SDK handler that panics or drops its reply) keeps its slot,
+    and after 20 s the watchdog ends the process with exit code 3. That is deliberate: there is no silent slot release.
+  - **Accepted limit.** While all 8 slots are open the guard does not read stdin, so it also does not notice EOF; the 8 s shutdown clock
+    starts when EOF is read, and the 20 s admission bound covers the time before that.
   - **Exit codes.** 0 clean end, 1 error or a failed write, 2 invalid embedded catalog, 3 watchdog.
   - **Tests.** Unit: `src/guard.rs`, `src/writer.rs`, `src/supervisor.rs`. Process (real child, real pipes, independent supervisor in
     `tests/supervised/`): `tests/session_process.rs` (production binary) and `tests/session_delay.rs` (feature `supervised-tests`, which adds

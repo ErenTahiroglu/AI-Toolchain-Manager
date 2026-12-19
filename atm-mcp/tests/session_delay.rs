@@ -28,7 +28,8 @@ fn a_duplicate_active_id_gets_one_answer_and_the_id_is_reusable_afterwards() {
     assert!(p.wait_lines(2, Duration::from_secs(10)));
     assert_eq!(p.answers_for(1), 2);
     p.close_stdin();
-    let (out, _, _) = p.finish(OUTER);
+    let (out, parsed, _) = p.finish(OUTER);
+    assert_eq!(parsed.iter().filter(|v| v["id"] == serde_json::json!(1)).count(), 2, "one answer per admitted request, none late");
     report("duplicate active id", &out, "");
     assert!(!out.killed && out.success, "{:?} {}", out.code, out.stderr);
 }
@@ -39,8 +40,12 @@ fn a_duplicate_active_id_gets_one_answer_and_the_id_is_reusable_afterwards() {
 #[test]
 fn cancellation_while_admission_is_full_never_loses_or_doubles_an_answer() {
     let mut p = Proc::spawn(&[("ATM_TEST_HANDLER_DELAY_MS", "600")], Consumer::Normal);
-    let mut lines: Vec<String> = (1..=9).map(get).collect();
-    lines.extend((1..=9).map(|_| notification("notifications/cancelled")));
+    // Each cancel follows its own request at once, while that request's handler still sleeps (ids 1..=7 are read before the table is full).
+    let mut lines: Vec<String> = Vec::new();
+    for id in 1..=9 {
+        lines.push(get(id));
+        lines.push(notification("notifications/cancelled", id));
+    }
     p.send(&lines.join("\n"));
     assert!(p.wait_lines(9, Duration::from_secs(20)), "all nine answers");
     for id in 1..=9 {
@@ -58,6 +63,7 @@ fn cancellation_while_admission_is_full_never_loses_or_doubles_an_answer() {
 #[test]
 fn a_stuck_native_read_does_not_block_catalog_answers_and_is_answered_at_its_deadline() {
     let mut p = Proc::spawn(&[("ATM_TEST_NATIVE_DELAY_MS", "15000")], Consumer::Normal);
+    let sent_at = std::time::Instant::now();
     p.send(&native(1));
     std::thread::sleep(Duration::from_millis(300));
     p.send(&get(2));
@@ -68,7 +74,7 @@ fn a_stuck_native_read_does_not_block_catalog_answers_and_is_answered_at_its_dea
     let r = p.responses();
     let native_answer = r.iter().find(|v| v["id"] == serde_json::json!(1)).expect("answer for 1");
     assert!(is_internal_error(native_answer), "{native_answer}");
-    let waited = p.got.last().map(|(t, _)| t.duration_since(p.started)).unwrap();
+    let waited = p.got.last().map(|(t, _)| t.duration_since(sent_at)).unwrap();
     assert!(waited >= Duration::from_secs(9) && waited < Duration::from_secs(14), "answered after {waited:?}");
     p.close_stdin();
     let (out, _, _) = p.finish(OUTER);
@@ -82,12 +88,12 @@ fn a_stuck_native_read_does_not_block_catalog_answers_and_is_answered_at_its_dea
 /// answered `ATM_INTERNAL` at once. No more than 2 native workers ever run.
 #[test]
 fn native_workers_are_bounded_by_the_permit_count() {
-    let mut p = Proc::spawn(&[("ATM_TEST_NATIVE_DELAY_MS", "1500")], Consumer::Normal);
+    let mut p = Proc::spawn(&[("ATM_TEST_NATIVE_DELAY_MS", "5000")], Consumer::Normal);
     let burst: Vec<String> = (1..=6).map(native).collect();
     p.send(&burst.join("\n"));
     assert!(p.wait_lines(4, Duration::from_secs(5)), "the four refused requests are answered at once");
     assert!(p.responses().iter().all(is_internal_error));
-    assert!(p.wait_lines(6, Duration::from_secs(10)), "the two permitted reads finish");
+    assert!(p.wait_lines(6, Duration::from_secs(15)), "the two permitted reads finish");
     let served = p.responses().iter().filter(|v| !is_internal_error(v)).count();
     assert_eq!(served, 2, "exactly NATIVE_PERMITS requests were served");
     p.close_stdin();
