@@ -30,7 +30,7 @@ The tool stays WITHHELD from the default build. In the CI-only `synthetic-e2e` s
   (`STATUS_RECEIPT_MISMATCH`). The answer states what was compared (`correlation`: NOT_REQUESTED, OPERATION_PINNED, RECEIPT_MATCHED, both).
 - Consistency: `COMPLETED` and `ALREADY_APPLIED` cannot report a rollback that ran. The desktop writer enforces the same rule; `parity.rs` pins
   one rule text.
-- The chain test computes the reference itself from the desktop step's values and compares the receipt digest that the desktop printed.
+- The chain test computes the reference from the desktop step's three values and compares the receipt digest that the desktop printed. It uses the same `operation_ref` function as the reader, so the function itself is pinned by a known-answer vector computed with an independent implementation (`t7_the_operation_reference_has_a_pinned_known_answer`).
 
 Outcome matrix (tool answer by caller input and record): no pin / no receipt -> reported; matching pin -> reported; other operation -> OPERATION_MISMATCH;
 matching receipt -> reported; other or missing receipt -> RECEIPT_MISMATCH; malformed value -> input error.
@@ -40,3 +40,7 @@ NOT closed, stated:
 - A receipt digest is compared as a value. This server does not verify that it belongs to a real, verified receipt.
 - The record is same-user writable and unattested. A client must pin the reference after the first observation; nothing forces it to.
 - No real operation exists. CR-05 stays open for the default build until the desktop exposes the reference through a human path.
+- `operationRef` is NOT proof that a result belongs to the operation the person confirmed. It is a hash of three fields of one unattested, same-user
+  writable record. It detects that the record changed between two reads; a program of the same user can write a record and a matching reference.
+  Name it a "record reference", not an authentication.
+- The file holds only the latest record. A pin for an earlier operation answers `STATUS_OPERATION_MISMATCH` from then on; there is no history.

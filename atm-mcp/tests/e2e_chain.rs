@@ -116,7 +116,7 @@ fn e2e_chain_3_status() {
     // T7 / CR-05: the exact operation and the receipt digest. The expected reference is computed HERE from the three values that the
     // desktop step produced, not read back from the reader's answer.
     let expected_ref = atm_mcp::status::operation_ref(&selector, &plan, &operation);
-    assert_eq!(v["observation"]["operationRef"], expected_ref.as_str(), "the reader's reference is the independently computed one");
+    assert_eq!(v["observation"]["operationRef"], expected_ref.as_str(), "the reader's reference equals the reference computed from the desktop step's three values (the digest itself is pinned by a known-answer test in status.rs)");
     assert_eq!(v["observation"]["result"]["receiptDigest"], receipt.as_str(), "the receipt digest is the one the desktop printed");
     let both = ask_with(Some(&expected_ref), Some(&receipt));
     assert_eq!(both["statusState"], "DESKTOP_REPORTED", "{both}");

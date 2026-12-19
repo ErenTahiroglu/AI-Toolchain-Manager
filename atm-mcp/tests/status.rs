@@ -297,3 +297,11 @@ fn t7_the_tool_answers_with_the_new_closed_reasons() {
     let v = tools::proposal_status(&b, || Ok(COMPLETED.as_bytes().to_vec()), Some(NOW)).unwrap();
     not_assessed(&v, "STATUS_RECEIPT_MISMATCH");
 }
+
+/// Known-answer vector, computed with an independent implementation (Python hashlib over the documented byte string), so a change of the
+/// domain text, the field order or the separator is caught. The reader and the chain test share `operation_ref`; this test does not.
+#[test]
+fn t7_the_operation_reference_has_a_pinned_known_answer() {
+    let got = atm_mcp::status::operation_ref(&"a".repeat(64), &"b".repeat(64), &"c".repeat(32));
+    assert_eq!(got, "7b6504ebfe7e66020b60dffe64cdaf9d17217b4f477bee121f2fed85f93b0afc");
+}

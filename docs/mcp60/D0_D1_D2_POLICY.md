@@ -17,7 +17,8 @@ Engine: `src-tauri/src/confirmation_policy.rs` (std only). Tests: `confirmation_
   contains no policy symbol (`atm-mcp/tests/source_scan.rs`), and its tool list has no policy tool.
 - Onboarding can choose D1 or D2 only. D0 needs a mode change with BOTH affirmative steps and no pre-checked box, and a grant needs them again.
 - A grant is bounded: at most 8 hours, at most 5 operations, at most 8 catalog ids, at least one operation kind. It ends at its expiry second exactly.
-- A mode change, or a grant revocation, starts a new epoch. A grant of an older epoch is dead even if it is copied back.
+- A mode change, or a grant revocation, starts a new epoch. The epoch only grows, also across a revocation of the whole policy and a new onboarding
+  (`Revoked` keeps the last epoch). A grant of an older epoch is dead even if it is copied back.
 - A clock that went backwards (now before the grant time) denies.
 - A denied or out-of-scope request never uses up a grant.
 - The stored text is closed and strict (`parse`): a duplicate or unknown key, a bad number, a grant outside its bounds, or a grant in a non-D0 mode is corrupt.
@@ -45,3 +46,11 @@ Read-only MCP cancellation (CR-01) must not be copied: a cancelled read has no s
 6. A policy change (mode change, revocation) while an operation is in flight does not abort the operation after the boundary; it takes effect
    for the next request. A D0 grant is consumed at the decision, not at completion, so a crash cannot reuse it.
 7. An MCP cancellation notification can never cancel or authorize a write; it only retires the MCP request that carried it.
+
+## Limits found by the independent-style review (EGM design reviewer, 2026-12-19)
+- D0 changes no behaviour today: `ConsentBook::confirm` already requires the acknowledgement, and the gate states `per_operation_native: true`.
+  When a real dialog exists, that value MUST come from the dialog, or D0 and D1 collapse. Safe now; a risk for later phases.
+- `Origin` and `D0Acknowledgement` are plain values: the two-step guarantee is only as strong as the future UI call sites. Not enforced by type.
+- The stored text has no integrity protection; persistence (not built) must add it before a grant may be read from disk.
+- A clock set back after the grant time but before its expiry extends the grant, still bounded by the 8-hour and 5-operation caps. A grant is spent at the
+  decision, so a later `busy` refusal still uses it (by design: a crash cannot reuse it).

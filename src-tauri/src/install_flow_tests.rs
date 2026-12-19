@@ -1628,7 +1628,7 @@ fn t8_a_policy_that_is_not_active_or_is_stricter_than_this_flow_denies_before_an
         ("missing", Record::Missing),
         ("corrupt", Record::Corrupt),
         ("unsupported", Record::Unsupported { version: 7 }),
-        ("revoked", Record::Revoked),
+        ("revoked", Record::Revoked { last_epoch: 1 }),
         ("d2", d2),
     ] {
         let l = lab();

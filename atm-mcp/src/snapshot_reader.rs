@@ -19,7 +19,7 @@
 //! macOS `openat` with `O_NOFOLLOW`). A folder that is renamed or replaced at the same name after it was checked therefore cannot
 //! redirect the read. Every opened folder and the file must be on a LOCAL volume (Windows: no `FILE_REMOTE_DEVICE`; macOS: `MNT_LOCAL`),
 //! and the file must be on the same volume as the evidence folder. The evidence folder must be owner-only: Windows: owner SID = the
-//! user (or the default owner) of this process's token AND the DACL is exactly `OWNER_ONLY_SDDL`; macOS: owned by the effective user,
+//! user of this process's token AND the DACL is exactly `OWNER_ONLY_SDDL`; macOS: owned by the effective user,
 //! no group/other mode bit and no ALLOW entry in its extended ACL. File identity is the 128-bit `FILE_ID_INFO` on Windows.
 //!
 //! Test seam: `read_under` takes the base explicitly (a disposable root in tests); `read_under_observed` adds a step callback so that a
@@ -692,7 +692,7 @@ mod os {
         Ok(!token_sid.is_null() && unsafe { EqualSid(token_sid, sid) } != 0)
     }
 
-    /// CR-02: the file's owner satisfies the same principal rule as the evidence folder (this process's user, or its default owner).
+    /// CR-02: the file's owner satisfies the same principal rule as the evidence folder (this process's user).
     pub fn is_owned_by_principal(f: &File) -> Result<bool, ReadFailure> {
         let mut owner: *mut c_void = null_mut();
         let mut sd: *mut c_void = null_mut();
@@ -706,7 +706,7 @@ mod os {
         Ok(super::owner_principal_accepted(token_sid_is(&token, TOKEN_USER_CLASS, owner)?))
     }
 
-    /// Exact rule: the owner is this process's user (or its default owner) AND the DACL rendered as SDDL equals `OWNER_ONLY_SDDL`.
+    /// Exact rule: the owner is this process's user AND the DACL rendered as SDDL equals `OWNER_ONLY_SDDL`.
     pub fn is_owner_only(dir: &File) -> Result<bool, ReadFailure> {
         let mut owner: *mut c_void = null_mut();
         let mut dacl: *mut c_void = null_mut();

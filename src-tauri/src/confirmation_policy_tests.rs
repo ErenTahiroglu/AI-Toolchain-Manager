@@ -57,7 +57,7 @@ fn a_missing_corrupt_unsupported_or_revoked_policy_denies_everything_even_with_f
         (Record::Missing, Deny::NotOnboarded),
         (Record::Corrupt, Deny::PolicyCorrupt),
         (Record::Unsupported { version: 9 }, Deny::PolicyUnsupported),
-        (Record::Revoked, Deny::PolicyRevoked),
+        (Record::Revoked { last_epoch: 4 }, Deny::PolicyRevoked),
     ];
     for (rec, why) in cases {
         let o = decide(&rec, &req("synthetic-hello", Op::Install, T0, VERIFIED));
@@ -236,4 +236,20 @@ fn an_unusable_policy_cannot_be_changed_in_place() {
     }
     assert_eq!(set_mode(&Record::Missing, Origin::LocalHuman, Mode::D1Standard, None), Err(Refusal::NotOnboarded));
     assert_eq!(revoke_policy(&Record::Missing, Origin::LocalHuman), Err(Refusal::NotOnboarded));
+}
+
+#[test]
+fn a_grant_from_before_a_revocation_never_comes_back_after_onboarding_again() {
+    let old = d0_with_grant(600, 3);
+    let Record::Active(old_active) = &old else { panic!() };
+    let gone = revoke_policy(&old, Origin::LocalHuman).unwrap();
+    assert_eq!(gone, Record::Revoked { last_epoch: old_active.epoch });
+    let again = onboard(&gone, Origin::LocalHuman, Mode::D1Standard).unwrap();
+    let back = set_mode(&again, Origin::LocalHuman, Mode::D0NoAdditional, Some(BOTH_STEPS)).unwrap();
+    let (Record::Active(a), Some(g)) = (&back, old_active.grant.clone()) else { panic!() };
+    assert!(a.epoch > old_active.epoch, "the epoch only grows");
+    // the old grant text, put back into the new record, is dead
+    let forged = Record::Active(Active { grant: Some(g), ..a.clone() });
+    assert_eq!(denied(&decide(&forged, &req("synthetic-hello", Op::Install, T0 + 1, NONE))), Deny::NeedsNativeConfirmation);
+    assert_eq!(revoke_policy(&Record::Corrupt, Origin::LocalHuman), Err(Refusal::PolicyUnusable));
 }

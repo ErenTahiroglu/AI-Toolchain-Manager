@@ -497,7 +497,7 @@ impl DirImp {
     }
 
     /// Reads the owner and the DACL back. The DACL must be exactly the owner-only protected form that was requested (CR-02), AND the owner
-    /// must be this process's user or its default owner (the same rule as the `atm-mcp` reader).
+    /// must be this process's user (the same rule as the `atm-mcp` reader).
     pub fn verify_owner_only(&self) -> Result<(), FsError> {
         let mut sd: *mut c_void = null_mut();
         let mut dacl: *mut c_void = null_mut();

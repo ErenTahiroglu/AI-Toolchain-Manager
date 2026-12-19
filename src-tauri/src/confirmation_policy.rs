@@ -79,7 +79,10 @@ pub enum Record {
         version: u32,
     },
     /// The person revoked the whole policy; nothing proceeds until onboarding is done again.
-    Revoked,
+    /// Carries the last epoch, so that a later onboarding continues the count and an old grant can never match again.
+    Revoked {
+        last_epoch: u64,
+    },
     Active(Active),
 }
 
@@ -122,7 +125,7 @@ fn human(origin: Origin) -> Result<(), Refusal> {
 fn active(rec: &Record) -> Result<&Active, Refusal> {
     match rec {
         Record::Active(a) => Ok(a),
-        Record::Missing | Record::Revoked => Err(Refusal::NotOnboarded),
+        Record::Missing | Record::Revoked { .. } => Err(Refusal::NotOnboarded),
         Record::Corrupt | Record::Unsupported { .. } => Err(Refusal::PolicyUnusable),
     }
 }
@@ -131,14 +134,19 @@ fn active(rec: &Record) -> Result<&Active, Refusal> {
 pub fn onboard(rec: &Record, origin: Origin, mode: Mode) -> Result<Record, Refusal> {
     human(origin)?;
     match rec {
-        Record::Missing | Record::Revoked => {}
+        Record::Missing | Record::Revoked { .. } => {}
         Record::Active(_) => return Err(Refusal::AlreadyOnboarded),
         Record::Corrupt | Record::Unsupported { .. } => return Err(Refusal::PolicyUnusable),
     }
     if mode == Mode::D0NoAdditional {
         return Err(Refusal::ModeNotAllowedHere);
     }
-    Ok(Record::Active(Active { mode, epoch: 1, grant: None }))
+    // the epoch never goes back: after a revocation it continues from the last one
+    let epoch = match rec {
+        Record::Revoked { last_epoch } => last_epoch.saturating_add(1),
+        _ => 1,
+    };
+    Ok(Record::Active(Active { mode, epoch, grant: None }))
 }
 
 /// A change of mode starts a new epoch and drops every grant. D0 needs both affirmative steps and no pre-checked box.
@@ -201,8 +209,9 @@ pub fn revoke_grant(rec: &Record, origin: Origin) -> Result<Record, Refusal> {
 pub fn revoke_policy(rec: &Record, origin: Origin) -> Result<Record, Refusal> {
     human(origin)?;
     match rec {
-        Record::Missing => Err(Refusal::NotOnboarded),
-        _ => Ok(Record::Revoked),
+        Record::Missing | Record::Revoked { .. } => Err(Refusal::NotOnboarded),
+        Record::Corrupt | Record::Unsupported { .. } => Err(Refusal::PolicyUnusable),
+        Record::Active(a) => Ok(Record::Revoked { last_epoch: a.epoch }),
     }
 }
 
@@ -290,7 +299,7 @@ pub fn decide(rec: &Record, req: &Request<'_>) -> Outcome {
         Record::Missing => return deny(rec, Deny::NotOnboarded),
         Record::Corrupt => return deny(rec, Deny::PolicyCorrupt),
         Record::Unsupported { .. } => return deny(rec, Deny::PolicyUnsupported),
-        Record::Revoked => return deny(rec, Deny::PolicyRevoked),
+        Record::Revoked { .. } => return deny(rec, Deny::PolicyRevoked),
         Record::Active(a) => a,
     };
     match a.mode {
