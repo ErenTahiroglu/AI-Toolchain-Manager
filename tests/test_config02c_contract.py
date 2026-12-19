@@ -392,7 +392,7 @@ class Evidence(unittest.TestCase):
     def test_the_ci_step_runs_the_gate_for_both_operating_systems_and_uploads_the_lines(self):
         ci = read(".github/workflows/ci.yml")
         for needle in (
-            "CONFIG02C_RESULTS=", "cargo test --target ${{ matrix.target }} config02c -- --nocapture --test-threads=1", "npx vitest run src/FileSnapshot.test.tsx --reporter=verbose",
+            "CONFIG02C_RESULTS=", "cargo test --locked --target ${{ matrix.target }} config02c -- --nocapture --test-threads=1", "npx vitest run src/FileSnapshot.test.tsx --reporter=verbose",
             "tools/config02c_results_check.py", "tests/config02c_expected_results.json", "config02c-results-${{ matrix.name }}", "OSNAME=windows", "OSNAME=macos",
         ):
             self.assertIn(needle, ci, needle)
