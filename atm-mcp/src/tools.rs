@@ -953,3 +953,34 @@ pub fn dispatch(name: &str, args: &Map<String, Value>) -> Option<Result<(Value, 
         }
     }))
 }
+
+/// CR-01: how the server runs one tool call. `Native` work reads a file and may block a thread for an unbounded time, so the server runs
+/// it off the runtime thread. Arguments are validated inline BEFORE a worker is taken (the same validation code, with a reader that
+/// is never called), so an invalid argument is answered at once even while a native read is stuck.
+pub enum Plan {
+    Ready(Result<(Value, usize), ToolError>),
+    Native(Box<dyn FnOnce() -> Result<(Value, usize), ToolError> + Send>),
+}
+
+/// `None` means "unknown tool", as for [`dispatch`].
+pub fn plan(name: &str, args: &Map<String, Value>) -> Option<Plan> {
+    let probe = match name {
+        T_CHECKPOINT_V2 => checkpoint_v2(args, || Err(ReadFailure::Missing), None),
+        T_PROPOSAL_STATUS => proposal_status(args, || Err(ReadFailure::Missing), None),
+        _ => return dispatch(name, args).map(Plan::Ready),
+    };
+    Some(match probe {
+        Err(e) => Plan::Ready(Err(e)),
+        Ok(_) => {
+            let owned = args.clone();
+            let name = name.to_string();
+            Plan::Native(Box::new(move || {
+                #[cfg(feature = "supervised-tests")]
+                if let Some(delay) = crate::test_hooks::native_delay() {
+                    std::thread::sleep(delay);
+                }
+                dispatch(&name, &owned).unwrap_or(Err(ToolError { code: "ATM_INTERNAL", field: None }))
+            }))
+        }
+    })
+}

@@ -61,10 +61,19 @@ fn t22c_no_forbidden_apis_in_the_package_source() {
     // S2-C2: the ONE reader file may use the read-side file API, OS extensions and FFI; every other token stays forbidden there too
     // (RT-02: also the environment), and `reader_file_is_read_only_and_every_unsafe_has_a_safety_comment` pins what it may do.
     let reader_exempt = ["std::fs", "std::os::", "File::", "OpenOptions", "unsafe"];
+    // CR-01: the blocking pool is used in exactly one file, `server.rs`, for the native reads (`tools::Plan::Native`).
+    let blocking_exempt = ["spawn_blocking"];
     for (name, src) in sources() {
         let c = code(&src).replace("std::process::exit", "EXIT_ONLY");
         for f in forbidden {
             if name == "snapshot_reader.rs" && reader_exempt.contains(&f) {
+                continue;
+            }
+            if name == "server.rs" && blocking_exempt.contains(&f) {
+                continue;
+            }
+            // CR-01: the feature-gated test hooks read the environment; no other file may.
+            if name == "test_hooks.rs" && f == "std::env::" {
                 continue;
             }
             assert!(!c.contains(f), "{name} contains forbidden API {f:?}");
@@ -81,6 +90,10 @@ fn reader_file_is_read_only_and_every_unsafe_has_a_safety_comment() {
         if name != "snapshot_reader.rs" {
             let c = code(src);
             for token in ["std::fs", "std::env::", "std::os::", "OpenOptions", "unsafe", "extern \"", "#[link"] {
+                // CR-01: the feature-gated test hooks (pinned by `test_hooks_are_feature_gated_and_confined_to_their_own_file`) read env.
+                if name == "test_hooks.rs" && token == "std::env::" {
+                    continue;
+                }
                 assert!(!c.contains(token), "{name} contains {token:?}; only snapshot_reader.rs may");
             }
         }
@@ -204,7 +217,10 @@ fn t20b_stdout_discipline_is_enforced_by_lint_and_main_writes_only_to_stderr() {
     let main = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")).unwrap();
     assert!(main.contains("#![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]"));
     assert!(main.contains("std::io::stderr()"));
-    assert!(!main.contains("stdout()") || main.contains("tokio::io::stdout()"), "main may use stdout only as the transport writer");
+    // CR-01: one writer thread owns stdout. `std::io::stdout()` may appear in main only as the sink handed to `Writer::spawn`.
+    let code_main = code(&main);
+    assert_eq!(code_main.matches("stdout()").count(), 1, "main may name stdout exactly once");
+    assert!(code_main.contains("Writer::spawn(std::io::stdout(), WRITER_BUDGET)"), "main may use stdout only as the writer sink");
     // the panic hook prints a fixed text and never the payload
     assert!(main.contains("set_hook(Box::new(|_|"), "panic hook must ignore the payload");
     assert!(!main.contains("PanicInfo") && !main.contains("PanicHookInfo"));
@@ -282,14 +298,15 @@ fn rt07_the_synthetic_e2e_feature_is_pinned() {
     let toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let features = toml.split("[features]\n").nth(1).expect("features section").split("\n[").next().unwrap();
     let keys: Vec<&str> = features.lines().filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty()).collect();
-    assert_eq!(keys, ["default = []", "synthetic-e2e = []"]);
+    assert_eq!(keys, ["default = []", "synthetic-e2e = []", "supervised-tests = []"]);
     let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
     assert!(lib.contains(
         "#[cfg(all(feature = \"synthetic-e2e\", not(debug_assertions)))]\ncompile_error!(\"synthetic-e2e is a CI test feature; it must never be part of a release build\");"
     ));
     let mut sites = 0;
     for (name, src) in sources() {
-        let n = code(&src).matches("feature = \"").count();
+        // CR-01: the `supervised-tests` switches are pinned by `test_hooks_are_feature_gated_and_confined_to_their_own_file`.
+        let n = code(&src).replace("feature = \"supervised-tests\"", "").matches("feature = \"").count();
         match name.as_str() {
             "lib.rs" => assert_eq!(n, 1, "lib.rs: only the release guard"),
             "tools.rs" => {
@@ -302,4 +319,34 @@ fn rt07_the_synthetic_e2e_feature_is_pinned() {
         sites += n;
     }
     assert_eq!(sites, 3);
+}
+
+/// CR-01 / CR-04: the delay hooks exist only behind the non-default feature `supervised-tests`, and no production file names them.
+#[test]
+fn test_hooks_are_feature_gated_and_confined_to_their_own_file() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    assert!(lib.contains("#[cfg(feature = \"supervised-tests\")]\npub mod test_hooks;"), "test_hooks must be declared behind its feature");
+    let toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(toml.contains("supervised-tests = []"));
+    let default_line = toml.lines().find(|l| l.starts_with("default")).expect("default features line");
+    assert_eq!(default_line.replace(' ', ""), "default=[]", "no test feature may be default");
+    assert!(toml.contains("name = \"session_delay\"\nrequired-features = [\"supervised-tests\"]"));
+    for (name, src) in sources() {
+        let c = code(&src);
+        if name != "test_hooks.rs" {
+            assert!(!c.contains("ATM_TEST_"), "{name} names a test hook variable");
+            // every use of the hooks is behind the feature attribute on the line before it
+            for (i, line) in c.lines().enumerate() {
+                if line.contains("test_hooks::") && !line.trim_start().starts_with("pub mod") {
+                    let before = c.lines().nth(i.saturating_sub(1)).unwrap_or("");
+                    let before2 = c.lines().nth(i.saturating_sub(2)).unwrap_or("");
+                    assert!(
+                        before.contains("supervised-tests") || before2.contains("supervised-tests") || line.contains("supervised-tests"),
+                        "{name}: test hook use without the feature gate: {line}"
+                    );
+                }
+            }
+        }
+    }
 }

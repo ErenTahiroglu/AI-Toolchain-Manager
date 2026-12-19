@@ -1,4 +1,4 @@
-//! Wire guard: a thin `rmcp::transport::Transport` shim for the two Phase 0 review caveats.
+//! Wire guard: a thin `rmcp::transport::Transport` shim.
 //!
 //! WHY IT EXISTS. rmcp 3.9.0 parses each stdin line with `serde_json` straight into typed messages, where JSON objects are maps: a duplicate
 //! key (envelope or inside `arguments`) is collapsed (last value wins) before any application code runs, and the SDK's own line cap defaults to
@@ -9,36 +9,38 @@
 //!      nesting deeper than `MAX_DEPTH`;
 //!   3. only then lets `serde_json` build the SDK's own typed message, which the SDK dispatches (lifecycle, eras, discover and tools stay
 //!      entirely in rmcp);
-//!   4. sends through the SDK's own `AsyncRwTransport` writer (its codec produces one compact line per message).
+//!   4. sends every line through the ONE `writer::Writer` thread (same bytes as rmcp's codec: compact JSON plus `\n`).
 //!
 //! It does not implement JSON-RPC semantics. Rejections are answered with a fixed `-32600` error that carries the request id when the frame
-//! has exactly one readable `id`; otherwise the frame is dropped (the same behavior as the SDK for unreadable input).
+//! has exactly one readable `id` and that id is not active; otherwise the frame is dropped.
 //!
-//! SESSION BOUNDS (RT-04). rmcp 3.9.0 spawns one handler task and one response-send task per request without a session cap, and its
-//! cancellation table is keyed by request id (a second request with an active id replaces the first entry). This shim bounds that from
-//! the outside:
+//! SESSION BOUNDS (RT-04, CR-01).
 //!   5. ADMISSION: at most `Limits::max_in_flight` requests are handed to the SDK at a time. While the limit is reached, stdin is NOT read
-//!      (the OS pipe applies back-pressure to the client). A slot is released when the response or error for its id has been written, or
-//!      after `Limits::slot_ttl` (rmcp drops the response of a request a legacy peer cancelled, so a slot must not wait for it forever).
-//!   6. ACTIVE IDS: a request whose id is still active is dropped without an answer, so every id gets exactly one answer, from the first
-//!      request.
-//!   7. WRITES: every write (responses and rejection replies) must finish within `Limits::write_deadline`. A write that does not finish
-//!      (stdout not read) fails and ends the session: `receive` then reports the end of input, rmcp drains for at most 5 s, and `close`
-//!      is bounded by `Limits::close_deadline`. So memory is bounded by `max_in_flight` handlers and answers, and shutdown by about
-//!      `write_deadline + 5 s + close_deadline`.
+//!      (the OS pipe applies back-pressure to the client). A request stays charged until ITS OWN answer is taken by the writer thread
+//!      (the id is freed right before the write starts, so a client that has read the answer can reuse the id). There is NO time-based
+//!      release: work that does not finish is bounded by the watchdog (`supervisor`), which ends the process.
+//!   6. ACTIVE IDS: a request whose id is still active is dropped without an answer, and no guard reply is sent for an active id, so every
+//!      admitted request gets exactly one answer.
+//!   7. NOTIFICATIONS: every client notification is dropped here, including `notifications/cancelled`. rmcp 3.9 needs none of them (no
+//!      initialization gate), and a forwarded cancel makes rmcp discard the answer of the cancelled request, which would leave its slot
+//!      charged for ever. DELIBERATE DEVIATION from the MCP cancellation text ("SHOULD NOT answer"): a cancelled request is still answered.
+//!   8. WRITES: the writer thread owns stdout. `send` completes when the line is written and flushed. A failed, partial or late write
+//!      makes the session terminal, and nothing is written after it. Queued bytes are capped by the writer's budget.
 
+use crate::supervisor::Supervisor;
+use crate::writer::Writer;
 use rmcp::model::{ErrorData, JsonRpcMessage, RequestId};
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
-use rmcp::transport::{async_rw::AsyncRwTransport, Transport};
+use rmcp::transport::Transport;
 use rmcp::RoleServer;
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::Notify;
 
 /// Largest accepted frame (one JSON-RPC line), in bytes. Tool arguments are separately limited to 1 KiB.
@@ -46,74 +48,52 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024;
 /// Deepest accepted JSON nesting (serde_json's own limit is 128).
 pub const MAX_DEPTH: usize = 32;
 
-/// RT-04 session bounds (see the module text).
+/// Session bounds (see the module text).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub max_in_flight: usize,
     pub write_deadline: Duration,
-    pub slot_ttl: Duration,
     pub close_deadline: Duration,
 }
 
 impl Limits {
     /// Production values. A tool answer takes milliseconds; 8 parallel requests are far more than a host needs.
-    pub const DEFAULT: Limits = Limits {
-        max_in_flight: 8,
-        write_deadline: Duration::from_secs(5),
-        slot_ttl: Duration::from_secs(30),
-        close_deadline: Duration::from_secs(2),
-    };
+    pub const DEFAULT: Limits = Limits { max_in_flight: 8, write_deadline: Duration::from_secs(5), close_deadline: Duration::from_secs(2) };
 }
+
+/// Byte budget of the writer queue: 8 admitted answers at the largest reviewed complete-line bound (search, 65,836 bytes) plus slack for
+/// guard rejection replies (they are awaited one at a time, so at most one is queued).
+pub const WRITER_BUDGET: usize = 8 * 65_836 + 16 * 1024;
 
 /// Shared between `receive` and the `'static` send futures.
 struct Session {
     limits: Limits,
-    /// Admitted request ids and their admission time.
-    active: Mutex<HashMap<RequestId, Instant>>,
+    sup: Arc<Supervisor>,
+    writer: Writer,
     freed: Notify,
-    writer_dead: AtomicBool,
+    dead: AtomicBool,
 }
 
 impl Session {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, Instant>> {
-        // A poisoned lock only means another thread panicked while holding it; the map itself stays usable (and panics abort anyway).
-        self.active.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// Drops expired slots. `None` when a slot is free; otherwise how long until the oldest slot expires.
-    fn wait_for_slot(&self) -> Option<Duration> {
-        let now = Instant::now();
-        let mut active = self.lock();
-        active.retain(|_, admitted| now.duration_since(*admitted) < self.limits.slot_ttl);
-        if active.len() < self.limits.max_in_flight {
-            return None;
-        }
-        let oldest = active.values().min().copied().unwrap_or(now);
-        Some(self.limits.slot_ttl.saturating_sub(now.duration_since(oldest)).max(Duration::from_millis(1)))
-    }
-
-    /// False when the id is already active (the request is then dropped).
-    fn admit(&self, id: &RequestId) -> bool {
-        let mut active = self.lock();
-        if active.contains_key(id) {
-            return false;
-        }
-        active.insert(id.clone(), Instant::now());
-        true
+    fn full(&self) -> bool {
+        self.sup.admitted_count() >= self.limits.max_in_flight
     }
 
     fn release(&self, id: &RequestId) {
-        self.lock().remove(id);
+        self.sup.release(id);
         self.freed.notify_one();
     }
 
-    fn writer_failed(&self) {
-        self.writer_dead.store(true, Ordering::SeqCst);
+    /// The session is over and nothing more is written.
+    fn fail(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        self.writer.terminate();
+        self.sup.mark_terminal(Instant::now());
         self.freed.notify_one();
     }
 
     fn is_dead(&self) -> bool {
-        self.writer_dead.load(Ordering::SeqCst)
+        self.dead.load(Ordering::SeqCst)
     }
 }
 
@@ -237,72 +217,101 @@ fn trim_frame(raw: &[u8]) -> &[u8] {
 /// re-encoding the reply (which would put two copies of one error reply on stdout).
 type SendFuture = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
 
-pub struct GuardedTransport<R: AsyncRead, W: AsyncWrite> {
+pub struct GuardedTransport<R: AsyncRead> {
     read: BufReader<R>,
     line: Vec<u8>,
     discarding: bool,
     pending: VecDeque<TxJsonRpcMessage<RoleServer>>,
     inflight: Option<SendFuture>,
-    out: AsyncRwTransport<RoleServer, tokio::io::Empty, W>,
     session: Arc<Session>,
 }
 
-impl<R, W> GuardedTransport<R, W>
+fn io_err(kind: std::io::ErrorKind, text: &'static str) -> std::io::Error {
+    std::io::Error::new(kind, text)
+}
+
+impl<R> GuardedTransport<R>
 where
     R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send + 'static,
 {
-    pub fn new(read: R, write: W) -> Self {
-        Self::with_limits(read, write, Limits::DEFAULT)
+    /// Production wiring: the supervisor and the writer are created by `main` (the watchdog needs the same supervisor).
+    pub fn new(read: R, writer: Writer, sup: Arc<Supervisor>) -> Self {
+        Self::with_limits(read, writer, sup, Limits::DEFAULT)
     }
 
     /// Tests use short limits; production uses [`Limits::DEFAULT`] through [`GuardedTransport::new`].
-    pub fn with_limits(read: R, write: W, limits: Limits) -> Self {
+    pub fn with_limits(read: R, writer: Writer, sup: Arc<Supervisor>, limits: Limits) -> Self {
+        sup.attach_writer(writer.clone());
         Self {
             read: BufReader::new(read),
             line: Vec::new(),
             discarding: false,
             pending: VecDeque::new(),
             inflight: None,
-            out: AsyncRwTransport::new(tokio::io::empty(), write),
-            session: Arc::new(Session {
-                limits,
-                active: Mutex::new(HashMap::new()),
-                freed: Notify::new(),
-                writer_dead: AtomicBool::new(false),
-            }),
+            session: Arc::new(Session { limits, sup, writer, freed: Notify::new(), dead: AtomicBool::new(false) }),
         }
     }
 
-    /// One bounded write. `release` frees the slot of the answered id (only for answers to admitted requests, never for the guard's own
-    /// rejection replies, whose id may equal an active one). A write past the deadline, or a failed write, ends the session.
-    fn bounded_send(
-        &mut self,
+    /// One line through the writer thread. `release` frees the id of the answered request, and ONLY through the writer's dequeue hook
+    /// (exactly once, right before the write starts), or directly when the line was never queued. Rejection replies never release.
+    fn send_line(
+        &self,
         item: TxJsonRpcMessage<RoleServer>,
         release: bool,
     ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'static {
-        let id = if release { answered_id(&item) } else { None };
         let session = Arc::clone(&self.session);
-        // rmcp's `send` returns a `'static` future, but as a trait method its opaque type still names the `&mut self` lifetime. Boxing it
-        // as `dyn Future + 'static` erases that name, so this function can promise `'static` (edition 2021 capture rules).
-        let write: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'static>> =
-            Box::pin(self.out.send(item));
+        let id = if release { answered_id(&item) } else { None };
+        let encoded = serde_json::to_vec(&item).map(|mut v| {
+            v.push(b'\n');
+            v
+        });
         async move {
-            // After a failed or late write the session is over: nothing more is written (rmcp still drains answers through `send`).
             if session.is_dead() {
-                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "atm-mcp: session ended"));
+                if let Some(id) = &id {
+                    session.release(id);
+                }
+                return Err(io_err(std::io::ErrorKind::BrokenPipe, "atm-mcp: session ended"));
             }
-            let result = match tokio::time::timeout(session.limits.write_deadline, write).await {
-                Ok(result) => result,
-                Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "atm-mcp: stdout write deadline passed")),
+            let line = match encoded {
+                Ok(line) => line,
+                Err(_) => {
+                    if let Some(id) = &id {
+                        session.release(id);
+                    }
+                    session.fail();
+                    return Err(io_err(std::io::ErrorKind::InvalidData, "atm-mcp: answer not encodable"));
+                }
             };
-            if result.is_err() {
-                session.writer_failed();
+            let hook: Option<Box<dyn FnOnce() + Send>> = id.clone().map(|id| {
+                let s = Arc::clone(&session);
+                Box::new(move || s.release(&id)) as Box<dyn FnOnce() + Send>
+            });
+            let ack = match session.writer.submit(line, hook) {
+                Ok(ack) => ack,
+                Err(_) => {
+                    // Never queued: the hook was dropped, so free the id here.
+                    if let Some(id) = &id {
+                        session.release(id);
+                    }
+                    session.fail();
+                    return Err(io_err(std::io::ErrorKind::BrokenPipe, "atm-mcp: writer ended"));
+                }
+            };
+            match tokio::time::timeout(session.limits.write_deadline, ack).await {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(e))) => {
+                    session.fail();
+                    Err(e)
+                }
+                Ok(Err(_)) => {
+                    session.fail();
+                    Err(io_err(std::io::ErrorKind::BrokenPipe, "atm-mcp: writer ended"))
+                }
+                Err(_) => {
+                    session.fail();
+                    Err(io_err(std::io::ErrorKind::TimedOut, "atm-mcp: stdout write deadline passed"))
+                }
             }
-            if let Some(id) = id {
-                session.release(&id);
-            }
-            result
         }
     }
 
@@ -337,48 +346,62 @@ where
             }
         }
     }
+
+    /// Queues a guard rejection reply, unless the id is active (that id already has its one answer coming).
+    fn reject(&mut self, frame: &[u8]) {
+        if let Some(id) = readable_id(frame) {
+            if !self.session.sup.is_active(&id) {
+                self.pending
+                    .push_back(TxJsonRpcMessage::<RoleServer>::error(ErrorData::invalid_request("Invalid request", None), Some(id)));
+            }
+        }
+    }
 }
 
-impl<R, W> Transport<RoleServer> for GuardedTransport<R, W>
+impl<R> Transport<RoleServer> for GuardedTransport<R>
 where
     R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send + 'static,
 {
     type Error = std::io::Error;
 
     fn send(&mut self, item: TxJsonRpcMessage<RoleServer>) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
-        self.bounded_send(item, true)
+        self.send_line(item, true)
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
         loop {
-            // RT-04: a write that missed its deadline ends the session.
+            // A failed write ends the session.
             if self.session.is_dead() {
+                self.session.sup.mark_ended(Instant::now());
                 return None;
             }
             // Rejection replies first. A reply is popped ONCE, turned into a send future that lives in `self.inflight`, and driven to
-            // completion here. If `receive` is cancelled while that future is pending, the future stays stored and the next call resumes it
-            // (the writer's partial-write state is inside the future). It is cleared in the same poll in which it completes.
+            // completion here. If `receive` is cancelled while that future is pending, the future stays stored and the next call resumes it.
             if self.inflight.is_none() {
                 if let Some(reply) = self.pending.pop_front() {
-                    self.inflight = Some(Box::pin(self.bounded_send(reply, false)));
+                    self.inflight = Some(Box::pin(self.send_line(reply, false)));
                 }
             }
             if let Some(fut) = self.inflight.as_mut() {
                 let sent = fut.await;
                 self.inflight = None;
                 if sent.is_err() {
+                    self.session.sup.mark_ended(Instant::now());
                     return None;
                 }
                 continue;
             }
-            // RT-04 admission: while every slot is taken, stdin is not read. Cancel-safe: nothing is consumed while waiting.
-            if let Some(wait) = self.session.wait_for_slot() {
-                let _ = tokio::time::timeout(wait, self.session.freed.notified()).await;
+            // Admission: while every slot is taken, stdin is not read. Cancel-safe: nothing is consumed while waiting. The short timeout
+            // only guards against a missed wake-up; it never frees a slot.
+            if self.session.full() {
+                let _ = tokio::time::timeout(Duration::from_millis(100), self.session.freed.notified()).await;
                 continue;
             }
             match self.read_frame().await {
-                Err(_) | Ok(Some(false)) => return None,
+                Err(_) | Ok(Some(false)) => {
+                    self.session.sup.mark_ended(Instant::now());
+                    return None;
+                }
                 Ok(None) => continue, // oversized frame dropped
                 Ok(Some(true)) => {}
             }
@@ -388,54 +411,46 @@ where
                 continue;
             }
             if let Err(_reason) = check_frame(&frame) {
-                if let Some(id) = readable_id(&frame) {
-                    self.pending
-                        .push_back(TxJsonRpcMessage::<RoleServer>::error(ErrorData::invalid_request("Invalid request", None), Some(id)));
-                }
+                self.reject(&frame);
                 continue;
             }
             match serde_json::from_slice::<RxJsonRpcMessage<RoleServer>>(&frame) {
                 // A JSON-RPC response or error from the client answers nothing (this server sends no requests): dropped.
                 Ok(JsonRpcMessage::Response(_)) | Ok(JsonRpcMessage::Error(_)) => continue,
-                // RT-04: a request with an id that is still active is dropped; the first request keeps its one answer.
+                // CR-01: every client notification is dropped (module text, point 7).
+                Ok(JsonRpcMessage::Notification(_)) => continue,
+                // A request with an id that is still active is dropped; the first request keeps its one answer.
                 Ok(JsonRpcMessage::Request(request)) => {
-                    if self.session.admit(&request.id) {
+                    if self.session.sup.admit(&request.id, Instant::now()) {
                         return Some(JsonRpcMessage::Request(request));
                     }
                     continue;
                 }
-                Ok(message) => return Some(message),
-                Err(_) => {
-                    if let Some(id) = readable_id(&frame) {
-                        self.pending.push_back(TxJsonRpcMessage::<RoleServer>::error(
-                            ErrorData::invalid_request("Invalid request", None),
-                            Some(id),
-                        ));
-                    }
-                }
+                Err(_) => self.reject(&frame),
             }
         }
     }
 
-    /// RT-04: bounded; a stdout that is not read cannot hold the process at shutdown.
+    /// Bounded: waits until everything queued is written, at most `close_deadline`.
     async fn close(&mut self) -> Result<(), Self::Error> {
-        match tokio::time::timeout(self.session.limits.close_deadline, self.out.close()).await {
-            Ok(result) => result,
-            Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "atm-mcp: close deadline passed")),
+        let marker = match self.session.writer.submit(Vec::new(), None) {
+            Ok(rx) => rx,
+            Err(_) => return Err(io_err(std::io::ErrorKind::BrokenPipe, "atm-mcp: writer ended")),
+        };
+        match tokio::time::timeout(self.session.limits.close_deadline, marker).await {
+            Ok(Ok(result)) => result,
+            _ => Err(io_err(std::io::ErrorKind::TimedOut, "atm-mcp: close deadline passed")),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    //! Each test states the pass/reject contract it covers. NOT_RUN: nothing here has been compiled or executed.
+    //! Each test states the pass/reject contract it covers.
     use super::*;
-    use std::io;
-    use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll};
-    use std::time::Duration;
-    use tokio::io::{AsyncWrite, AsyncWriteExt};
+    use std::io::{self, Write};
+    use std::sync::Mutex;
+    use tokio::io::AsyncWriteExt;
 
     /// One JSON escape sequence for one character, built at run time: the fixture really contains a backslash, `u` and four hex digits.
     fn esc(c: char) -> String {
@@ -518,49 +533,118 @@ mod tests {
 
     // ---- transport: reply queue, cancellation, short writes, EOF -----------------------------------------------------------------------
 
-    /// A writer that accepts at most 3 bytes per call and answers every other call with Pending (after waking itself).
-    struct Throttled {
-        out: Arc<Mutex<Vec<u8>>>,
-        flip: bool,
+    type Bytes = Arc<Mutex<Vec<u8>>>;
+
+    /// Accepts at most 3 bytes per `write` call (short writes); `write_all` must loop.
+    struct Throttled(Bytes);
+    impl Write for Throttled {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let n = data.len().min(3);
+            self.0.lock().unwrap().extend_from_slice(&data[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
-    impl AsyncWrite for Throttled {
-        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-            self.flip = !self.flip;
-            if self.flip {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+    /// Never accepts a byte within the test (a client that does not read stdout).
+    struct Stuck;
+    impl Write for Stuck {
+        fn write(&mut self, _data: &[u8]) -> io::Result<usize> {
+            std::thread::sleep(Duration::from_secs(20));
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "stuck"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Accepts `ok` bytes, then fails every write (a partial line stays in the stream).
+    struct PartialThenFail {
+        ok: usize,
+        bytes: Bytes,
+    }
+    impl Write for PartialThenFail {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let mut got = self.bytes.lock().unwrap();
+            if got.len() >= self.ok {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"));
             }
-            let n = data.len().min(3);
-            self.out.lock().unwrap().extend_from_slice(&data[..n]);
-            Poll::Ready(Ok(n))
+            let take = data.len().min(self.ok - got.len());
+            got.extend_from_slice(&data[..take]);
+            Ok(take)
         }
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+    }
+
+    /// Blocks each write until `open` is set.
+    struct Gated {
+        open: Arc<AtomicBool>,
+        bytes: Bytes,
+    }
+    impl Write for Gated {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            while !self.open.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.bytes.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
         }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn sink_writer() -> (Writer, Bytes) {
+        let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
+        (Writer::spawn(Throttled(Arc::clone(&bytes)), WRITER_BUDGET), bytes)
+    }
+
+    fn transport<R: AsyncRead + Unpin + Send>(rd: R, writer: Writer, limits: Limits) -> (GuardedTransport<R>, Arc<Supervisor>) {
+        let sup = Supervisor::new(crate::supervisor::Bounds::DEFAULT);
+        (GuardedTransport::with_limits(rd, writer, Arc::clone(&sup), limits), sup)
     }
 
     const DUP_PING: &[u8] = br#"{"jsonrpc":"2.0","id":5,"method":"ping","method":"ping"}"#;
     const GOOD_PING: &[u8] = br#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#;
 
-    fn replies(out: &Arc<Mutex<Vec<u8>>>) -> Vec<serde_json::Value> {
+    fn replies(out: &Bytes) -> Vec<serde_json::Value> {
         let text = String::from_utf8(out.lock().unwrap().clone()).expect("utf8 output");
         text.lines().map(|l| serde_json::from_str(l).expect("each output line is JSON")).collect()
     }
 
+    fn short(max_in_flight: usize) -> Limits {
+        Limits { max_in_flight, write_deadline: Duration::from_millis(300), close_deadline: Duration::from_millis(300) }
+    }
+
+    fn ping(id: i64) -> Vec<u8> {
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n").into_bytes()
+    }
+
+    fn answer(id: i64) -> TxJsonRpcMessage<RoleServer> {
+        TxJsonRpcMessage::<RoleServer>::error(ErrorData::invalid_request("answer", None), Some(RequestId::Number(id)))
+    }
+
+    fn request_id(message: RxJsonRpcMessage<RoleServer>) -> RequestId {
+        match message {
+            JsonRpcMessage::Request(r) => r.id,
+            _ => panic!("expected a request"),
+        }
+    }
+
     /// CONTRACT: one rejected frame produces exactly ONE reply line, even when `receive` is cancelled many times while the reply is being
-    /// written and the writer accepts 3 bytes at a time. (With the earlier design, a cancelled send could be encoded twice.)
+    /// written and the writer accepts 3 bytes at a time.
     #[tokio::test]
     async fn rejected_frame_reply_is_written_exactly_once_under_cancellation_and_short_writes() {
-        let out = Arc::new(Mutex::new(Vec::new()));
+        let (w, out) = sink_writer();
         let (rd, mut peer) = tokio::io::duplex(4096);
-        let mut t = GuardedTransport::new(rd, Throttled { out: out.clone(), flip: false });
+        let (mut t, _sup) = transport(rd, w, Limits::DEFAULT);
         peer.write_all(DUP_PING).await.unwrap();
         peer.write_all(b"\n").await.unwrap();
-        for _ in 0..600 {
+        for _ in 0..300 {
             let _ = tokio::time::timeout(Duration::from_millis(2), t.receive()).await;
         }
         let lines = replies(&out);
@@ -573,15 +657,14 @@ mod tests {
     /// CONTRACT: a valid frame after a rejected one is delivered to the SDK, and the rejected one still got exactly one reply.
     #[tokio::test]
     async fn valid_frame_after_a_rejected_frame_is_delivered() {
-        let out = Arc::new(Mutex::new(Vec::new()));
+        let (w, out) = sink_writer();
         let (rd, mut peer) = tokio::io::duplex(4096);
-        let mut t = GuardedTransport::new(rd, Throttled { out: out.clone(), flip: false });
-        peer.write_all(DUP_PING).await.unwrap();
-        peer.write_all(b"\n").await.unwrap();
-        peer.write_all(GOOD_PING).await.unwrap();
-        peer.write_all(b"\n").await.unwrap();
-        let message = t.receive().await.expect("the valid frame is delivered");
-        assert!(matches!(message, JsonRpcMessage::Request(_)));
+        let (mut t, _sup) = transport(rd, w, Limits::DEFAULT);
+        for f in [DUP_PING, GOOD_PING] {
+            peer.write_all(f).await.unwrap();
+            peer.write_all(b"\n").await.unwrap();
+        }
+        assert!(matches!(t.receive().await.expect("the valid frame is delivered"), JsonRpcMessage::Request(_)));
         let lines = replies(&out);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["id"], 5);
@@ -590,9 +673,9 @@ mod tests {
     /// CONTRACT: when stdin reaches EOF right after a rejected frame, the reply is flushed BEFORE `receive` reports the end.
     #[tokio::test]
     async fn eof_right_after_a_rejected_frame_still_flushes_its_reply() {
-        let out = Arc::new(Mutex::new(Vec::new()));
+        let (w, out) = sink_writer();
         let (rd, mut peer) = tokio::io::duplex(4096);
-        let mut t = GuardedTransport::new(rd, Throttled { out: out.clone(), flip: false });
+        let (mut t, sup) = transport(rd, w, Limits::DEFAULT);
         peer.write_all(DUP_PING).await.unwrap();
         peer.write_all(b"\n").await.unwrap();
         drop(peer);
@@ -600,14 +683,15 @@ mod tests {
         let lines = replies(&out);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["id"], 5);
+        assert!(!sup.is_terminal(), "a normal EOF is not a terminal failure");
     }
 
     /// CONTRACT: an unfinished frame (no newline) at EOF is dropped without a reply and without a hang.
     #[tokio::test]
     async fn unfinished_frame_at_eof_is_dropped_silently() {
-        let out = Arc::new(Mutex::new(Vec::new()));
+        let (w, out) = sink_writer();
         let (rd, mut peer) = tokio::io::duplex(4096);
-        let mut t = GuardedTransport::new(rd, Throttled { out: out.clone(), flip: false });
+        let (mut t, _sup) = transport(rd, w, Limits::DEFAULT);
         peer.write_all(GOOD_PING).await.unwrap(); // no newline
         drop(peer);
         assert!(t.receive().await.is_none());
@@ -617,67 +701,26 @@ mod tests {
     /// CONTRACT: a frame over the cap is dropped without a reply and the next frame is still read (the stream stays in sync).
     #[tokio::test]
     async fn oversized_frame_is_dropped_and_the_next_frame_is_delivered() {
-        let out = Arc::new(Mutex::new(Vec::new()));
+        let (w, out) = sink_writer();
         let (rd, mut peer) = tokio::io::duplex(64 * 1024);
-        let mut t = GuardedTransport::new(rd, Throttled { out: out.clone(), flip: false });
-        let big = vec![b'x'; MAX_FRAME_BYTES + 1000];
-        peer.write_all(&big).await.unwrap();
+        let (mut t, _sup) = transport(rd, w, Limits::DEFAULT);
+        peer.write_all(&vec![b'x'; MAX_FRAME_BYTES + 1000]).await.unwrap();
         peer.write_all(b"\n").await.unwrap();
         peer.write_all(GOOD_PING).await.unwrap();
         peer.write_all(b"\n").await.unwrap();
-        let message = t.receive().await.expect("the frame after the oversized one is delivered");
-        assert!(matches!(message, JsonRpcMessage::Request(_)));
+        assert!(matches!(t.receive().await.expect("the next frame is delivered"), JsonRpcMessage::Request(_)));
         assert!(replies(&out).is_empty());
     }
 
-    // ---- RT-04: session bounds ---------------------------------------------------------------------------------------------------------
+    // ---- CR-01: session bounds ---------------------------------------------------------------------------------------------------------
 
-    fn ping(id: i64) -> Vec<u8> {
-        format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n").into_bytes()
-    }
-
-    fn answer(id: i64) -> TxJsonRpcMessage<RoleServer> {
-        TxJsonRpcMessage::<RoleServer>::error(ErrorData::invalid_request("answer", None), Some(RequestId::Number(id)))
-    }
-
-    fn short(max_in_flight: usize) -> Limits {
-        Limits {
-            max_in_flight,
-            write_deadline: Duration::from_millis(200),
-            slot_ttl: Duration::from_secs(30),
-            close_deadline: Duration::from_millis(200),
-        }
-    }
-
-    fn request_id(message: RxJsonRpcMessage<RoleServer>) -> RequestId {
-        match message {
-            JsonRpcMessage::Request(r) => r.id,
-            _ => panic!("expected a request"),
-        }
-    }
-
-    /// A writer that never accepts a byte (a client that does not read stdout).
-    struct Stuck;
-
-    impl AsyncWrite for Stuck {
-        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _data: &[u8]) -> Poll<io::Result<usize>> {
-            Poll::Pending
-        }
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-    }
-
-    /// CONTRACT (RT-04): at most `max_in_flight` requests are handed over; the next one waits (stdin is not read) until an answer for an
-    /// admitted id has been written.
+    /// CONTRACT: at most `max_in_flight` requests are handed over; the next one waits (stdin is not read) until an answer for an admitted
+    /// id has been written.
     #[tokio::test]
-    async fn rt04_admission_waits_for_a_free_slot() {
-        let out = Arc::new(Mutex::new(Vec::new()));
+    async fn admission_waits_for_a_free_slot() {
+        let (w, _out) = sink_writer();
         let (rd, mut peer) = tokio::io::duplex(4096);
-        let mut t = GuardedTransport::with_limits(rd, Throttled { out: out.clone(), flip: false }, short(2));
+        let (mut t, _sup) = transport(rd, w, short(2));
         for id in 1..=3 {
             peer.write_all(&ping(id)).await.unwrap();
         }
@@ -689,15 +732,28 @@ mod tests {
         assert_eq!(request_id(third), RequestId::Number(3));
     }
 
-    /// CONTRACT (RT-04): a request whose id is still active is dropped without an answer; after the answer the id can be used again.
+    /// CONTRACT (CR-01): there is no time-based release. A slot whose answer never comes stays charged.
     #[tokio::test]
-    async fn rt04_a_request_with_an_active_id_is_dropped() {
-        let out = Arc::new(Mutex::new(Vec::new()));
+    async fn an_unanswered_slot_is_never_released_by_time() {
+        let (w, _out) = sink_writer();
         let (rd, mut peer) = tokio::io::duplex(4096);
-        let mut t = GuardedTransport::with_limits(rd, Throttled { out: out.clone(), flip: false }, short(8));
-        peer.write_all(&ping(7)).await.unwrap();
-        peer.write_all(&ping(7)).await.unwrap();
-        peer.write_all(&ping(8)).await.unwrap();
+        let (mut t, sup) = transport(rd, w, short(1));
+        peer.write_all(&ping(1)).await.unwrap();
+        peer.write_all(&ping(2)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        assert!(tokio::time::timeout(Duration::from_secs(1), t.receive()).await.is_err(), "slot 1 must stay charged");
+        assert_eq!(sup.admitted_count(), 1);
+    }
+
+    /// CONTRACT: a request whose id is still active is dropped without an answer; after the answer the id can be used again.
+    #[tokio::test]
+    async fn a_request_with_an_active_id_is_dropped() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, _sup) = transport(rd, w, short(8));
+        for id in [7, 7, 8] {
+            peer.write_all(&ping(id)).await.unwrap();
+        }
         assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(7));
         assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(8), "the second request with id 7 was dropped");
         assert!(replies(&out).is_empty(), "the dropped request gets no answer of its own");
@@ -706,29 +762,92 @@ mod tests {
         assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(7), "the id is free again after its answer");
     }
 
-    /// CONTRACT (RT-04): a slot whose answer never comes is freed after `slot_ttl`.
+    /// CONTRACT (CR-01 duplicate terminal response): a malformed frame that carries an ACTIVE id gets no guard reply, so the admitted
+    /// request keeps exactly one answer.
     #[tokio::test]
-    async fn rt04_an_unanswered_slot_expires() {
-        let out = Arc::new(Mutex::new(Vec::new()));
+    async fn a_rejection_for_an_active_id_is_suppressed() {
+        let (w, out) = sink_writer();
         let (rd, mut peer) = tokio::io::duplex(4096);
-        let limits = Limits { slot_ttl: Duration::from_millis(300), ..short(1) };
-        let mut t = GuardedTransport::with_limits(rd, Throttled { out: out.clone(), flip: false }, limits);
+        let (mut t, _sup) = transport(rd, w, short(8));
+        peer.write_all(&ping(5)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(5));
+        peer.write_all(DUP_PING).await.unwrap(); // id 5, duplicate key
+        peer.write_all(b"\n").await.unwrap();
+        peer.write_all(&ping(9)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(9));
+        assert!(replies(&out).is_empty(), "no second terminal message for the active id 5");
+    }
+
+    /// CONTRACT (CR-01 notifications): client notifications, including `notifications/cancelled`, never reach the SDK.
+    #[tokio::test]
+    async fn client_notifications_are_dropped() {
+        let (w, _out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, _sup) = transport(rd, w, short(8));
+        for n in [
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}"#,
+        ] {
+            peer.write_all(n.as_bytes()).await.unwrap();
+            peer.write_all(b"\n").await.unwrap();
+        }
+        peer.write_all(&ping(3)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(3), "only the request is delivered");
+    }
+
+    /// CONTRACT (CR-01 id reuse): the id is free BEFORE the first answer byte can reach the client, so a client that reads the answer can
+    /// reuse the id at once. Staged with a blocked writer: the bytes are not out yet, the id is already free.
+    #[tokio::test]
+    async fn the_id_is_freed_when_the_writer_takes_the_line_not_after_the_write() {
+        let open = Arc::new(AtomicBool::new(false));
+        let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
+        let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET);
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, sup) = transport(rd, w, Limits::DEFAULT);
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        let send = tokio::spawn(t.send(answer(1)));
+        let start = Instant::now();
+        while sup.is_active(&RequestId::Number(1)) && start.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!sup.is_active(&RequestId::Number(1)), "id freed at dequeue");
+        assert!(bytes.lock().unwrap().is_empty(), "the answer bytes are still blocked in the writer");
+        open.store(true, Ordering::SeqCst);
+        send.await.unwrap().unwrap();
+        assert_eq!(bytes.lock().unwrap().iter().filter(|b| **b == b'\n').count(), 1);
+    }
+
+    /// CONTRACT (CR-01 partial write): after a failed write the session is terminal: `send` fails, `receive` reports the end, the stream
+    /// holds only the bytes written before the failure, and a later answer is never written.
+    #[tokio::test]
+    async fn a_partial_write_ends_the_session_and_nothing_follows() {
+        let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
+        let w = Writer::spawn(PartialThenFail { ok: 5, bytes: Arc::clone(&bytes) }, WRITER_BUDGET);
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, sup) = transport(rd, w, short(8));
         peer.write_all(&ping(1)).await.unwrap();
         peer.write_all(&ping(2)).await.unwrap();
         assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
-        let second = tokio::time::timeout(Duration::from_secs(3), t.receive()).await.expect("the slot expired").unwrap();
-        assert_eq!(request_id(second), RequestId::Number(2));
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(2));
+        assert!(t.send(answer(1)).await.is_err());
+        assert!(t.send(answer(2)).await.is_err(), "no later answer on a corrupted stream");
+        assert!(t.receive().await.is_none());
+        assert!(sup.is_terminal());
+        assert_eq!(bytes.lock().unwrap().len(), 5, "only the bytes before the failure");
     }
 
-    /// CONTRACT (RT-04): a write that does not finish within `write_deadline` fails, ends the session (`receive` reports the end and later
-    /// writes are refused), and `close` returns within `close_deadline` although the writer is still blocked.
+    /// CONTRACT: a write that does not finish within `write_deadline` fails and ends the session; later writes are refused; `close`
+    /// returns within its deadline although the writer thread is still blocked.
     #[tokio::test]
-    async fn rt04_a_stdout_that_is_not_read_ends_the_session_in_bounded_time() {
+    async fn a_stdout_that_is_not_read_ends_the_session_in_bounded_time() {
+        let w = Writer::spawn(Stuck, WRITER_BUDGET);
         let (rd, mut peer) = tokio::io::duplex(4096);
-        let mut t = GuardedTransport::with_limits(rd, Stuck, short(8));
+        let (mut t, sup) = transport(rd, w, short(8));
         peer.write_all(&ping(1)).await.unwrap();
         assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let sent = tokio::time::timeout(Duration::from_secs(3), t.send(answer(1))).await.expect("the write deadline applies");
         assert!(sent.is_err());
         peer.write_all(&ping(2)).await.unwrap();
@@ -736,15 +855,48 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(1), t.send(answer(2))).await.expect("no hang").is_err());
         assert!(tokio::time::timeout(Duration::from_secs(3), t.close()).await.is_ok(), "close is bounded");
         assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(sup.is_terminal());
     }
 
-    /// CONTRACT (RT-04): a rejection reply that cannot be written also ends the session instead of blocking `receive` forever.
+    /// CONTRACT: a rejection reply that cannot be written also ends the session instead of blocking `receive` forever.
     #[tokio::test]
-    async fn rt04_a_rejection_reply_to_a_stuck_stdout_ends_the_session() {
+    async fn a_rejection_reply_to_a_stuck_stdout_ends_the_session() {
+        let w = Writer::spawn(Stuck, WRITER_BUDGET);
         let (rd, mut peer) = tokio::io::duplex(4096);
-        let mut t = GuardedTransport::with_limits(rd, Stuck, short(8));
+        let (mut t, _sup) = transport(rd, w, short(8));
         peer.write_all(DUP_PING).await.unwrap();
         peer.write_all(b"\n").await.unwrap();
         assert!(tokio::time::timeout(Duration::from_secs(3), t.receive()).await.expect("no hang").is_none());
+    }
+
+    /// CONTRACT: `close` waits until everything already queued is written (staged with a blocked writer, so the order is deterministic).
+    #[tokio::test]
+    async fn close_flushes_the_queue() {
+        let open = Arc::new(AtomicBool::new(false));
+        let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
+        let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET);
+        let probe = w.clone();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, _sup) = transport(rd, w, Limits { close_deadline: Duration::from_secs(5), ..short(8) });
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        let send = tokio::spawn(t.send(answer(1)));
+        let start = Instant::now();
+        while probe.queued_bytes() == 0 && start.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(probe.queued_bytes() > 0, "the answer is queued behind the blocked writer");
+        let release = open.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            release.store(true, Ordering::SeqCst);
+        });
+        t.close().await.unwrap();
+        assert_eq!(
+            bytes.lock().unwrap().iter().filter(|b| **b == b'\n').count(),
+            1,
+            "close returned only after the queued line was written"
+        );
+        send.await.unwrap().unwrap();
     }
 }

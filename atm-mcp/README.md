@@ -142,11 +142,27 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
   writes), including `tools/list` and an unknown method with long escaped ids, and prints `WIRE_BYTES ...`.
 - Not enforced at run time: no supported host states a whole-line limit, so the bounds are derived and tested, not cut. If a host contract
   needs a hard cap later, that is a functional change.
-- RT-04 session bounds (`src/guard.rs`, `Limits::DEFAULT`): at most 8 requests are handed to the SDK at a time (stdin is not read while
-  all 8 are open, so the pipe pushes back on the client); a slot is freed when its answer is written, or after 30 s; a request whose id is
-  still open is dropped without an answer (each id gets exactly one answer); every stdout write must finish within 5 s, else the session
-  ends and nothing more is written; `close` is bounded to 2 s. So memory is bounded by 8 handlers and answers, and shutdown with an
-  unread stdout by about 5 s + rmcp's 5 s drain + 2 s. Unit tests: `rt04_*` in `src/guard.rs`.
+- Session bounds (RT-04, rewritten for CR-01; `src/guard.rs`, `src/writer.rs`, `src/supervisor.rs`, `src/main.rs`):
+  - **Admission.** At most 8 requests are handed to the SDK at a time (stdin is not read while all 8 are open, so the pipe pushes back on
+    the client). A request stays charged until ITS OWN answer is taken by the writer thread. There is no time-based release. The id is freed
+    right before that write starts, so a client that has read an answer can reuse the id. A request whose id is still open is dropped without
+    an answer, and no guard reply is sent for an open id (each admitted request gets exactly one answer).
+  - **Notifications.** Every client notification, including `notifications/cancelled`, is dropped in the guard. This is a deliberate
+    deviation from the MCP cancellation text ("SHOULD NOT answer"): a cancelled request is still answered, because rmcp 3.9 would otherwise
+    discard the answer and leave the slot charged.
+  - **Writer.** One writer thread owns stdout. `send` completes when the line is written and flushed. A failed, partial or late (5 s) write
+    ends the session and nothing is written after it. Queued bytes are capped at 8 x 65,836 + 16 KiB. `close` waits for the queue, at most 2 s.
+  - **Native reads.** `atm_checkpoint_summary_v2` and `atm_proposal_status_v1` read a file on the blocking pool (2 permits; the pool has 3 threads,
+    one is the stdin read). Arguments are checked inline first. With no free permit, or after 10 s, the request is answered `ATM_INTERNAL`;
+    catalog tools keep answering meanwhile. A blocked OS call is NOT cancelled; the worker keeps its permit until the call returns.
+  - **Watchdog.** A plain OS thread (not the runtime) ends the process with exit code 3 and the fixed stderr line `atm-mcp: session bound passed`
+    when: the oldest admitted request is older than 20 s, a native worker ran longer than 30 s, one stdout write ran longer than 6 s, or
+    the session ended and the process is still alive after 8 s (rmcp drain 5 s + close 2 s + 1 s). Honest limit: on Windows the process
+    teardown itself can stall behind a thread in an uninterruptible call; the supervising host must also be able to terminate the child.
+  - **Exit codes.** 0 clean end, 1 error or a failed write, 2 invalid embedded catalog, 3 watchdog.
+  - **Tests.** Unit: `src/guard.rs`, `src/writer.rs`, `src/supervisor.rs`. Process (real child, real pipes, independent supervisor in
+    `tests/supervised/`): `tests/session_process.rs` (production binary) and `tests/session_delay.rs` (feature `supervised-tests`, which adds
+    the `ATM_TEST_*` delay hooks of `src/test_hooks.rs`; a default release build contains none of them). Measurements print as `MEASURE ...`.
 
 ## Escape notation: three different things (P3, source-only)
 An earlier author note said that no escaped Unicode literal exists in the package. That was **false** and is withdrawn. Three levels must stay apart:

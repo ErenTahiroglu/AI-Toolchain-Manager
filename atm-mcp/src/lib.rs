@@ -11,4 +11,8 @@ pub mod server;
 pub mod snapshot;
 pub mod snapshot_reader;
 pub mod status;
+pub mod supervisor;
+#[cfg(feature = "supervised-tests")]
+pub mod test_hooks;
 pub mod tools;
+pub mod writer;
