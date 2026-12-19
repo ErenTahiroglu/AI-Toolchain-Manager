@@ -73,6 +73,7 @@ pub struct Supervisor {
     next_worker: AtomicU64,
     ended_at: Mutex<Option<Instant>>,
     terminal: AtomicBool,
+    id_violation: AtomicBool,
     writer: Mutex<Option<Writer>>,
     pub permits: Arc<tokio::sync::Semaphore>,
 }
@@ -91,6 +92,7 @@ impl Supervisor {
             next_worker: AtomicU64::new(0),
             ended_at: Mutex::new(None),
             terminal: AtomicBool::new(false),
+            id_violation: AtomicBool::new(false),
             writer: Mutex::new(None),
             permits: Arc::new(tokio::sync::Semaphore::new(NATIVE_PERMITS)),
         })
@@ -174,6 +176,17 @@ impl Supervisor {
     pub fn mark_terminal(&self, now: Instant) {
         self.terminal.store(true, Ordering::SeqCst);
         self.mark_ended(now);
+    }
+
+    /// S1: the client reused the id of a request that it cancelled and never got an answer for. The process ends (terminal, exit code 1) and `main`
+    /// writes one fixed line. Work still in flight is dropped without an answer.
+    pub fn mark_id_violation(&self, now: Instant) {
+        self.id_violation.store(true, Ordering::SeqCst);
+        self.mark_terminal(now);
+    }
+
+    pub fn id_violation(&self) -> bool {
+        self.id_violation.load(Ordering::SeqCst)
     }
 
     pub fn is_terminal(&self) -> bool {

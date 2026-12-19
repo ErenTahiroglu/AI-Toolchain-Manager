@@ -351,13 +351,11 @@ fn p2_01_complete_wire_output_is_measured_and_within_the_documented_bound() {
         let n = last(&mut s, call, id.clone());
         println!("WIRE_BYTES status_with_{label}_id bytes={n}");
         assert!(n <= tools::tool_wire_bound(tools::CAP_STATUS, enc(&id)));
-        // S1 (round 3.1): an id is never reused in a session (MCP 2025-06-18), so the second call uses a sibling id of the same length class.
-        let id2 = json!(format!("{}z", big_id.chars().take(big_id.chars().count() - 1).collect::<String>()));
-        let listing = json!({"jsonrpc": "2.0", "id": id2, "method": "tools/list", "params": {"_meta": meta("2026-07-28")}}).to_string();
+        let listing = json!({"jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {"_meta": meta("2026-07-28")}}).to_string();
         assert!(listing.len() < 16 * 1024);
-        let n = last(&mut s, listing, id2.clone());
+        let n = last(&mut s, listing, id.clone());
         println!("WIRE_BYTES tools/list_with_{label}_id bytes={n}");
-        assert!(n <= tools::list_wire_bound(enc(&id2)));
+        assert!(n <= tools::list_wire_bound(enc(&id)));
     }
     // An unknown method: the SDK echoes its name in the error. Id and name share one frame.
     let (id, method) = (json!("\"".repeat(3_500)), "\"".repeat(3_500));

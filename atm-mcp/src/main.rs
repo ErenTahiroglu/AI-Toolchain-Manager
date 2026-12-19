@@ -81,6 +81,9 @@ fn main() {
             }
         }
     });
+    if sup.id_violation() {
+        fixed_stderr("atm-mcp: request id reused after cancellation; session ended");
+    }
     // Exit directly: a blocked stdin read or native read thread must never delay process exit.
     std::process::exit(code);
 }

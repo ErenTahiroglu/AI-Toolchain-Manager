@@ -13,10 +13,10 @@ fn is_internal_error(v: &Value) -> bool {
         && v.pointer("/result/structuredContent/error/code") == Some(&Value::String("ATM_INTERNAL".into()))
 }
 
-/// Duplicate ACTIVE ids: the second request with a live id is dropped and the first keeps exactly one answer. After the answer the id is
-/// SPENT (MCP 2025-06-18: a request id MUST NOT be reused in a session): a fresh id works, and a reuse ends the session without any reply (S1).
+/// Duplicate ACTIVE ids: the second request with a live id is dropped and the first keeps exactly one answer. The id is usable again
+/// after its answer (2026-07-28: only an id that has not yet received a response is forbidden; each admission gets exactly one answer).
 #[test]
-fn a_duplicate_active_id_gets_one_answer_and_a_reuse_after_it_ends_the_session() {
+fn a_duplicate_active_id_gets_one_answer_and_the_id_is_reusable_afterwards() {
     let mut p = Proc::spawn(&[("ATM_TEST_HANDLER_DELAY_MS", "800")], Consumer::Normal);
     p.send(&get(1));
     std::thread::sleep(Duration::from_millis(200));
@@ -24,12 +24,12 @@ fn a_duplicate_active_id_gets_one_answer_and_a_reuse_after_it_ends_the_session()
     assert!(p.wait_lines(1, Duration::from_secs(10)));
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(p.answers_for(1), 1, "exactly one terminal response for the duplicated active id");
-    p.send(&get(2)); // a fresh id is answered
+    p.send(&get(1)); // free again
     assert!(p.wait_lines(2, Duration::from_secs(10)));
-    assert_eq!(p.answers_for(2), 1);
-    p.send(&get(1)); // id 1 is spent: protocol violation. No reply, and the session ends.
+    assert_eq!(p.answers_for(1), 2);
+    p.close_stdin();
     let (out, parsed, _) = p.finish(OUTER);
-    assert_eq!(parsed.iter().filter(|v| v["id"] == serde_json::json!(1)).count(), 1, "one answer for id 1, none for the reuse");
+    assert_eq!(parsed.iter().filter(|v| v["id"] == serde_json::json!(1)).count(), 2, "one answer per admitted request, none late");
     report("duplicate active id", &out, "");
     assert!(!out.killed && out.success, "{:?} {}", out.code, out.stderr);
 }
@@ -52,13 +52,28 @@ fn cancellation_while_admission_is_full_is_honored_without_wire_responses() {
     p.send(&get(10));
     assert!(p.wait_lines(1, Duration::from_secs(10)), "a control request with a fresh id is answered");
     assert_eq!(p.answers_for(10), 1);
-    p.send(&get(1)); // the id of a cancelled request is spent (S1): no resurrection, no reply, the session ends
-    std::thread::sleep(Duration::from_millis(800));
-    assert_eq!(p.answers_for(1), 0, "a cancelled admission is never resurrected by a reuse of its id");
+    p.close_stdin();
     let (out, parsed, _) = p.finish(OUTER);
     report("cancel while full", &out, "");
     assert!(!out.killed && out.success, "{:?} {}", out.code, out.stderr);
-    assert_eq!(parsed.len(), 1, "exactly the one control answer (the reuse of a spent id gets none): {parsed:?}");
+    assert_eq!(parsed.len(), 1, "exactly the one control answer: {parsed:?}");
+}
+
+/// S1: the id of a CANCELLED request never got a response, so a request that reuses it is a violation in every supported version. It is not
+/// admitted and gets no reply; the process ends with one fixed stderr line and exit code 1 (not the quiet code 0 of a normal end of input).
+#[test]
+fn reusing_a_cancelled_request_id_ends_the_process_explicitly() {
+    let mut p = Proc::spawn(&[("ATM_TEST_HANDLER_DELAY_MS", "300")], Consumer::Normal);
+    let lines = [get(1), notification("notifications/cancelled", 1)];
+    p.send(&lines.join("\n"));
+    std::thread::sleep(Duration::from_millis(1200)); // the handler is done; the cancelled answer was retired and not written
+    assert_eq!(p.responses().len(), 0, "no wire response for the cancelled request");
+    p.send(&get(1)); // reuse of the cancelled id
+    let (out, parsed, _) = p.finish(OUTER);
+    assert!(!out.killed, "the child ends on its own");
+    assert_eq!(out.code, Some(1), "closed exit code: {:?} {}", out.code, out.stderr);
+    assert_eq!(out.stderr.trim(), "atm-mcp: request id reused after cancellation; session ended");
+    assert!(parsed.is_empty(), "no reply for the reused id and none for the cancelled one: {parsed:?}");
 }
 
 /// A cancelled native read cannot be interrupted (MAY ignore: "cannot be cancelled"): its worker keeps its permit until the read really

@@ -157,12 +157,15 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
     answer reaches that point, and a native worker keeps its permit until its read really returns (a native read cannot be interrupted), so
     accounting is never released early. A guard rejection is never sent for an id that is admitted, parked or already used. A cancel for an unknown or finished id is ignored and never sticks to
     anything.
-  - **Request identity (round 3.1, S1).** MCP 2025-06-18 and 2025-11-25 say that a request id MUST NOT be reused in a session. The guard keeps a
-    bounded memory of the ids it has seen (`USED_IDS_MAX` = 1024 keyed 64-bit hashes, oldest forgotten first, about 16 KiB for ever). A frame
-    that reuses an id which is admitted or parked is dropped (the first request keeps its one answer). A frame that reuses an id which is
-    finished, cancelled or was answered with a rejection is a client protocol violation: no reply, no admission, and the session ends. An id that
-    is older than the window cannot be recognised: that is a stated limit. `initialize` is marked when it is read, so a cancel of a parked
-    `initialize` is ignored. All other notifications (progress, roots, unknown) and duplicate `initialized` are dropped. The guard keeps reading while
+  - **Request identity (round 3.1, S1).** The id rule differs by version (public "basic" page of each): 2025-06-18 and 2025-11-25 say the id MUST NOT
+    have been previously used in the session; 2026-07-28 says it MUST NOT match another request that has not yet received a response. The guard
+    enforces only what is a violation under all three. A frame with an id that is admitted or parked is dropped (the first request keeps its one
+    answer). A frame, valid or malformed, that reuses the id of a request the client CANCELLED (its answer is suppressed, so the client never got a
+    response) is not admitted and gets no reply: the process ends with the fixed stderr line `atm-mcp: request id reused after cancellation; session
+    ended` and exit code 1, and work still in flight is dropped without an answer. The cancelled ids are kept in a bounded set of exactly 1024 keyed
+    64-bit hashes (`CANCELLED_IDS_MAX`, allocated once, oldest forgotten first); a cancelled id older than that window is served as a new request.
+    An id that was answered is served again if it is sent again (under the two older versions that is a client violation that the guard does not
+    police; each admission still gets one answer). `initialize` is marked when it is read, so a cancel of a parked `initialize` is ignored. All other notifications (progress, roots, unknown) and duplicate `initialized` are dropped. The guard keeps reading while
     the table is full (up to 8 requests wait), so cancels and EOF stay visible.
   - **Writer.** One writer thread owns stdout. `send` completes when the line is written and flushed. A failed, partial or late (5 s) write
     ends the session and nothing is written after it. The 5 s counts from the START of that write, not from queueing, so a host that reads slowly but steadily keeps its session. Queued bytes are capped at 8 x 65,836 + 16 KiB. `close` waits for the queue, at most 2 s.
