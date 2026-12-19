@@ -21,8 +21,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 
-PUBLISH_USES = ("actions/upload-artifact", "softprops/action-gh-release", "actions/deploy-pages", "actions/attest", "actions/upload-pages-artifact")
-PUBLISH_RUN = (re.compile(r"\bgh\s+release\b"), re.compile(r"\bgh\s+api\b[^\n]*releases"), re.compile(r"tauri\s+build[^\n]*--features\s+jq-pilot"))
+PUBLISH_USES = ("actions/upload-artifact", "softprops/action-gh-release", "actions/deploy-pages", "actions/attest", "actions/upload-pages-artifact",
+               "actions/create-release", "ncipollo/release-action", "peaceiris/actions-gh-pages", "actions/cache/save")
+PUBLISH_RUN = (re.compile(r"\bgh\s+release\b"), re.compile(r"\b(npm|cargo)\s+publish\b"), re.compile(r"\bdocker\s+push\b"), re.compile(r"tauri\s+build[^\n]*--features[ =]jq-pilot"), re.compile(r"\bgh\s+api\b[^\n]*releases"), re.compile(r"tauri\s+build[^\n]*--features\s+jq-pilot"))
 
 SCENARIOS = {
     "pull_request -> development (also a draft PR)": {"event_name": "pull_request", "ref": "refs/pull/1/merge", "base": "development", "message": ""},
@@ -105,6 +106,9 @@ def evaluate(expr, ctx):
         while peek() in ("==", "!="):
             op = take()
             right = primary()
+            if isinstance(left, bool) != isinstance(right, bool) and isinstance(left if not isinstance(left, bool) else right, str) and (left if not isinstance(left, bool) else right) != "":
+                # real Actions compares a boolean with a string as numbers ('true' is NaN): this evaluator refuses to guess
+                raise ValueError("comparison of a boolean with a non-empty string is not modelled")
             if isinstance(left, bool) or isinstance(right, bool):
                 same = bool(left) == bool(right)
             else:
@@ -329,7 +333,7 @@ class PublicationPolicyTests(unittest.TestCase):
             if path.name == "jq-pilot-exact-source-build.yml":
                 continue  # the owner's separate untracked workflow; it never runs on development or main (its own guard)
             text = path.read_text(encoding="utf-8")
-            for bad in ("gh release", "action-gh-release", "deploy-pages", "actions/attest", "id-token: write", "contents: write", "packages: write"):
+            for bad in ("gh release", "action-gh-release", "deploy-pages", "actions/attest", "id-token: write", "contents: write", "packages: write", "write-all", "actions: write", "pull-requests: write"):
                 self.assertNotIn(bad, text, f"{path.name}: {bad}")
 
 

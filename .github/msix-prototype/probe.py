@@ -74,16 +74,16 @@ def run_bounded(argv, payload, wait=None, kill_wait=None):
         timed_out = False
     except subprocess.TimeoutExpired:
         timed_out = True
-        killed = True
         try:
             proc.kill()
+            killed = True
         except OSError:
-            pass  # already gone, or not killable: the wait below decides what is confirmed
+            killed = False  # the kill call itself failed (the process may already be gone): reported as not attempted-successfully
         try:
             out, err = proc.communicate(timeout=kill_wait)  # bounded: an unbounded wait here could hold the job (and its cleanup) forever
         except subprocess.TimeoutExpired:
             out, err = b"", b""
-            exit_confirmed = False
+        exit_confirmed = proc.poll() is not None  # the process itself is checked, not only the pipes
     return out, err, proc.returncode, timed_out, killed, exit_confirmed
 
 

@@ -170,7 +170,7 @@ jobs:
           $probe = 1
           $cleanupOk = $false
           try {
-            $makeappx = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\makeappx.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+            $makeappx = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\makeappx.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
             if (-not $makeappx) { Write-Output 'MSIX_PROTOTYPE result=NOT_RUN reason=MAKEAPPX_NOT_ON_IMAGE'; throw 'makeappx missing' }
             $signtool = Join-Path $makeappx.DirectoryName 'signtool.exe'
             Invoke-Native cargo @('build', '--locked', '--release', '--target', $env:TARGET, '--manifest-path', 'atm-mcp/Cargo.toml')

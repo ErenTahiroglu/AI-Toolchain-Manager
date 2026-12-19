@@ -4,8 +4,9 @@ Status of this file: written 2026-12-20 on the review branch. Nothing here is ho
 
 ## 1. Publication policy (R2-05)
 
-- A pull request, a push to `development`, a push to `main` and a push to a review branch run NO step that uploads an artifact, makes a
-  release, deploys, or builds the experimental jq-pilot executable.
+- SCOPE: `ci.yml` and `mcp-mvp-review.yml` only. For these two files, a pull request, a push to `development`, a push to `main` and a push
+  to a review branch run NO step that uploads an artifact, makes a release, deploys, or builds the experimental jq-pilot executable.
+  Two other workflows are outside this scope and are listed below as exceptions (EGM finding, owner decision needed).
 - `ci.yml` has three upload steps (CONFIG-02C results, headless self-check output, the unsigned device-test binary with its SHA-256 file).
   Each runs only when `github.event_name == 'workflow_dispatch'` AND `inputs.publish_artifacts == true`. The input defaults to `false`.
   A pull request cannot set an input. A dispatch needs write access. The hash calculation and all verification steps run in every event.
@@ -13,8 +14,12 @@ Status of this file: written 2026-12-20 on the review branch. Nothing here is ho
   built the executable and uploaded it as an artifact. The jq-pilot feature is still linted and tested on Windows and refused on macOS. The
   owner's separate exact-source workflow is untouched and untracked. The jq allowance and the unlock are untouched.
 - Required job names `windows-x64` and `macos-arm64` are unchanged. No ruleset is changed.
-- `atm-gov-02-ci-pilot.yml` (not part of #60) has one upload. It runs for a manual dispatch, or for a push to `development` whose head commit
-  message holds `[pilot-opt-in]`. It never runs for a pull request. It is outside this correction. It is listed in the matrix for honesty.
+- EXCEPTION 1: `atm-gov-02-ci-pilot.yml` (not part of #60) has one upload. It runs for a manual dispatch, or for a push to `development`
+  whose head commit message holds `[pilot-opt-in]`. It never runs for a pull request. The marker is text in a commit message, so a person who
+  can land a commit on `development` can start it. It was NOT changed here (it is another feature). OWNER DECISION: remove the push trigger, or
+  accept it. The matrix shows it as PUBLISHES for the marker event.
+- EXCEPTION 2: `jq-pilot-exact-source-build.yml` is the owner's untracked workflow. It uploads on a push to its own branch
+  `ci/next13-jqpilot-exact-8abe0e6` only, and is not on this branch. It is not scanned or changed here.
 - Evidence: `tests/test_ci_publication_free.py` reads the workflow files, evaluates every `if:` condition for each event, and prints the matrix
   (`python tests/test_ci_publication_free.py --matrix`). It is a source-backed model of the conditions. It is NOT a GitHub run. The first real
   proof is the hosted run of the exact SHA, which has no upload step.
@@ -62,8 +67,7 @@ only for `development` and `main`:
 - B2, B3 and jq review package staging reproductions.
 - Headless `--self-check` of the built binary and the cross-language audit contract.
 - The device-test binary hash step.
-- The frontend install, typecheck, test and build step.
 
-Steps that exist only in `mcp-mvp-review.yml`: the MSIX prototype probe (Windows) and the review-only Python contract run.
+Steps that exist only in `mcp-mvp-review.yml`: the MSIX prototype probe (Windows). The Python contract run and the frontend steps exist in both.
 Status of the permanent-only list: NOT hosted-verified on this branch. The permanent `ci.yml` is verified only after a PR or push event reaches
 `development` or `main`, which this order forbids. The owner decides whether a later dispatch run of `ci.yml` on the review branch is wanted.

@@ -250,14 +250,14 @@ stage_e2e() {
   mkdir "$root"
   # R2-04: the cleanup removes only the object that this stage created. Its identity (the inode / file index) is recorded now and compared
   # before the removal; a different object at the name (replaced or redirected) is PRESERVED, reported, and fails the stage.
-  local root_id; root_id="$(ls -di "$root" | awk '{print $1}')"
+  local root_id; root_id="$(stat -c '%d:%i' "$root" 2>/dev/null || stat -f '%d:%i' "$root" 2>/dev/null || ls -di "$root" | awk '{print $1}')"
   [ -n "$root_id" ] || fail "cannot read the identity of the disposable root"
   if command -v cygpath >/dev/null 2>&1; then ATM_E2E_DISPOSABLE_ROOT="$(cygpath -w "$root")"; else ATM_E2E_DISPOSABLE_ROOT="$root"; fi
   export ATM_E2E_DISPOSABLE_ROOT
   local out="$LOG/e2e"; mkdir -p "$out"
   local rc=0
   e2e_chain "$out" || rc=$?
-  local now_id; now_id="$(ls -di "$root" 2>/dev/null | awk '{print $1}')"
+  local now_id; now_id="$(stat -c '%d:%i' "$root" 2>/dev/null || stat -f '%d:%i' "$root" 2>/dev/null || ls -di "$root" 2>/dev/null | awk '{print $1}')"
   if [ -d "$root" ] && [ ! -L "$root" ] && [ "$now_id" = "$root_id" ]; then
     rm -rf "$root"
     [ ! -e "$root" ] || fail "the disposable root was not removed"
@@ -269,7 +269,7 @@ stage_e2e() {
   echo "E2E_CHAIN_OK target=$TARGET root=disposable removed=true"
 }
 
-e2e_chain() { # <log dir>; runs in a subshell-free function so that `fail` ends the stage
+e2e_chain() { # <log dir>; runs in a subshell-free function so that `return 1` reaches the caller, which then fails the stage
   local out="$1" SEL PLAN OPID RCPT LINE
   (cd "$ROOT/src-tauri" && cargo test --locked --target "$TARGET" --lib e2e_export_writes_the_snapshot_for_the_mcp_reader -- --ignored --show-output) 2>&1 | tee "$out/export.log"
   [ "${PIPESTATUS[0]}" -eq 0 ] || return 1

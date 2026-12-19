@@ -15,8 +15,10 @@ named constants in `install_flow.rs` with their own comments:
 | `GATE_PER_OPERATION_ACKNOWLEDGED` | `true` | The person's explicit acknowledgement of ONE offer reached this process through the confirm command. | A native OS confirmation. Provenance. A defence against a same-user process that calls the same command. |
 | `GATE_REAL_OPERATION` | `false` | This gate handles the synthetic flow only. | A permission to run a real operation. Real operations are closed by `production_adapter_not_enabled` and by `Mode::Production` in `adapter.rs`, with no dependence on this value. |
 
-Behaviour is unchanged: the same values reach the engine as before. The correction removes the false claim and makes the two values easy to
-audit. The engine's first rule (a real operation is denied before the policy is read) is unchanged and pinned by `tests/test_t8_isolation.py`.
+Behaviour is unchanged: the same values reach the engine as before. The correction removes the false CLAIM in the gate's comments and makes
+the two values easy to audit. It does NOT change the engine: the engine still names the field `per_operation_native`, still returns
+`Via::PerOperationConfirmation`, and its `NeedsNativeConfirmation` denial cannot fire from this gate. Renaming the engine's field and variants
+is part of deferred item 7 (native confirmation provenance). The engine's first rule (a real operation is denied before the policy is read) is unchanged and pinned by `tests/test_t8_isolation.py`.
 
 Also corrected: `default_policy` said the D1 Standard start was "chosen by the person at the desktop". It is a built-in in-memory default. No
 onboarding dialog, no stored record and no D0 or D2 selection exist. `Origin::LocalHuman` is there only because the engine requires an origin.
