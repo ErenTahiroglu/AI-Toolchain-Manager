@@ -29,7 +29,7 @@
 
 use crate::supervisor::Supervisor;
 use crate::writer::Writer;
-use rmcp::model::{ClientNotification, ErrorData, JsonRpcMessage, RequestId};
+use rmcp::model::{ClientNotification, ClientRequest, ErrorData, JsonRpcMessage, RequestId};
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::Transport;
 use rmcp::RoleServer;
@@ -251,6 +251,8 @@ pub struct GuardedTransport<R: AsyncRead> {
     /// Requests read while the table was full, in arrival order.
     parked: VecDeque<RxJsonRpcMessage<RoleServer>>,
     initialized_forwarded: bool,
+    /// Id of the `initialize` request: MCP forbids cancelling it, so a cancel naming it is ignored.
+    init_id: Option<RequestId>,
     inflight: Option<SendFuture>,
     session: Arc<Session>,
 }
@@ -278,6 +280,7 @@ where
             pending: VecDeque::new(),
             parked: VecDeque::new(),
             initialized_forwarded: false,
+            init_id: None,
             inflight: None,
             session: Arc::new(Session { limits, sup, writer, freed: Notify::new(), dead: AtomicBool::new(false) }),
         }
@@ -386,6 +389,12 @@ where
     }
 
     /// Queues a guard rejection reply, unless the id is active (that id already has its one answer coming).
+    fn note_initialize(&mut self, request: &rmcp::model::JsonRpcRequest<ClientRequest>) {
+        if matches!(request.request, ClientRequest::InitializeRequest(_)) {
+            self.init_id = Some(request.id.clone());
+        }
+    }
+
     fn reject(&mut self, frame: &[u8]) {
         if let Some(id) = readable_id(frame) {
             if !self.session.sup.is_active(&id) {
@@ -434,6 +443,7 @@ where
                 if let Some(parked) = self.parked.pop_front() {
                     if let JsonRpcMessage::Request(request) = parked {
                         if self.session.sup.admit(&request.id, Instant::now()) {
+                            self.note_initialize(&request);
                             return Some(JsonRpcMessage::Request(request));
                         }
                     }
@@ -480,7 +490,7 @@ where
                 // Client notifications (module text, point 7): cancellation is honored here, `initialized` is forwarded once, the rest is dropped.
                 Ok(JsonRpcMessage::Notification(n)) => match &n.notification {
                     ClientNotification::CancelledNotification(c) => {
-                        if let Some(id) = c.params.request_id.clone() {
+                        if let Some(id) = c.params.request_id.clone().filter(|id| self.init_id.as_ref() != Some(id)) {
                             let before = self.parked.len();
                             self.parked.retain(|m| !matches!(m, JsonRpcMessage::Request(r) if r.id == id));
                             if self.parked.len() == before {
@@ -507,6 +517,7 @@ where
                         continue;
                     }
                     if self.session.sup.admit(&request.id, Instant::now()) {
+                        self.note_initialize(&request);
                         return Some(JsonRpcMessage::Request(request));
                     }
                     continue;
@@ -1123,5 +1134,22 @@ mod tests {
         peer.write_all(&ping(3)).await.unwrap();
         assert!(matches!(t.receive().await.unwrap(), JsonRpcMessage::Notification(_)), "initialized is forwarded once");
         assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(3), "nothing else is delivered before the request");
+    }
+
+    /// CONTRACT (MCP 2025-06-18 and 2025-11-25: "The `initialize` request MUST NOT be cancelled by clients"): a cancel that names the
+    /// `initialize` request is ignored; its answer is still written, so a misbehaving host cannot stall its own session.
+    #[tokio::test]
+    async fn a_cancel_of_the_initialize_request_is_ignored() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, _sup) = transport(rd, w, short(8));
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+        peer.write_all(init.as_bytes()).await.unwrap();
+        peer.write_all(b"\n").await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        peer.write_all(&cancel(1)).await.unwrap();
+        nothing_arrives(&mut t).await;
+        t.send(answer(1)).await.unwrap();
+        assert_eq!(replies(&out).len(), 1, "the initialize answer is written despite the cancel");
     }
 }
