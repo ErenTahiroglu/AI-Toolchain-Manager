@@ -11,21 +11,23 @@ use std::path::{Path, PathBuf};
 /// The desktop identifier (`tauri.conf.json`); the application folder below the disposable root.
 pub const APP_IDENTIFIER: &str = "com.erentahiroglu.aitoolchainmanager";
 
+/// Windows: a reparse point (junction, mount point, symbolic link) is not a plain directory.
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// True when `p` exists, is a directory, and is neither a symbolic link nor (Windows) a reparse point such as a junction.
 fn is_plain_dir(p: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(p) else { return false };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    true
+    meta.is_dir() && !meta.file_type().is_symlink() && !is_reparse_point(&meta)
 }
 
 /// The guard on the real facts of this process. Panics with the fixed reason (no path) when any condition fails. The anchor returned is the
