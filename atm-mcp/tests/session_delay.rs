@@ -34,28 +34,59 @@ fn a_duplicate_active_id_gets_one_answer_and_the_id_is_reusable_afterwards() {
     assert!(!out.killed && out.success, "{:?} {}", out.code, out.stderr);
 }
 
-/// Cancellation while admission is full: 8 slow requests fill the table, a 9th waits unread, cancellations for live ids arrive. Every
-/// request (including the cancelled ones and the 9th) gets exactly one answer, and the child exits cleanly. A cancelled request is
-/// DELIBERATELY still answered (see guard.rs, point 7).
+/// Cancellation while admission is full (MCP: a receiver SHOULD NOT answer a cancelled request): 9 slow requests are each followed by
+/// their own cancellation. Ids 1..=8 fill the table, id 9 waits for a slot; every cancel is still READ (the table being full does not
+/// hide it) and honored. No cancelled request gets a wire response, a later control request and a reused id are answered once, and the
+/// child exits cleanly.
 #[test]
-fn cancellation_while_admission_is_full_never_loses_or_doubles_an_answer() {
+fn cancellation_while_admission_is_full_is_honored_without_wire_responses() {
     let mut p = Proc::spawn(&[("ATM_TEST_HANDLER_DELAY_MS", "600")], Consumer::Normal);
-    // Each cancel follows its own request at once, while that request's handler still sleeps (ids 1..=7 are read before the table is full).
     let mut lines: Vec<String> = Vec::new();
     for id in 1..=9 {
         lines.push(get(id));
         lines.push(notification("notifications/cancelled", id));
     }
     p.send(&lines.join("\n"));
-    assert!(p.wait_lines(9, Duration::from_secs(20)), "all nine answers");
-    for id in 1..=9 {
-        assert_eq!(p.answers_for(id), 1, "id {id}");
-    }
+    std::thread::sleep(Duration::from_millis(2500)); // every handler has finished; retired internally
+    assert_eq!(p.responses().len(), 0, "no wire response for any cancelled request");
+    p.send(&get(10));
+    p.send(&get(1)); // the id of a cancelled request is free again
+    assert!(p.wait_lines(2, Duration::from_secs(10)), "control requests are answered");
+    assert_eq!(p.answers_for(10), 1);
+    assert_eq!(p.answers_for(1), 1);
     p.close_stdin();
     let (out, parsed, _) = p.finish(OUTER);
     report("cancel while full", &out, "");
-    assert!(!out.killed && out.success);
-    assert_eq!(parsed.len(), 9);
+    assert!(!out.killed && out.success, "{:?} {}", out.code, out.stderr);
+    assert_eq!(parsed.len(), 2, "exactly the two control answers: {parsed:?}");
+}
+
+/// A cancelled native read cannot be interrupted (MAY ignore: "cannot be cancelled"): its worker keeps its permit until the read really
+/// returns, so resource accounting is not released early. Its answer is suppressed when it retires.
+#[test]
+fn a_cancelled_native_read_keeps_its_worker_until_it_retires() {
+    let mut p = Proc::spawn(&[("ATM_TEST_NATIVE_DELAY_MS", "3000")], Consumer::Normal);
+    p.send(&native(1));
+    p.send(&notification("notifications/cancelled", 1));
+    p.send(&native(2));
+    p.send(&notification("notifications/cancelled", 2));
+    std::thread::sleep(Duration::from_millis(500));
+    p.send(&native(3)); // both permits are still held by the cancelled reads
+    assert!(p.wait_lines(1, Duration::from_secs(3)), "no permit: answered at once");
+    assert!(is_internal_error(&p.responses()[0]), "{:?}", p.responses());
+    assert_eq!(p.answers_for(3), 1);
+    std::thread::sleep(Duration::from_millis(3500)); // the cancelled reads have returned; permits are free again
+    p.send(&native(4));
+    assert!(p.wait_lines(2, Duration::from_secs(10)), "a permit is free after the cancelled reads retired");
+    assert_eq!(p.answers_for(4), 1);
+    p.close_stdin();
+    let (out, parsed, _) = p.finish(OUTER);
+    assert!(!out.killed && out.success, "{:?} {}", out.code, out.stderr);
+    assert_eq!(
+        parsed.iter().filter(|v| v["id"] == serde_json::json!(1) || v["id"] == serde_json::json!(2)).count(),
+        0,
+        "no answer for cancelled ids"
+    );
 }
 
 /// Native acquisition delay while another request is active: a stuck native read must not stop catalog answers, and it is answered

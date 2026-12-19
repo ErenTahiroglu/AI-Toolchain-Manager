@@ -29,7 +29,7 @@
 
 use crate::supervisor::Supervisor;
 use crate::writer::Writer;
-use rmcp::model::{ErrorData, JsonRpcMessage, RequestId};
+use rmcp::model::{ClientNotification, ErrorData, JsonRpcMessage, RequestId};
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::Transport;
 use rmcp::RoleServer;
@@ -63,6 +63,10 @@ impl Limits {
 
 /// Byte budget of the writer queue: 8 admitted answers at the largest reviewed complete-line bound (search, 65,836 bytes) plus slack for
 /// guard rejection replies (they are awaited one at a time, so at most one is queued).
+/// Requests that wait for a free slot while the table is full. The guard keeps reading while they wait (so cancellations and EOF stay
+/// visible) and stops at this number; with `MAX_FRAME_BYTES` this bounds the waiting memory at 128 KiB.
+pub const PARK_MAX: usize = 8;
+
 pub const WRITER_BUDGET: usize = 8 * 65_836 + 16 * 1024;
 
 /// Shared between `receive` and the `'static` send futures.
@@ -244,6 +248,9 @@ pub struct GuardedTransport<R: AsyncRead> {
     line: Vec<u8>,
     discarding: bool,
     pending: VecDeque<TxJsonRpcMessage<RoleServer>>,
+    /// Requests read while the table was full, in arrival order.
+    parked: VecDeque<RxJsonRpcMessage<RoleServer>>,
+    initialized_forwarded: bool,
     inflight: Option<SendFuture>,
     session: Arc<Session>,
 }
@@ -269,6 +276,8 @@ where
             line: Vec::new(),
             discarding: false,
             pending: VecDeque::new(),
+            parked: VecDeque::new(),
+            initialized_forwarded: false,
             inflight: None,
             session: Arc::new(Session { limits, sup, writer, freed: Notify::new(), dead: AtomicBool::new(false) }),
         }
@@ -293,6 +302,12 @@ where
         });
         let mut guard = ReleaseGuard { session: Arc::clone(&session), id: id.clone() };
         async move {
+            // A cancelled request is retired internally: nothing goes on the wire, and the guard below frees its slot.
+            if let Some(id) = &id {
+                if session.sup.take_cancelled(id) {
+                    return Ok(());
+                }
+            }
             if session.is_dead() {
                 return Err(io_err(std::io::ErrorKind::BrokenPipe, "atm-mcp: session ended"));
             }
@@ -414,10 +429,32 @@ where
                 }
                 continue;
             }
-            // Admission: while every slot is taken, stdin is not read. Cancel-safe: nothing is consumed while waiting. The short timeout
-            // only guards against a missed wake-up; it never frees a slot.
-            if self.session.full() {
-                let _ = tokio::time::timeout(Duration::from_millis(100), self.session.freed.notified()).await;
+            // Parked requests are admitted first, in arrival order, as slots free up.
+            if !self.session.full() {
+                if let Some(parked) = self.parked.pop_front() {
+                    if let JsonRpcMessage::Request(request) = parked {
+                        if self.session.sup.admit(&request.id, Instant::now()) {
+                            return Some(JsonRpcMessage::Request(request));
+                        }
+                    }
+                    continue;
+                }
+            }
+            // The parking lot is full: stdin is not consumed (the pipe pushes back on the client), but it is watched for EOF without
+            // consuming anything (cancel-safe). The short wait only avoids a spin; it never frees a slot.
+            if self.parked.len() >= PARK_MAX {
+                let session = Arc::clone(&self.session);
+                tokio::select! {
+                    _ = session.freed.notified() => {}
+                    peeked = self.read.fill_buf() => {
+                        let eof = peeked.map_or(true, |b| b.is_empty());
+                        if eof {
+                            self.session.sup.mark_ended(Instant::now());
+                            return None;
+                        }
+                        let _ = tokio::time::timeout(Duration::from_millis(50), session.freed.notified()).await;
+                    }
+                }
                 continue;
             }
             match self.read_frame().await {
@@ -440,10 +477,35 @@ where
             match serde_json::from_slice::<RxJsonRpcMessage<RoleServer>>(&frame) {
                 // A JSON-RPC response or error from the client answers nothing (this server sends no requests): dropped.
                 Ok(JsonRpcMessage::Response(_)) | Ok(JsonRpcMessage::Error(_)) => continue,
-                // CR-01: every client notification is dropped (module text, point 7).
-                Ok(JsonRpcMessage::Notification(_)) => continue,
-                // A request with an id that is still active is dropped; the first request keeps its one answer.
+                // Client notifications (module text, point 7): cancellation is honored here, `initialized` is forwarded once, the rest is dropped.
+                Ok(JsonRpcMessage::Notification(n)) => match &n.notification {
+                    ClientNotification::CancelledNotification(c) => {
+                        if let Some(id) = c.params.request_id.clone() {
+                            let before = self.parked.len();
+                            self.parked.retain(|m| !matches!(m, JsonRpcMessage::Request(r) if r.id == id));
+                            if self.parked.len() == before {
+                                // Not waiting for a slot: mark it when it is admitted now (unknown and finished ids are ignored).
+                                self.session.sup.cancel(&id);
+                            }
+                        }
+                        continue;
+                    }
+                    ClientNotification::InitializedNotification(_) if !self.initialized_forwarded => {
+                        self.initialized_forwarded = true;
+                        return Some(JsonRpcMessage::Notification(n));
+                    }
+                    _ => continue,
+                },
+                // A request with an id that is still active or waiting is dropped; the first request keeps its one answer.
                 Ok(JsonRpcMessage::Request(request)) => {
+                    let waiting = self.parked.iter().any(|m| matches!(m, JsonRpcMessage::Request(r) if r.id == request.id));
+                    if waiting || self.session.sup.is_active(&request.id) {
+                        continue;
+                    }
+                    if self.session.full() {
+                        self.parked.push_back(JsonRpcMessage::Request(request));
+                        continue;
+                    }
                     if self.session.sup.admit(&request.id, Instant::now()) {
                         return Some(JsonRpcMessage::Request(request));
                     }
@@ -801,24 +863,6 @@ mod tests {
         assert!(replies(&out).is_empty(), "no second terminal message for the active id 5");
     }
 
-    /// CONTRACT (CR-01 notifications): client notifications, including `notifications/cancelled`, never reach the SDK.
-    #[tokio::test]
-    async fn client_notifications_are_dropped() {
-        let (w, _out) = sink_writer();
-        let (rd, mut peer) = tokio::io::duplex(4096);
-        let (mut t, _sup) = transport(rd, w, short(8));
-        for n in [
-            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
-            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}"#,
-        ] {
-            peer.write_all(n.as_bytes()).await.unwrap();
-            peer.write_all(b"\n").await.unwrap();
-        }
-        peer.write_all(&ping(3)).await.unwrap();
-        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(3), "only the request is delivered");
-    }
-
     /// CONTRACT (CR-01 id reuse): the id is free BEFORE the first answer byte can reach the client, so a client that reads the answer can
     /// reuse the id at once. Staged with a blocked writer: the bytes are not out yet, the id is already free.
     #[tokio::test]
@@ -969,5 +1013,115 @@ mod tests {
         assert!(sup.is_active(&RequestId::Number(1)));
         drop(t.send(answer(1)));
         assert!(!sup.is_active(&RequestId::Number(1)));
+    }
+
+    fn cancel(id: i64) -> Vec<u8> {
+        format!("{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{id}}}}}\n").into_bytes()
+    }
+
+    async fn nothing_arrives<R: AsyncRead + Unpin + Send>(t: &mut GuardedTransport<R>) {
+        assert!(tokio::time::timeout(Duration::from_millis(300), t.receive()).await.is_err(), "no message may be delivered");
+    }
+
+    /// CONTRACT (CR-01 cancellation, MCP 2025-06-18 / 2025-11-25 / 2026-07-28): a cancelled ADMITTED request gets no wire response, but its
+    /// slot stays charged until the SDK's answer retires it (internal terminal accounting is separate from the wire).
+    #[tokio::test]
+    async fn cancel_of_an_admitted_request_suppresses_its_answer_but_keeps_the_slot_until_it_retires() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, sup) = transport(rd, w, short(8));
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        peer.write_all(&cancel(1)).await.unwrap();
+        nothing_arrives(&mut t).await;
+        assert!(sup.is_active(&RequestId::Number(1)), "the slot stays charged until the work retires");
+        t.send(answer(1)).await.unwrap();
+        assert!(!sup.is_active(&RequestId::Number(1)), "the retirement frees the slot");
+        assert!(replies(&out).is_empty(), "no wire response for a cancelled request");
+    }
+
+    /// CONTRACT: a cancel for an unknown or already finished id is ignored (MAY ignore) and never sticks to a later request.
+    #[tokio::test]
+    async fn cancel_of_unknown_or_finished_ids_is_ignored_and_never_sticks() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, _sup) = transport(rd, w, short(8));
+        peer.write_all(&cancel(7)).await.unwrap(); // before the request exists
+        peer.write_all(&ping(7)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(7));
+        t.send(answer(7)).await.unwrap();
+        assert_eq!(replies(&out).len(), 1, "the early cancel did not suppress the later request");
+        peer.write_all(&cancel(7)).await.unwrap(); // late: already answered
+        peer.write_all(&ping(7)).await.unwrap(); // the id is reused
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(7));
+        t.send(answer(7)).await.unwrap();
+        assert_eq!(replies(&out).len(), 2, "a late cancel never sticks to a later use of the id");
+    }
+
+    /// CONTRACT: a cancel that arrives while every slot is taken is still read and honored (the table being full does not hide it).
+    #[tokio::test]
+    async fn a_cancel_behind_a_full_table_is_still_read_and_honored() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, sup) = transport(rd, w, short(1));
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        peer.write_all(&ping(2)).await.unwrap(); // waits (parked): the table is full
+        peer.write_all(&cancel(1)).await.unwrap();
+        nothing_arrives(&mut t).await;
+        assert!(sup.is_active(&RequestId::Number(1)));
+        t.send(answer(1)).await.unwrap(); // retires request 1 (response suppressed)
+        assert!(replies(&out).is_empty());
+        assert_eq!(request_id(tokio::time::timeout(Duration::from_secs(2), t.receive()).await.unwrap().unwrap()), RequestId::Number(2));
+    }
+
+    /// CONTRACT: a cancel for a request that is still waiting for a slot removes it silently (no response, never delivered).
+    #[tokio::test]
+    async fn a_cancel_removes_a_parked_request() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, _sup) = transport(rd, w, short(1));
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        peer.write_all(&ping(2)).await.unwrap();
+        peer.write_all(&cancel(2)).await.unwrap();
+        nothing_arrives(&mut t).await;
+        t.send(answer(1)).await.unwrap();
+        nothing_arrives(&mut t).await;
+        assert_eq!(replies(&out).len(), 1, "only the answer to request 1");
+    }
+
+    /// CONTRACT: EOF is seen while every slot is taken, so the session ends instead of waiting for the slots.
+    #[tokio::test]
+    async fn eof_is_seen_while_the_table_is_full() {
+        let (w, _out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, sup) = transport(rd, w, short(1));
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        drop(peer);
+        assert!(tokio::time::timeout(Duration::from_secs(2), t.receive()).await.expect("EOF must not wait for the slot").is_none());
+        assert!(sup.has_ended(), "the shutdown clock started");
+    }
+
+    /// CONTRACT: the lifecycle notification `initialized` is forwarded ONCE; duplicates and every other client notification are dropped.
+    #[tokio::test]
+    async fn initialized_is_forwarded_once_and_other_notifications_are_dropped() {
+        let (w, _out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, _sup) = transport(rd, w, short(8));
+        for n in [
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/x-unknown"}"#,
+        ] {
+            peer.write_all(n.as_bytes()).await.unwrap();
+            peer.write_all(b"\n").await.unwrap();
+        }
+        peer.write_all(&ping(3)).await.unwrap();
+        assert!(matches!(t.receive().await.unwrap(), JsonRpcMessage::Notification(_)), "initialized is forwarded once");
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(3), "nothing else is delivered before the request");
     }
 }

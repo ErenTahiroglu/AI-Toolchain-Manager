@@ -147,9 +147,13 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
     the client). A request stays charged until ITS OWN answer is taken by the writer thread. There is no time-based release. The id is freed
     right before that write starts, so a client that has read an answer can reuse the id. A request whose id is still open is dropped without
     an answer, and no guard reply is sent for an open id (each admitted request gets exactly one answer).
-  - **Notifications.** Every client notification, including `notifications/cancelled`, is dropped in the guard. This is a deliberate
-    deviation from the MCP cancellation text ("SHOULD NOT answer"): a cancelled request is still answered, because rmcp 3.9 would otherwise
-    discard the answer and leave the slot charged.
+  - **Notifications and cancellation.** `notifications/initialized` is forwarded once. `notifications/cancelled` is honored by the guard
+    (MCP 2025-06-18, 2025-11-25 and 2026-07-28: a receiver SHOULD NOT answer a cancelled request and MAY ignore a cancel for an unknown,
+    finished or non-cancellable request): a request that still waits for a slot is removed silently, and an admitted request has its answer
+    retired without a wire response. The slot and any native worker stay charged until the work really returns (a native read cannot be
+    interrupted), so accounting is never released early. A cancel for an unknown or finished id is ignored and never sticks to a later use
+    of the id. All other notifications (progress, roots, unknown) and duplicate `initialized` are dropped. The guard keeps reading while
+    the table is full (up to 8 requests wait), so cancels and EOF stay visible.
   - **Writer.** One writer thread owns stdout. `send` completes when the line is written and flushed. A failed, partial or late (5 s) write
     ends the session and nothing is written after it. The 5 s counts from the START of that write, not from queueing, so a host that reads slowly but steadily keeps its session. Queued bytes are capped at 8 x 65,836 + 16 KiB. `close` waits for the queue, at most 2 s.
   - **Native reads.** `atm_checkpoint_summary_v2` and `atm_proposal_status_v1` read a file on the blocking pool (2 permits; the pool has 3 threads,

@@ -13,7 +13,7 @@
 //! terminate the child (the supervised process tests do exactly that, with an outer limit).
 
 use rmcp::model::RequestId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -67,6 +67,8 @@ pub const BLOCKING_THREADS: usize = 1 + NATIVE_PERMITS;
 pub struct Supervisor {
     pub bounds: Bounds,
     admitted: Mutex<HashMap<RequestId, Instant>>,
+    /// Admitted requests whose client cancelled them: the answer is retired internally and NOT written (see `guard.rs`).
+    cancelled: Mutex<HashSet<RequestId>>,
     workers: Mutex<HashMap<u64, Instant>>,
     next_worker: AtomicU64,
     ended_at: Mutex<Option<Instant>>,
@@ -84,6 +86,7 @@ impl Supervisor {
         Arc::new(Supervisor {
             bounds,
             admitted: Mutex::new(HashMap::new()),
+            cancelled: Mutex::new(HashSet::new()),
             workers: Mutex::new(HashMap::new()),
             next_worker: AtomicU64::new(0),
             ended_at: Mutex::new(None),
@@ -113,6 +116,23 @@ impl Supervisor {
 
     pub fn release(&self, id: &RequestId) {
         lock(&self.admitted).remove(id);
+        // A cancel mark never outlives its admission, so it cannot stick to a later use of the id.
+        lock(&self.cancelled).remove(id);
+    }
+
+    /// The client cancelled `id`. Marks it only when it is admitted now (unknown and finished ids are ignored). True when marked.
+    pub fn cancel(&self, id: &RequestId) -> bool {
+        if lock(&self.admitted).contains_key(id) {
+            lock(&self.cancelled).insert(id.clone());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True once, when `id` was cancelled: its answer is then retired without being written.
+    pub fn take_cancelled(&self, id: &RequestId) -> bool {
+        lock(&self.cancelled).remove(id)
     }
 
     pub fn admitted_count(&self) -> usize {
@@ -139,6 +159,10 @@ impl Supervisor {
         if at.is_none() {
             *at = Some(now);
         }
+    }
+
+    pub fn has_ended(&self) -> bool {
+        lock(&self.ended_at).is_some()
     }
 
     /// Terminal failure (a write failed or timed out, the byte budget was passed). Implies `mark_ended`.
