@@ -315,7 +315,8 @@ fn rt07_the_synthetic_e2e_feature_is_pinned() {
             "tools.rs" => {
                 // CR-05: the status surface is withheld from the default build: its constants, schema, function, list entry and two arms,
                 // plus the one synthetic function and its empty twin.
-                assert_eq!(n, 14, "tools.rs: withheld status surface and the synthetic function pair");
+                // R2-06: plus the two `FILE_READ` constants (one-file default, two-file test build).
+                assert_eq!(n, 16, "tools.rs: withheld status surface, the synthetic function pair and the two file-read values");
                 assert!(src.contains("#[cfg(feature = \"synthetic-e2e\")]\nfn synthetic_e2e_entry(id: &str)"));
                 assert!(src.contains("#[cfg(not(feature = \"synthetic-e2e\"))]\nfn synthetic_e2e_entry(_id: &str)"));
             }
@@ -323,8 +324,8 @@ fn rt07_the_synthetic_e2e_feature_is_pinned() {
         }
         sites += n;
     }
-    assert_eq!(sites, 20);
-    // CR-05: every switch is a plain attribute line (no runtime `cfg!` or `if` can stand in for exclusion by construction).
+    assert_eq!(sites, 22); // R2-06: +2 (the two file-read values in tools.rs)
+                           // CR-05: every switch is a plain attribute line (no runtime `cfg!` or `if` can stand in for exclusion by construction).
     for (name, src) in sources() {
         for line in code(&src).lines().filter(|l| l.contains("feature = \"synthetic-e2e\"")) {
             let t = line.trim_start();

@@ -361,8 +361,14 @@ fn status_success_schema() -> Value {
     )
 }
 
-/// RT-07: two fixed files in one owner-only folder (checkpoint snapshot, proposal status record), read only.
-const FILE_READ: &str = "TWO_FIXED_EVIDENCE_FILES_READ_ONLY";
+/// R2-06: the file-read capability states what THIS build can read, not what the largest build could.
+/// The default build serves six tools and has no `atm_proposal_status_v1`: it reads exactly ONE fixed evidence file (the checkpoint snapshot).
+/// Only the CI test feature `synthetic-e2e` (never default, a compile error in release builds) adds the second fixed file (the proposal status
+/// record). The value is part of the `atm.mcp.runtime_status.v2` contract and is documented in `docs/mcp60/MCP_STATUS_V1_TO_V2_MIGRATION.md`.
+#[cfg(not(feature = "synthetic-e2e"))]
+pub const FILE_READ: &str = "ONE_FIXED_EVIDENCE_FILE_READ_ONLY";
+#[cfg(feature = "synthetic-e2e")]
+pub const FILE_READ: &str = "TWO_FIXED_EVIDENCE_FILES_READ_ONLY";
 /// RT-02: the location comes from the process token (Windows) or the user database (macOS); no environment variable is read.
 const ENVIRONMENT_READ: &str = "NONE_BY_DESIGN";
 const ECE_CHECKPOINT: &str = "DESKTOP_EXPORTED_SNAPSHOT_UNATTESTED";

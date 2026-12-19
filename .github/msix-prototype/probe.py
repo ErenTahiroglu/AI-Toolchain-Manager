@@ -24,7 +24,7 @@ EXPECTED_TOOLS = sorted([
     "atm_catalog_search_v1", "atm_catalog_get_v1", "atm_runtime_status_v2", "atm_checkpoint_summary_v1",
     "atm_checkpoint_summary_v2", "atm_install_proposal_v1",
 ])  # the DEFAULT build (no synthetic-e2e): atm_proposal_status_v1 is withheld (CR-05)
-EXPECTED_FILE_READ = "TWO_FIXED_EVIDENCE_FILES_READ_ONLY"
+EXPECTED_FILE_READ = "ONE_FIXED_EVIDENCE_FILE_READ_ONLY"  # R2-06: the DEFAULT build reads one fixed file (the checkpoint snapshot); two only with synthetic-e2e
 EXPECTED_SNAPSHOT = ("NOT_ASSESSED", "NO_SNAPSHOT")  # the intended result: the packaged server reads its location and finds no export
 
 

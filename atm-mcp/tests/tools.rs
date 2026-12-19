@@ -319,7 +319,13 @@ fn status_v2_states_the_one_file_read_and_nothing_else() {
     assert_eq!(s["schema"], "atm.mcp.runtime_status.v2");
     let c = &s["capabilities"];
     assert_eq!(c["tools"], if cfg!(feature = "synthetic-e2e") { 7 } else { 6 });
-    assert_eq!(c["fileRead"], "TWO_FIXED_EVIDENCE_FILES_READ_ONLY");
+    // R2-06: the value follows the build. The default build (six tools, no proposal status) reads ONE fixed file; only `synthetic-e2e` reads two.
+    assert_eq!(
+        c["fileRead"],
+        if cfg!(feature = "synthetic-e2e") { "TWO_FIXED_EVIDENCE_FILES_READ_ONLY" } else { "ONE_FIXED_EVIDENCE_FILE_READ_ONLY" }
+    );
+    assert_eq!(c["fileRead"], tools::FILE_READ);
+    assert_eq!(c["tools"] == 7, c["fileRead"] == "TWO_FIXED_EVIDENCE_FILES_READ_ONLY", "the file count and the tool surface agree");
     assert_eq!(c["fileWrite"], "NONE_BY_DESIGN");
     assert_eq!(c["network"], "NONE_BY_DESIGN");
     assert_eq!(c["childProcesses"], "NONE_BY_DESIGN");

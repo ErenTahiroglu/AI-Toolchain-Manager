@@ -98,8 +98,10 @@ transport exists in this package and none is authorized.
 
 ## 6. Verification after registration
 
-1. In the host, list tools: exactly seven names (`atm_catalog_search_v1`, `atm_catalog_get_v1`, `atm_runtime_status_v2`,
-   `atm_checkpoint_summary_v1`, `atm_checkpoint_summary_v2`, `atm_install_proposal_v1`, `atm_proposal_status_v1`).
-2. Call `atm_runtime_status_v2`: `capabilities.tools` is 7, `network` is `NONE_BY_DESIGN`, `fileRead` is `TWO_FIXED_EVIDENCE_FILES_READ_ONLY` (RT-07).
+1. In the host, list tools: exactly six names in the default build (`atm_catalog_search_v1`, `atm_catalog_get_v1`, `atm_runtime_status_v2`,
+   `atm_checkpoint_summary_v1`, `atm_checkpoint_summary_v2`, `atm_install_proposal_v1`). `atm_proposal_status_v1` exists only in the CI
+   test build (`synthetic-e2e`) and must NOT be listed in a package for a host (CR-05).
+2. Call `atm_runtime_status_v2`: `capabilities.tools` is 6, `network` is `NONE_BY_DESIGN`, `fileRead` is `ONE_FIXED_EVIDENCE_FILE_READ_ONLY`
+   (R2-06; the test build says 7 tools and `TWO_FIXED_EVIDENCE_FILES_READ_ONLY`).
 3. Call `atm_checkpoint_summary_v2` for a commit that was never exported: `snapshotStatus` is `NOT_ASSESSED` with a closed `reason`.
 4. End the host session: the `atm-mcp` process ends (stdin closed → exit).

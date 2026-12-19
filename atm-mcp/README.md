@@ -25,13 +25,13 @@ folder: the desktop's latest proposal status record (`atm_proposal_status_v1`). 
 
 ## What it does
 A locally spawned stdio child. One JSON-RPC message per stdout line. It embeds the public catalog (`data/catalog-*.json`, 24 entries) with
-`include_str!` and exposes seven closed, versioned, read-only tools:
+`include_str!` and exposes six closed, versioned, read-only tools in the default build (a seventh, `atm_proposal_status_v1`, exists only in the CI test build, see below):
 
 | Tool | Result |
 |---|---|
 | `atm_catalog_search_v1` | `query` (1–64 chars: letters, digits, space, `.`, `-`, `_`), optional `kind`, `limit` 1–10. Sorted by id, at most 10. |
 | `atm_catalog_get_v1` | Exact id (`^[a-z0-9][a-z0-9-]{0,63}$`). Allowlisted metadata only. |
-| `atm_runtime_status_v2` | Static capability facts (replaces v1, decision D-C2-01). No path, user, environment value, process or live ATM state. |
+| `atm_runtime_status_v2` | Static capability facts (replaces v1, decision D-C2-01). No path, user, environment value, process or live ATM state. The `fileRead` fact is true for the build that states it (R2-06): `ONE_FIXED_EVIDENCE_FILE_READ_ONLY` in the default build (six tools), `TWO_FIXED_EVIDENCE_FILES_READ_ONLY` only in the `synthetic-e2e` test build (seven tools). |
 | `atm_checkpoint_summary_v1` | Unchanged: validates commit/run/attempt; always `NOT_ASSESSED` + `LIVE_VERIFICATION_NOT_AVAILABLE_IN_MCP_V1`. |
 | `atm_checkpoint_summary_v2` | Reads the one desktop-exported snapshot and validates it with the C0 rules (`src/snapshot.rs`): `DESKTOP_REPORTED` with the ECE report copied unchanged, or `NOT_ASSESSED` with one closed reason. No ECE call, no network. |
 | `atm_install_proposal_v1` | MVP C (#61) safe part: `id` + `operation` (`install`/`remove`). A typed, digest-bound proposal; always `BLOCKED` with closed blockers, `canExecuteFromMcp: false`, no recipe/artifact/path/command. It cannot approve or execute anything. |

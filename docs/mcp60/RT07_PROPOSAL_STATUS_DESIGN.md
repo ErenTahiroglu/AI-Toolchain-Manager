@@ -77,7 +77,8 @@ name, no plan id (review N1: it is a content digest over local state), no receip
 - Structured cap 2 KiB (the largest valid record is measured). The tool is in the RT-04 session tests (the bounds are global to the
   session) and in the RT-05 wire bounds (`tests/wire_bounds.rs`: reported and not-assessed classes; `tests/process.rs`: the real process).
   `tools/list` grew past 24 KiB, so `CAP_TOOLS_LIST` is 32 KiB; the worst line is still the search answer (65,836 bytes).
-- `atm_runtime_status_v2` now states `tools: 7` and `fileRead: TWO_FIXED_EVIDENCE_FILES_READ_ONLY`.
+- `atm_runtime_status_v2` states `tools: 7` and `fileRead: TWO_FIXED_EVIDENCE_FILES_READ_ONLY` in the `synthetic-e2e` test build ONLY. The
+  default build states `tools: 6` and `fileRead: ONE_FIXED_EVIDENCE_FILE_READ_ONLY` (R2-06).
 
 ## 5. Synthetic end-to-end chain (CI only)
 
