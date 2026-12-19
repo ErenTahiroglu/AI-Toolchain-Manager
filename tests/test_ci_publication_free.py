@@ -8,8 +8,11 @@ creates a release, deploys, or builds the experimental jq-pilot executable. The 
     `ci.yml` and `mcp-mvp-review.yml`;
   * in `ci.yml` the uploads exist only behind a manual dispatch whose input `publish_artifacts` is true (default false);
   * the experimental jq-pilot executable is not built by `ci.yml` at all;
-  * the only other workflow with an upload (`atm-gov-02-ci-pilot.yml`) runs on a push only when the head commit message holds the explicit
-    marker `[pilot-opt-in]`, and never for a pull request.
+  * the only other tracked workflow with an upload (`atm-gov-02-ci-pilot.yml`) runs only by a manual dispatch, and uploads only when the input
+    `publish_assessment_artifact` is true (default false). A commit message authorizes nothing (round 3.1, C1).
+  * the scan covers the TRACKED workflow files only (`git ls-files`): the integration surface is the committed tree. A workflow file that is
+    present in the working folder but untracked (the owner's local jq workflow) is NOT part of that surface. It is reported separately as a
+    local workspace hazard and is never called publication-free.
 
 Run `python tests/test_ci_publication_free.py --matrix` to print the side-effect matrix.
 """
@@ -31,7 +34,7 @@ SCENARIOS = {
     "pull_request -> main": {"event_name": "pull_request", "ref": "refs/pull/2/merge", "base": "main", "message": ""},
     "push -> main": {"event_name": "push", "ref": "refs/heads/main", "base": "", "message": "Merge pull request"},
     "push -> review/mcp60-s1-windows-v3": {"event_name": "push", "ref": "refs/heads/review/mcp60-s1-windows-v3", "base": "", "message": "docs"},
-    "push -> development with the marker [pilot-opt-in]": {
+    "push -> development with the old marker [pilot-opt-in] in the message": {
         "event_name": "push", "ref": "refs/heads/development", "base": "", "message": "x [pilot-opt-in]"},
     "workflow_dispatch, publish_artifacts=false (default)": {"event_name": "workflow_dispatch", "ref": "refs/heads/development", "base": "", "message": "", "publish": False},
     "workflow_dispatch, publish_artifacts=true (manual)": {"event_name": "workflow_dispatch", "ref": "refs/heads/development", "base": "", "message": "", "publish": True},
@@ -140,7 +143,20 @@ def evaluate(expr, ctx):
 # ---------------------------------------------------------------------------------------------------------------------
 # A line-based reader for the parts of a workflow that matter here
 # ---------------------------------------------------------------------------------------------------------------------
+def tracked_workflows():
+    """Names of the workflow files that git tracks (the committed integration surface)."""
+    import subprocess
+    out = subprocess.run(["git", "ls-files", "--", ".github/workflows"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    return sorted(Path(l).name for l in out.splitlines() if l.endswith((".yml", ".yaml")))
+
+
+def untracked_workflows():
+    """Workflow files in the working folder that git does not track: a local workspace hazard, not part of the integration tree."""
+    return sorted(p.name for p in WORKFLOWS.glob("*.y*ml") if p.name not in tracked_workflows())
+
+
 def read(name):
+    assert name in tracked_workflows(), f"{name} is not a tracked workflow"
     return (WORKFLOWS / name).read_text(encoding="utf-8").replace("\r\n", "\n")
 
 
@@ -211,6 +227,7 @@ def context(scenario, matrix_name=None):
         "github.event.head_commit.message": scenario["message"],
         "runner.environment": "github-hosted",
         "inputs.publish_artifacts": bool(scenario.get("publish", False)),
+        "inputs.publish_assessment_artifact": bool(scenario.get("publish", False)),
     }
     if matrix_name:
         ctx["matrix.name"] = matrix_name
@@ -262,6 +279,10 @@ def matrix_text():
             r = publishing_steps(wf, sc)
             cells.append("does not run" if r is None else ("no publishing step" if not r else f"PUBLISHES: {len(r)} step(s)"))
         lines.append(f"| {label} | " + " | ".join(cells) + " |")
+    hazards = untracked_workflows()
+    if hazards:
+        lines.append("")
+        lines.append("LOCAL WORKSPACE HAZARD (untracked, NOT in the committed tree, NOT scanned, NOT claimed publication-free): " + ", ".join(hazards))
     return "\n".join(lines)
 
 
@@ -324,17 +345,55 @@ class PublicationPolicyTests(unittest.TestCase):
         for label, sc in SCENARIOS.items():
             if sc["event_name"] == "pull_request" or (sc["event_name"] == "push" and "marker" not in label):
                 self.assertFalse(publishing_steps("atm-gov-02-ci-pilot.yml", sc), f"{label}")
-        marked = publishing_steps("atm-gov-02-ci-pilot.yml", SCENARIOS["push -> development with the marker [pilot-opt-in]"])
-        self.assertEqual(len(marked), 1, "only the explicit marker starts the one existing upload")
-        self.assertIn("'[pilot-opt-in]'", gov)
+        marked = publishing_steps("atm-gov-02-ci-pilot.yml", SCENARIOS["push -> development with the old marker [pilot-opt-in] in the message"])
+        self.assertIsNone(marked, "a commit message no longer starts the workflow at all (C1)")
+        self.assertNotIn("pilot-opt-in", "".join(l for l in gov.splitlines() if not l.lstrip().startswith("#")))
+        self.assertEqual(publishing_steps("atm-gov-02-ci-pilot.yml", SCENARIOS["workflow_dispatch, publish_artifacts=false (default)"]), [])
+        self.assertEqual(len(publishing_steps("atm-gov-02-ci-pilot.yml", SCENARIOS["workflow_dispatch, publish_artifacts=true (manual)"])), 1)
+        self.assertEqual(triggers(gov).keys(), {"workflow_dispatch"}, "no push and no pull_request trigger")
 
     def test_no_workflow_has_a_release_deploy_or_attest_step_or_a_write_token(self):
-        for path in WORKFLOWS.glob("*.yml"):
-            if path.name == "jq-pilot-exact-source-build.yml":
-                continue  # the owner's separate untracked workflow; it never runs on development or main (its own guard)
-            text = path.read_text(encoding="utf-8")
+        for name in tracked_workflows():
+            text = read(name)
+            path = Path(name)
             for bad in ("gh release", "action-gh-release", "deploy-pages", "actions/attest", "id-token: write", "contents: write", "packages: write", "write-all", "actions: write", "pull-requests: write"):
                 self.assertNotIn(bad, text, f"{path.name}: {bad}")
+
+
+class CommittedTreeTests(unittest.TestCase):
+    def test_the_scan_covers_exactly_the_tracked_workflows(self):
+        self.assertEqual(tracked_workflows(), ["atm-gov-02-ci-pilot.yml", "ci.yml", "license-check.yml", "mcp-mvp-review.yml"])
+
+    def test_the_owner_jq_workflow_is_not_tracked_and_is_reported_as_a_local_hazard_when_present(self):
+        import subprocess
+        name = "jq-pilot-exact-source-build.yml"
+        self.assertNotIn(name, tracked_workflows())
+        head = subprocess.run(["git", "ls-tree", "-r", "--name-only", "HEAD", "--", ".github/workflows"], cwd=ROOT, capture_output=True, text=True).stdout
+        self.assertNotIn(name, head, "absent from the candidate commit tree")
+        index = subprocess.run(["git", "ls-files", "--stage", "--", ".github/workflows"], cwd=ROOT, capture_output=True, text=True).stdout
+        self.assertNotIn(name, index, "absent from the index")
+        if (WORKFLOWS / name).exists():
+            self.assertIn(name, untracked_workflows())
+            self.assertIn("LOCAL WORKSPACE HAZARD", matrix_text())
+
+    def test_there_is_no_local_action_and_no_reusable_workflow_in_the_tracked_tree(self):
+        self.assertFalse((ROOT / ".github" / "actions").exists())
+        for name in tracked_workflows():
+            for line in read(name).splitlines():
+                code = line.split("#")[0]
+                self.assertNotRegex(code, r"uses:\s*\./", f"{name}: a local action or reusable workflow")
+
+    def test_the_cache_side_effects_are_exactly_the_known_set_and_are_not_publication(self):
+        """A cache save is a remote side effect that is NOT artifact publication. It is pinned, not broadened (round 3.1, C7)."""
+        found = {}
+        for name in tracked_workflows():
+            n = sum(1 for l in read(name).splitlines() if l.strip().startswith(("- uses: actions/cache@", "uses: actions/cache@")))
+            if n:
+                found[name] = n
+        self.assertEqual(found, {"atm-gov-02-ci-pilot.yml": 1, "ci.yml": 1})
+        ci = read("ci.yml")
+        self.assertIn("key: cargo-${{ matrix.name }}-${{ hashFiles('src-tauri/Cargo.lock') }}", ci)
+        self.assertEqual(read("mcp-mvp-review.yml").count("actions/cache"), 0, "the review workflow has no cache at all")
 
 
 if __name__ == "__main__":
