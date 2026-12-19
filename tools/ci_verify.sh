@@ -27,6 +27,26 @@ REQUIRED_DEFAULT=(
   the_withheld_tool_is_answered_like_any_unknown_tool
   the_default_binary_contains_no_trace_of_the_withheld_surface
 )
+REQUIRED_SYNTH=(
+  rt07_a_completed_record_is_reported_with_its_closed_fields_only
+  rt07_another_selector_is_a_mismatch_and_never_shows_the_record
+  rt07_corrupt_records_are_refused_with_a_closed_reason
+  rt07_status_on_the_built_process_gives_a_closed_answer_and_leaks_no_path
+  rt07_the_status_record_contract_matches_the_desktop_writer
+  rt07_the_feature_changes_only_the_proposal_of_one_synthetic_id
+)
+REQUIRED_SUP=(
+  a_cancelled_native_read_keeps_its_worker_until_it_retires
+  a_duplicate_active_id_gets_one_answer_and_the_id_is_reusable_afterwards
+  a_stuck_native_read_does_not_block_catalog_answers_and_is_answered_at_its_deadline
+  a_worker_that_passes_its_deadline_ends_the_process
+  cancellation_stuck_native_reads_a_full_table_and_eof_together_end_in_bounded_time
+  cancellation_while_admission_is_full_is_honored_without_wire_responses
+  native_workers_are_bounded_by_the_permit_count
+)
+# The ONLY tests that may be ignored, per feature set (exact names, sorted). Any other ignored test, or a missing one, is a failure.
+IGNORED_DEFAULT="e2e_v2_reports_the_desktop_export t25_repository_boundary_is_checked_outside_cargo"
+IGNORED_SYNTH="e2e_chain_1_propose e2e_chain_3_status e2e_v2_reports_the_desktop_export t25_repository_boundary_is_checked_outside_cargo"
 REQUIRED_FULL=(
   pipelining_below_at_and_above_the_admission_limit_answers_every_request_once
   a_stopped_stdout_consumer_ends_the_child_in_bounded_time
@@ -53,6 +73,12 @@ require_ok() { # <log> <name>...
   done
 }
 
+expect_ignored() { # <log> <label> <space separated exact names>
+  local got
+  got=$(strip_cr < "$1" | { grep -aE '^test .* \.\.\. ignored' || true; } | sed -E 's/^test (([A-Za-z0-9_]+::)*)//; s/ \.\.\. ignored.*$//' | sort -u | tr '\n' ' ' | sed 's/ $//')
+  strip_cr < "$1" | { grep -aE '^test .* \.\.\. ignored' || true; }
+  [ "$got" = "$3" ] || fail "ignored tests ($2): expected [$3] but found [$got]"
+}
 suite_total() { # <log> <label>
   strip_cr < "$1" | { grep -E '^test result:' || true; } | awk -v l="$2" '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "%s binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", l, n, p, f, i, x}'
   local failed
@@ -106,10 +132,13 @@ stage_mcp() {
     cargo test --locked --no-fail-fast --target "$TARGET" ${flag[@]+"${flag[@]}"} 2>&1 | tee "$log"
     [ "${PIPESTATUS[0]}" -eq 0 ] || fail "atm-mcp tests ($label)"
     suite_total "$log" "MCP_SUITE_TOTAL[$label]"
-    strip_cr < "$log" | grep -E ' \.\.\. ignored' || echo "no ignored atm-mcp test ($label)"
+    expect_ignored "$log" "$label" "$(case "$label" in default|supervised-tests) echo "$IGNORED_DEFAULT" ;; *) echo "$IGNORED_SYNTH" ;; esac)"
+    # the "six tools, no status tool" tests exist only where the status surface is absent (no synthetic-e2e)
     case "$label" in
       default) require_ok "$log" "${REQUIRED_DEFAULT[@]}" ;;
-      synthetic-e2e,supervised-tests) require_ok "$log" "${REQUIRED_FULL[@]}" ;;
+      synthetic-e2e) require_ok "$log" "${REQUIRED_SYNTH[@]}" ;;
+      supervised-tests) require_ok "$log" "${REQUIRED_DEFAULT[@]}" "${REQUIRED_SUP[@]}" ;;
+      synthetic-e2e,supervised-tests) require_ok "$log" "${REQUIRED_SYNTH[@]}" "${REQUIRED_SUP[@]}" "${REQUIRED_FULL[@]}" ;;
     esac
   done
   echo "MCP_VERIFY_OK feature_sets=${#MCP_FEATURE_SETS[@]} target=$TARGET"
@@ -183,7 +212,14 @@ e2e_chain() { # <log dir>; runs in a subshell-free function so that `fail` ends 
 
 stage_mcp_release() {
   cd "$ROOT/atm-mcp"
-  cargo build --locked --release --target "$TARGET"
+  # The command is one array: the line below reports what this array really contains, not literals.
+  local build=(cargo build --locked --release --target "$TARGET") feat=none locked=false a prev=""
+  "${build[@]}"
+  for a in "${build[@]}"; do
+    [ "$a" = "--locked" ] && locked=true
+    [ "$prev" = "--features" ] && feat="$a"
+    prev="$a"
+  done
   local bin="target/$TARGET/release/atm-mcp"
   case "$TARGET" in *windows*) bin="$bin.exe" ;; esac
   [ -f "$bin" ] || fail "release binary missing: $bin"
@@ -196,7 +232,7 @@ stage_mcp_release() {
   done
   local h
   if command -v sha256sum >/dev/null; then h=$(sha256sum "$bin" | cut -d' ' -f1); else h=$(shasum -a 256 "$bin" | cut -d' ' -f1); fi
-  echo "MCP_RELEASE commit=${GITHUB_SHA:-$(git -C "$ROOT" rev-parse HEAD)} target=$TARGET rustc=$(rustc -V | cut -d' ' -f2) profile=release features=none locked=true sha256=$h bytes=$(wc -c < "$bin" | tr -d ' ')"
+  echo "MCP_RELEASE commit=${GITHUB_SHA:-$(git -C "$ROOT" rev-parse HEAD)} target=$TARGET rustc=$(rustc -V | cut -d' ' -f2) profile=release features=$feat locked=$locked sha256=$h bytes=$(wc -c < "$bin" | tr -d ' ')"
 }
 
 stage_msrv() {
