@@ -49,16 +49,18 @@ require_ok() { # <log> <name>...
   local name
   for name in "$@"; do
     # No `grep -q` in a pipeline: it exits at the first match, the upstream `tr` then dies of SIGPIPE, and `pipefail` reports a failure.
-    strip_cr < "$log" | grep -E "^test .*${name} \.\.\. ok$" >/dev/null || fail "required test did not run and pass: $name ($log)"
+    strip_cr < "$log" | grep -E "^test ([A-Za-z0-9_]+::)*${name} \.\.\. ok$" >/dev/null || fail "required test did not run and pass: $name ($log)"
   done
 }
 
 suite_total() { # <log> <label>
-  strip_cr < "$1" | grep -E '^test result:' | awk -v l="$2" '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "%s binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", l, n, p, f, i, x}'
+  strip_cr < "$1" | { grep -E '^test result:' || true; } | awk -v l="$2" '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "%s binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", l, n, p, f, i, x}'
   local failed
-  failed=$(strip_cr < "$1" | grep -E '^test result:' | awk '{f+=$6} END {print f+0}')
+  failed=$(strip_cr < "$1" | { grep -E '^test result:' || true; } | awk '{f+=$6} END {print f+0}')
   [ "$failed" -eq 0 ] || fail "$2: $failed failed test(s)"
-  strip_cr < "$1" | grep -E '^test result:' >/dev/null || fail "$2: no test result line (nothing ran)"
+  local passed
+  passed=$(strip_cr < "$1" | { grep -E '^test result:' || true; } | awk '{p+=$4} END {print p+0}')
+  [ "$passed" -gt 0 ] || fail "$2: no test passed (no result line, or nothing ran)"
 }
 
 stage_preflight() {
@@ -113,16 +115,39 @@ stage_mcp() {
   echo "MCP_VERIFY_OK feature_sets=${#MCP_FEATURE_SETS[@]} target=$TARGET"
 }
 
+stage_mcp_evidence() {
+  # Measured evidence markers, shared by both workflows. A missing marker is a failure, not an echo.
+  cd "$ROOT/atm-mcp"
+  local out="$LOG/mcp-evidence"; mkdir -p "$out"
+  cargo test --locked --target "$TARGET" --test reader --test known_folder_env -- --show-output 2>&1 | tee "$out/reader.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || fail "reader / known_folder_env tests"
+  cargo test --locked --target "$TARGET" --test process p2_01 -- --show-output 2>&1 | tee "$out/p2_01.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || fail "p2_01 test"
+  cargo test --locked --target "$TARGET" --test wire_bounds -- --show-output 2>&1 | tee "$out/wire.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || fail "wire_bounds tests"
+  strip_cr < "$out/p2_01.log" | grep -E '^WIRE_BYTES ' || fail "no WIRE_BYTES marker"
+  strip_cr < "$out/wire.log" | grep -E '^WIRE_BYTES_DERIVED ' || fail "no WIRE_BYTES_DERIVED marker"
+  case "$TARGET" in
+    *windows*)
+      strip_cr < "$out/reader.log" | grep -E '^PROTECTED_BY_OS ' || fail "no PROTECTED_BY_OS marker on Windows"
+      strip_cr < "$out/reader.log" | grep -E 'KNOWN_FOLDER_ENV' || fail "no KNOWN_FOLDER_ENV marker on Windows" ;;
+  esac
+  if strip_cr < "$out/reader.log" | grep 'NOT_RUN'; then fail "NOT_RUN marker present: not a pass"; fi
+  echo "MCP_EVIDENCE_OK target=$TARGET"
+}
+
 stage_mcp_release() {
   cd "$ROOT/atm-mcp"
   cargo build --locked --release --target "$TARGET"
   local bin="target/$TARGET/release/atm-mcp"
-  [ "${RUNNER_OS:-}" = "Windows" ] || case "$TARGET" in *windows*) bin="$bin.exe" ;; esac
+  case "$TARGET" in *windows*) bin="$bin.exe" ;; esac
   [ -f "$bin" ] || fail "release binary missing: $bin"
   # Excluded by construction, checked on the artifact itself: none of these may appear in the shipped bytes.
-  local needle
+  local needle rc
   for needle in synthetic-hello atm_proposal_status_v1 proposal-status.v1.json atm.mcp.proposal-status ATM_TEST_; do
-    if grep -a -q -- "$needle" "$bin"; then fail "the release binary contains $needle"; fi
+    # grep exit codes: 0 found, 1 not found, 2 error. Only 1 is a pass: an unreadable binary must not pass.
+    rc=0; grep -a -q -- "$needle" "$bin" || rc=$?
+    [ "$rc" -eq 1 ] || fail "the release binary check for $needle gave grep status $rc (0 = found, 2 = unreadable)"
   done
   local h
   if command -v sha256sum >/dev/null; then h=$(sha256sum "$bin" | cut -d' ' -f1); else h=$(shasum -a 256 "$bin" | cut -d' ' -f1); fi
@@ -150,8 +175,9 @@ case "${1:-}" in
   advisory) stage_advisory ;;
   desktop) stage_desktop ;;
   mcp) stage_mcp ;;
+  mcp-evidence) stage_mcp_evidence ;;
   mcp-release) stage_mcp_release ;;
   msrv) stage_msrv ;;
   integrity) stage_integrity ;;
-  *) echo "usage: $0 preflight|advisory|desktop|mcp|mcp-release|msrv|integrity" >&2; exit 2 ;;
+  *) echo "usage: $0 preflight|advisory|desktop|mcp|mcp-evidence|mcp-release|msrv|integrity" >&2; exit 2 ;;
 esac

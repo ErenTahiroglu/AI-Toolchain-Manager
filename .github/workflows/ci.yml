@@ -19,7 +19,7 @@ jobs:
   desktop:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +58,11 @@ jobs:
 
       - name: Verify immutable GitHub Actions pins
         run: python tools/check_action_pins.py
+
+      - name: Check the Rust host equals the matrix target
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          [ "$host" = "${{ matrix.target }}" ] || { echo "host $host is not ${{ matrix.target }}"; exit 1; }
 
       - name: Shared preflight (exact SHA, clean tree) [shared stage]
         run: bash tools/ci_verify.sh preflight
@@ -105,6 +110,9 @@ jobs:
       # extra job). Same commands as the review-branch workflow `.github/workflows/mcp-mvp-review.yml`, where they ran first.
       - name: MCP server (atm-mcp) format, strict lint and full tests in all four feature sets [shared stage]
         run: bash tools/ci_verify.sh mcp
+
+      - name: MCP server measured evidence markers (reader, known folder, wire sizes) [shared stage]
+        run: bash tools/ci_verify.sh mcp-evidence
 
       - name: MCP server release binary (unsigned; identified by SHA-256; excluded-by-construction check; not uploaded) [shared stage]
         run: bash tools/ci_verify.sh mcp-release
