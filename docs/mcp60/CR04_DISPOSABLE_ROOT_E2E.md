@@ -33,3 +33,28 @@ A source pin (`source_scan::cr04_...`) keeps `debug_assertions` out of the build
 
 - Real-profile resolution is no longer exercised by CI chain steps. The native location functions keep their unit and parity tests.
 - `ci.yml` calls the same stage but cannot run on the review branch: NOT_RUN there.
+
+## Round 3 (R2-04): handle-bound creation and identity-bound cleanup
+
+- Creation. `e2e_guard::ensure_app_folder` no longer calls `create_dir` on a path text after a separate check. It opens the disposable
+  root with `Dir::open_anchor` (the production native walk: from the volume root, handle by handle, refusing a link, junction or other
+  redirection in ANY ancestor) and creates `com.erentahiroglu.aitoolchainmanager` RELATIVE TO THAT OPEN HANDLE with
+  `create_owner_only_child` (create-only, owner-only, read back). A folder that already exists (an earlier step of the same chain) is
+  accepted only if it opens without following a link and is owner-only for this user. It is never replaced or deleted.
+- Tests (desktop crate, hosted CI): `r2_04_the_app_folder_is_created_owner_only_and_a_second_call_accepts_it`,
+  `r2_04_a_link_at_the_app_folder_name_is_refused_and_its_target_is_untouched`,
+  `r2_04_a_redirected_root_is_refused_and_its_target_is_untouched`, `r2_04_an_existing_folder_that_is_not_owner_only_is_refused` (unix),
+  `r2_04_the_creation_is_bound_to_the_root_handle` (source check). The link tests print `NOT_RUN` where an account cannot create links.
+- Cleanup. `tools/ci_verify.sh` `stage_e2e` records the identity (inode or file index) of the root it created, and removes the root only if
+  the name still designates a plain directory with that identity. A different object is PRESERVED, `E2E_ROOT_PRESERVED` is printed, and the
+  stage fails. Limit: the removal itself is `rm -rf` by name after that check, so the window between check and removal is not closed. The
+  runner is an ephemeral hosted machine, and this is stated, not hidden.
+- What stays as before: lexical comparison of the root against the runner temp folder and the account's native base is a pre-check, not
+  filesystem identity; the hosted-runner facts (`GITHUB_ACTIONS`, `RUNNER_ENVIRONMENT`) are an accidental-execution guard and NOT native
+  host attestation; the workflow condition (GitHub-hosted runner only) is an additional boundary. A caller-selected root override stays
+  prohibited in production: the production reader has no such input, and `atm-mcp/build.rs` plus the feature scan keep the test authority out
+  of the default build.
+- Evidence classes (kept separate): (a) real child process: the MCP server binary answers over its pipes in `e2e` and `e2e_chain`;
+  (b) injected readers: the positive snapshot and status reads use `read_under` / `read_file_under` with the disposable base (the production
+  native reader core, a test entry point, not the production base selection); (c) pure decisions: `e2e_disposable` (std only).
+

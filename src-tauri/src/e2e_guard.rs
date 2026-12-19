@@ -6,6 +6,7 @@
 //! check: the boundary is the workflow condition (GitHub-hosted runner only) plus the rule that every path is inside the disposable root.
 
 use crate::e2e_disposable::{disposable_root, Facts};
+use crate::managed_fs::{Dir, FsError};
 use std::path::{Path, PathBuf};
 
 /// The desktop identifier (`tauri.conf.json`); the application folder below the disposable root.
@@ -79,14 +80,22 @@ pub fn reopen_anchor_or_panic() -> PathBuf {
     }
 }
 
-/// Creates the application folder inside the (already checked) disposable root. The parent must be a plain directory at this moment;
-/// the folder is created, never replaced. Nothing outside the disposable root is touched.
+/// Creates the application folder inside the (already checked) disposable root (R2-04). The same native boundary as the production
+/// writer is used: the root is opened as an anchor (the walk from the volume root, handle by handle, refuses a link, junction or other
+/// redirection in ANY ancestor), and the application folder is created RELATIVE TO THAT OPEN HANDLE, create-only and owner-only, then
+/// read back. There is no second lookup of the path text between the check and the creation. A folder that already exists (an earlier
+/// step of the same chain) is accepted only when it opens without following a link and is owner-only for this user; it is never replaced
+/// or deleted. Nothing outside the disposable root is touched.
 pub fn ensure_app_folder(anchor: &Path) {
     let parent = anchor.parent().expect("E2E_GUARD_APP_FOLDER_NO_PARENT");
-    assert!(is_plain_dir(parent), "E2E_GUARD_ROOT_NOT_A_PLAIN_DIRECTORY");
-    match std::fs::create_dir(anchor) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && is_plain_dir(anchor) => {}
+    assert_eq!(anchor.file_name().and_then(|n| n.to_str()), Some(APP_IDENTIFIER), "E2E_GUARD_APP_FOLDER_NAME");
+    let root = Dir::open_anchor(parent).unwrap_or_else(|_| panic!("E2E_GUARD_ROOT_NOT_A_PLAIN_DIRECTORY"));
+    match root.create_owner_only_child(APP_IDENTIFIER) {
+        Ok(_) => {}
+        Err(FsError::Exists) => {
+            let existing = root.child(APP_IDENTIFIER).unwrap_or_else(|_| panic!("E2E_GUARD_APP_FOLDER_UNAVAILABLE"));
+            assert!(existing.is_owner_only(), "E2E_GUARD_APP_FOLDER_NOT_OURS");
+        }
         Err(_) => panic!("E2E_GUARD_APP_FOLDER_UNAVAILABLE"),
     }
 }
@@ -108,6 +117,101 @@ mod tests {
             let r = std::panic::catch_unwind(disposable_anchor_or_panic);
             assert!(r.is_err(), "the guard must refuse when no disposable root is configured");
         }
+    }
+
+    fn fresh_root(label: &str) -> PathBuf {
+        // canonical: on macOS the temporary folder is below a symbolic link (`/var`), which the native anchor walk refuses by design
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let root = base.join(format!("atm-r204-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[cfg(unix)]
+    fn dir_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    fn dir_link(target: &Path, link: &Path) -> bool {
+        std::os::windows::fs::symlink_dir(target, link).is_ok()
+    }
+
+    /// R2-04: the application folder is created through the root's handle, create-only and owner-only; a second call accepts it.
+    #[test]
+    fn r2_04_the_app_folder_is_created_owner_only_and_a_second_call_accepts_it() {
+        let root = fresh_root("create");
+        let anchor = root.join(APP_IDENTIFIER);
+        ensure_app_folder(&anchor);
+        assert!(is_plain_dir(&anchor));
+        assert!(Dir::open_anchor(&root).unwrap().child(APP_IDENTIFIER).unwrap().is_owner_only());
+        ensure_app_folder(&anchor); // an earlier step of the same chain created it
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// R2-04: an existing application folder that is not owner-only is not adopted (no later step may use it).
+    #[cfg(unix)]
+    #[test]
+    fn r2_04_an_existing_folder_that_is_not_owner_only_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fresh_root("open");
+        let anchor = root.join(APP_IDENTIFIER);
+        std::fs::create_dir(&anchor).unwrap();
+        std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = std::panic::catch_unwind(|| ensure_app_folder(&anchor));
+        assert!(r.is_err(), "a folder that others can use is refused");
+        assert!(anchor.is_dir(), "and it is left alone");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// R2-04: a link at the application folder name is refused, and what it points to is not touched.
+    #[test]
+    fn r2_04_a_link_at_the_app_folder_name_is_refused_and_its_target_is_untouched() {
+        let root = fresh_root("namelink");
+        let outside = fresh_root("namelink-outside");
+        let anchor = root.join(APP_IDENTIFIER);
+        if !dir_link(&outside, &anchor) {
+            eprintln!("NOT_RUN: this account may not create directory links here");
+            std::fs::remove_dir_all(&root).unwrap();
+            std::fs::remove_dir_all(&outside).unwrap();
+            return;
+        }
+        let r = std::panic::catch_unwind(|| ensure_app_folder(&anchor));
+        assert!(r.is_err(), "a link at the name is refused");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "nothing was created through the link");
+        let _ = std::fs::remove_dir(&anchor).or_else(|_| std::fs::remove_file(&anchor));
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    /// R2-04: a root that is itself a link (a redirected ancestor of the application folder) is refused, and its target is not touched.
+    #[test]
+    fn r2_04_a_redirected_root_is_refused_and_its_target_is_untouched() {
+        let outside = fresh_root("rootlink-outside");
+        let holder = fresh_root("rootlink-holder");
+        let redirected = holder.join("atm-e2e-redirected");
+        if !dir_link(&outside, &redirected) {
+            eprintln!("NOT_RUN: this account may not create directory links here");
+            std::fs::remove_dir_all(&holder).unwrap();
+            std::fs::remove_dir_all(&outside).unwrap();
+            return;
+        }
+        let anchor = redirected.join(APP_IDENTIFIER);
+        let r = std::panic::catch_unwind(|| ensure_app_folder(&anchor));
+        assert!(r.is_err(), "a redirected root is refused");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "nothing was created through the redirection");
+        let _ = std::fs::remove_dir(&redirected).or_else(|_| std::fs::remove_file(&redirected));
+        std::fs::remove_dir_all(&holder).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    /// R2-04: the creation goes through the open root handle. The source of `ensure_app_folder` has no path-text `create_dir`.
+    #[test]
+    fn r2_04_the_creation_is_bound_to_the_root_handle() {
+        let src = include_str!("e2e_guard.rs");
+        let body = src.split("pub fn ensure_app_folder").nth(1).expect("the function").split("\n}\n").next().unwrap();
+        assert!(body.contains("Dir::open_anchor(") && body.contains("create_owner_only_child("));
+        assert!(!body.contains("create_dir("), "no absolute-path creation after a separate check");
     }
 
     #[test]

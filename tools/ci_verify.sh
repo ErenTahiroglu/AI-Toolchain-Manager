@@ -179,13 +179,23 @@ stage_e2e() {
   case "$root" in "$RUNNER_TEMP"/atm-e2e-[0-9]*) ;; *) fail "unexpected disposable root name" ;; esac
   [ ! -e "$root" ] || fail "the disposable root already exists"
   mkdir "$root"
+  # R2-04: the cleanup removes only the object that this stage created. Its identity (the inode / file index) is recorded now and compared
+  # before the removal; a different object at the name (replaced or redirected) is PRESERVED, reported, and fails the stage.
+  local root_id; root_id="$(ls -di "$root" | awk '{print $1}')"
+  [ -n "$root_id" ] || fail "cannot read the identity of the disposable root"
   if command -v cygpath >/dev/null 2>&1; then ATM_E2E_DISPOSABLE_ROOT="$(cygpath -w "$root")"; else ATM_E2E_DISPOSABLE_ROOT="$root"; fi
   export ATM_E2E_DISPOSABLE_ROOT
   local out="$LOG/e2e"; mkdir -p "$out"
   local rc=0
   e2e_chain "$out" || rc=$?
-  rm -rf "$root"
-  [ ! -e "$root" ] || fail "the disposable root was not removed"
+  local now_id; now_id="$(ls -di "$root" 2>/dev/null | awk '{print $1}')"
+  if [ -d "$root" ] && [ ! -L "$root" ] && [ "$now_id" = "$root_id" ]; then
+    rm -rf "$root"
+    [ ! -e "$root" ] || fail "the disposable root was not removed"
+  else
+    echo "E2E_ROOT_PRESERVED reason=identity-changed-or-missing"
+    fail "the disposable root is not the object this stage created; nothing was removed"
+  fi
   [ "$rc" -eq 0 ] || fail "the end-to-end chain failed (status $rc)"
   echo "E2E_CHAIN_OK target=$TARGET root=disposable removed=true"
 }
