@@ -38,6 +38,82 @@ class MsixProbeContract(unittest.TestCase):
         self.assertLess(step.index("$cleanupOk = $false"), step.index("New-SelfSignedCertificate"))
         self.assertLess(step.index("try {"), step.index("New-SelfSignedCertificate"))
 
+    # ---- R2-10: exact lifecycle ownership -------------------------------------------------------------------------------------------------
+    def _step(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        start = text.index("Phase 7 MSIX prototype")
+        return text[start:text.index("Existing Python contract checks")]
+
+    def test_r2_10_the_work_folder_is_fresh_and_a_pre_existing_one_is_refused_and_never_removed(self):
+        step = self._step()
+        self.assertIn("$env:GITHUB_RUN_ID", step)
+        self.assertIn("[guid]::NewGuid()", step.split("$work = ")[1].split("\n")[0], "the folder name is unique to this run")
+        self.assertIn("if (Test-Path $work)", step)
+        self.assertIn("$workCreated = $true", step)
+        self.assertLess(step.index("if (Test-Path $work)"), step.index("New-Item -ItemType Directory"))
+        self.assertIn("if ($workCreated)", step, "the cleanup removes the work folder only if this step created it")
+        removals = [l for l in step.splitlines() if "Remove-Item -Recurse -Force -ErrorAction Stop $work" in l]
+        self.assertEqual(len(removals), 1)
+        self.assertIn("if ($workCreated)", removals[0], "the one removal of the work folder is guarded by the creation flag")
+
+    def test_r2_10_a_pre_existing_package_is_refused_and_only_the_recorded_full_name_is_removed(self):
+        step = self._step()
+        self.assertIn("Get-AppxPackage -Name $identity", step)
+        before = step[:step.index("Add-AppxPackage -Path $msix")]
+        self.assertIn("a package with this name already exists", before)
+        self.assertIn("$preExisting", before)
+        self.assertIn("$fullName = ", step)
+        self.assertIn("PackageFullName", step)
+        self.assertIn("Remove-AppxPackage -Package $fullName", step)
+        cleanup = step[step.index("} finally {"):]
+        self.assertNotIn("$owned | Remove-AppxPackage", cleanup, "no removal by the broad name filter")
+        self.assertIn("package_present_by_full_name", cleanup)
+
+    def test_r2_10_the_post_kill_wait_is_bounded_and_the_lifecycle_states_are_distinct(self):
+        text = PROBE.read_text(encoding="utf-8")
+        self.assertNotIn("proc.kill()\n        out, err = proc.communicate()\n", text, "the post-kill communicate must have a timeout")
+        for needle in ("KILL_WAIT_SECONDS", "EXITED_NORMALLY", "TIMEOUT_KILLED_EXIT_CONFIRMED", "TIMEOUT_KILLED_EXIT_NOT_CONFIRMED", "exit_confirmed"):
+            self.assertIn(needle, text)
+        out = subprocess.run([sys.executable, "-I", str(PROBE), "--selftest"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stdout)
+
+    def test_r2_10_the_lifecycle_states_decide_the_result(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("probe", PROBE)
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        good = {"timed_out": False, "exit_code": 0, "all_json": True, "lines": 4, "stderr_bytes": 0, "protocol": probe.EXPECTED_PROTOCOL,
+                "tools": list(probe.EXPECTED_TOOLS), "network": "NONE_BY_DESIGN", "fileRead": probe.EXPECTED_FILE_READ, "fileWrite": "NONE_BY_DESIGN",
+                "snapshotStatus": "NOT_ASSESSED", "reason": "NO_SNAPSHOT", "lifecycle": "EXITED_NORMALLY"}
+        self.assertEqual(probe.evaluate(good), [])
+        for state in ("TIMEOUT_KILLED_EXIT_CONFIRMED", "TIMEOUT_KILLED_EXIT_NOT_CONFIRMED"):
+            self.assertIn("lifecycle_exited_normally", probe.evaluate({**good, "lifecycle": state, "timed_out": True}), state)
+        self.assertEqual(probe.lifecycle_state(timed_out=False, killed=False, exit_confirmed=True), "EXITED_NORMALLY")
+        self.assertEqual(probe.lifecycle_state(timed_out=True, killed=True, exit_confirmed=True), "TIMEOUT_KILLED_EXIT_CONFIRMED")
+        self.assertEqual(probe.lifecycle_state(timed_out=True, killed=True, exit_confirmed=False), "TIMEOUT_KILLED_EXIT_NOT_CONFIRMED")
+
+    def test_r2_10_a_real_hung_process_is_killed_and_the_wait_is_bounded(self):
+        import importlib.util
+        import time
+        spec = importlib.util.spec_from_file_location("probe_run", PROBE)
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        sleeper = [sys.executable, "-I", "-c", "import time; time.sleep(120)"]
+        started = time.monotonic()
+        out, err, rc, timed_out, killed, confirmed = probe.run_bounded(sleeper, b"", wait=1, kill_wait=10)
+        self.assertLess(time.monotonic() - started, 30, "the whole call is bounded")
+        self.assertTrue(timed_out and killed and confirmed)
+        self.assertEqual(probe.lifecycle_state(timed_out, killed, confirmed), "TIMEOUT_KILLED_EXIT_CONFIRMED")
+        self.assertIsNotNone(rc, "the process is gone")
+        out, err, rc, timed_out, killed, confirmed = probe.run_bounded([sys.executable, "-I", "-c", "print(1)"], b"", wait=30, kill_wait=1)
+        self.assertEqual((timed_out, killed, confirmed, rc), (False, False, True, 0))
+
+    def test_r2_10_no_snapshot_is_labelled_as_negative_behaviour_not_as_a_read(self):
+        text = PROBE.read_text(encoding="utf-8")
+        self.assertIn("NEGATIVE_BEHAVIOUR", text)
+        self.assertIn("does not prove a positive read", text)
+        self.assertEqual(text.count('EXPECTED_FILE_READ = "ONE_FIXED_EVIDENCE_FILE_READ_ONLY"'), 1, "R2-06: the default build reads one fixed file")
+
 
 if __name__ == "__main__":
     unittest.main()

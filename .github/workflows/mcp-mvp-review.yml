@@ -150,7 +150,13 @@ jobs:
           function Invoke-Native { param([string]$Exe, [string[]]$Arguments) & $Exe @Arguments; if ($LASTEXITCODE -ne 0) { throw "native step failed: $LASTEXITCODE" } }
           Invoke-Native python @('-I', '.github/msix-prototype/probe.py', '--selftest')
           # Everything this step owns is created below $work or is named here, BEFORE anything is created, so the cleanup covers the whole lifecycle.
-          $work = Join-Path $env:RUNNER_TEMP 'msix'
+          # R2-10: a fresh folder name for this run (run id plus a random part). A folder that already exists is REFUSED and is never removed:
+          # the cleanup removes the work folder only if this step created it.
+          $work = Join-Path $env:RUNNER_TEMP ("msix-$($env:GITHUB_RUN_ID)-" + [guid]::NewGuid().ToString('N'))
+          $workCreated = $false
+          $preExisting = $false
+          $fullName = $null
+          $addAttempted = $false
           $pkg = Join-Path $work 'pkg'
           $msix = Join-Path $work 'atm-mcp-proto.msix'
           $pfx = Join-Path $work 'proto.pfx'
@@ -168,7 +174,10 @@ jobs:
             if (-not $makeappx) { Write-Output 'MSIX_PROTOTYPE result=NOT_RUN reason=MAKEAPPX_NOT_ON_IMAGE'; throw 'makeappx missing' }
             $signtool = Join-Path $makeappx.DirectoryName 'signtool.exe'
             Invoke-Native cargo @('build', '--locked', '--release', '--target', $env:TARGET, '--manifest-path', 'atm-mcp/Cargo.toml')
-            New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+            if (Test-Path $work) { throw 'the work folder already exists; refusing to use or remove it' }
+            New-Item -ItemType Directory -Path $work | Out-Null
+            $workCreated = $true
+            New-Item -ItemType Directory -Path $pkg | Out-Null
             Copy-Item "atm-mcp/target/$env:TARGET/release/atm-mcp.exe" $pkg
             Copy-Item '.github/msix-prototype/AppxManifest.xml' $pkg
             Invoke-Native python @('-I', '.github/msix-prototype/probe.py', $pkg)
@@ -187,10 +196,17 @@ jobs:
             Export-Certificate -Cert $cert -FilePath $cer | Out-Null
             Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
             $imported = $true
+            # R2-10: refuse a package of this name that exists BEFORE this step installs anything. It is not ours: it is neither used nor removed.
+            if (Get-AppxPackage -Name $identity) { $preExisting = $true; throw 'a package with this name already exists; refusing to replace or remove it' }
+            $addAttempted = $true
             Add-AppxPackage -Path $msix
-            $installed = Get-AppxPackage -Name $identity
-            Write-Output "MSIX_PROTOTYPE installed=$([bool]$installed) publisher_exact=$($installed.Publisher -eq $subject)"
-            if (-not $installed -or $installed.Publisher -ne $subject) { throw 'installed package identity is not the expected one' }
+            $installed = @(Get-AppxPackage -Name $identity)
+            Write-Output "MSIX_PROTOTYPE installed_count=$($installed.Count)"
+            if ($installed.Count -ne 1) { throw 'expected exactly one installed package of this name' }
+            # the exact package full name is recorded now; the cleanup removes THIS package only
+            $fullName = $installed[0].PackageFullName
+            Write-Output "MSIX_PROTOTYPE package_full_name_recorded=$([bool]$fullName) publisher_exact=$($installed[0].Publisher -eq $subject)"
+            if ($installed[0].Publisher -ne $subject) { throw 'installed package identity is not the expected one' }
             python -I .github/msix-prototype/probe.py --probe
             $probe = $LASTEXITCODE
           } catch {
@@ -200,8 +216,13 @@ jobs:
             # Remove everything this step owns, even after a failure at any point above. Each removal is checked; a failure is NOT silent.
             $problems = New-Object System.Collections.Generic.List[string]
             try {
-              $owned = Get-AppxPackage -Name $identity | Where-Object { $_.Publisher -eq $subject }
-              if ($owned) { $owned | Remove-AppxPackage -ErrorAction Stop }
+              # R2-10: remove only the package whose exact full name this step recorded after its own install. A package that existed before is never removed.
+              if ($addAttempted -and -not $fullName) {
+                # the install may have succeeded although the record step did not run: the pre-check proved that none existed before, so a match now is ours
+                $late = @(Get-AppxPackage -Name $identity | Where-Object { $_.Publisher -eq $subject })
+                if ($late.Count -eq 1) { $fullName = $late[0].PackageFullName } elseif ($late.Count -gt 1) { $problems.Add('package_ambiguous_not_removed') }
+              }
+              if ($fullName) { Remove-AppxPackage -Package $fullName -ErrorAction Stop }
             } catch { $problems.Add('package_remove') }
             # the key is deleted through its own key object (the provider's -DeleteKey did not remove it on the hosted runner, run 50519588268)
             try { if ($cngKey) { $cngKey.Delete() } } catch { $problems.Add("key_delete_$($_.Exception.GetType().Name)") }
@@ -209,13 +230,14 @@ jobs:
               try { if (Test-Path "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)") { Remove-Item -Force -ErrorAction Stop "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)" } } catch { $problems.Add('trusted_people_remove') }
               try { if (Test-Path "Cert:\CurrentUser\My\$($cert.Thumbprint)") { Remove-Item -Force -ErrorAction Stop "Cert:\CurrentUser\My\$($cert.Thumbprint)" } } catch { $problems.Add("my_store_remove_$($_.Exception.GetType().Name)") }
             }
-            try { if (Test-Path $work) { Remove-Item -Recurse -Force -ErrorAction Stop $work } } catch { $problems.Add('work_folder_remove') }
+            try { if ($workCreated) { if (Test-Path $work) { Remove-Item -Recurse -Force -ErrorAction Stop $work } } } catch { $problems.Add('work_folder_remove') }
             # verify, do not assume
-            if (Get-AppxPackage -Name $identity) { $problems.Add('package_present') }
+            if ($fullName -and (Get-AppxPackage -PackageTypeFilter Main | Where-Object { $_.PackageFullName -eq $fullName })) { $problems.Add('package_present_by_full_name') }
+            if ($preExisting) { $problems.Add('pre_existing_package_left_untouched') }
             if ($cert -and (Test-Path "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)")) { $problems.Add('trusted_people_present') }
             if ($cert -and (Test-Path "Cert:\CurrentUser\My\$($cert.Thumbprint)")) { $problems.Add('my_store_present') }
             if ($keyFile -and (Test-Path $keyFile)) { $problems.Add('key_file_present') }
-            if ((Test-Path $pfx) -or (Test-Path $cer) -or (Test-Path $msix) -or (Test-Path $pkg) -or (Test-Path $work)) { $problems.Add('owned_file_present') }
+            if ($workCreated -and ((Test-Path $pfx) -or (Test-Path $cer) -or (Test-Path $msix) -or (Test-Path $pkg) -or (Test-Path $work))) { $problems.Add('owned_file_present') }
             if ($cert -and -not $keyFile) { $problems.Add('key_file_not_verifiable') }
             $cleanupOk = ($problems.Count -eq 0)
             Write-Output "MSIX_PROTOTYPE cleanup_complete=$cleanupOk"

@@ -26,6 +26,22 @@ EXPECTED_TOOLS = sorted([
 ])  # the DEFAULT build (no synthetic-e2e): atm_proposal_status_v1 is withheld (CR-05)
 EXPECTED_FILE_READ = "ONE_FIXED_EVIDENCE_FILE_READ_ONLY"  # R2-06: the DEFAULT build reads one fixed file (the checkpoint snapshot); two only with synthetic-e2e
 EXPECTED_SNAPSHOT = ("NOT_ASSESSED", "NO_SNAPSHOT")  # the intended result: the packaged server reads its location and finds no export
+# R2-10: how long to wait for the process to be gone after `kill`. A wait without a limit could hold the job (and the cleanup) forever.
+KILL_WAIT_SECONDS = 10
+PROBE_WAIT_SECONDS = 60
+# What a PASS of the NO_SNAPSHOT line means (R2-10): NEGATIVE_BEHAVIOUR. The packaged server started through its alias, answered over the
+# pipes, and found NO export file. That does not prove a positive read: no export file is placed in the package context, so reading one is NOT
+# shown by this probe. It does not prove a real host, a real user profile, Store identity or distribution either.
+SNAPSHOT_EVIDENCE_CLASS = "NEGATIVE_BEHAVIOUR"
+
+
+def lifecycle_state(timed_out, killed, exit_confirmed):
+    """One closed state for the process lifecycle: the three cases are not the same thing and are never merged."""
+    if not timed_out:
+        return "EXITED_NORMALLY"
+    if killed and exit_confirmed:
+        return "TIMEOUT_KILLED_EXIT_CONFIRMED"
+    return "TIMEOUT_KILLED_EXIT_NOT_CONFIRMED"
 
 
 def png(size):
@@ -45,6 +61,32 @@ def line(obj):
     return (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
 
 
+def run_bounded(argv, payload, wait=None, kill_wait=None):
+    """Runs one process with a bounded wait AND a bounded wait after the kill (R2-10). Returns
+    (stdout, stderr, returncode, initial_timeout, kill_attempted, exit_confirmed). Nothing here can block without a limit."""
+    wait = PROBE_WAIT_SECONDS if wait is None else wait
+    kill_wait = KILL_WAIT_SECONDS if kill_wait is None else kill_wait
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    killed = False
+    exit_confirmed = True
+    try:
+        out, err = proc.communicate(payload, timeout=wait)
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        killed = True
+        try:
+            proc.kill()
+        except OSError:
+            pass  # already gone, or not killable: the wait below decides what is confirmed
+        try:
+            out, err = proc.communicate(timeout=kill_wait)  # bounded: an unbounded wait here could hold the job (and its cleanup) forever
+        except subprocess.TimeoutExpired:
+            out, err = b"", b""
+            exit_confirmed = False
+    return out, err, proc.returncode, timed_out, killed, exit_confirmed
+
+
 def probe():
     alias = shutil.which(ALIAS)
     print(f"MSIX_PROTOTYPE alias_found={alias is not None}")
@@ -59,14 +101,9 @@ def probe():
         call(3, "atm_runtime_status_v2", {}),
         call(4, "atm_checkpoint_summary_v2", BINDING),
     ]
-    proc = subprocess.Popen([alias], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        out, err = proc.communicate(b"".join(line(m) for m in messages), timeout=60)
-        timed_out = False
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        out, err = proc.communicate()
-        timed_out = True
+    out, err, returncode, timed_out, killed, exit_confirmed = run_bounded([alias], b"".join(line(m) for m in messages))
+    state = lifecycle_state(timed_out, killed, exit_confirmed)
+    print(f"MSIX_PROTOTYPE lifecycle={state} initial_timeout={timed_out} kill_attempted={killed} exit_confirmed={exit_confirmed}")
     lines = [l for l in out.split(b"\n") if l.strip()]
     parsed = []
     all_json = True
@@ -75,11 +112,13 @@ def probe():
             parsed.append(json.loads(l))
         except ValueError:
             all_json = False
-    facts = facts_from(parsed, lines=len(lines), all_json=all_json, timed_out=timed_out, exit_code=proc.returncode, stderr_bytes=len(err))
-    print(f"MSIX_PROTOTYPE timed_out={timed_out} exit_code={proc.returncode} stdout_lines={len(lines)} all_json={all_json} "
+    facts = facts_from(parsed, lines=len(lines), all_json=all_json, timed_out=timed_out, exit_code=returncode, stderr_bytes=len(err))
+    facts["lifecycle"] = state
+    print(f"MSIX_PROTOTYPE timed_out={timed_out} exit_code={returncode} stdout_lines={len(lines)} all_json={all_json} "
           f"stderr_bytes={len(err)}")
     print(f"MSIX_PROTOTYPE protocol={facts['protocol']} tools={len(facts['tools'])} fileRead={facts['fileRead']} network={facts['network']}")
-    print(f"MSIX_PROTOTYPE checkpoint_v2 snapshotStatus={facts['snapshotStatus']} reason={facts['reason']}")
+    print(f"MSIX_PROTOTYPE checkpoint_v2 snapshotStatus={facts['snapshotStatus']} reason={facts['reason']} evidence_class={SNAPSHOT_EVIDENCE_CLASS}")
+    print("MSIX_PROTOTYPE note=NO_SNAPSHOT is a negative behaviour; it does not prove a positive read of an exported snapshot")
     failed = evaluate(facts)
     for name in failed:
         print(f"MSIX_PROTOTYPE check_failed={name}")
@@ -108,6 +147,7 @@ def evaluate(f):
     """Returns the names of the failed checks (empty = PASS). Pure: no process, no file. Every check is an EXACT value."""
     checks = {
         "no_timeout": f["timed_out"] is False,
+        "lifecycle_exited_normally": f.get("lifecycle") == "EXITED_NORMALLY",
         "exit_code_0_after_input_closed": f["exit_code"] == 0,
         "stdout_only_json": f["all_json"] is True,
         "four_responses": f["lines"] == 4,
@@ -125,10 +165,14 @@ def evaluate(f):
 def selftest():
     good = {"timed_out": False, "exit_code": 0, "all_json": True, "lines": 4, "stderr_bytes": 0, "protocol": EXPECTED_PROTOCOL,
             "tools": list(EXPECTED_TOOLS), "network": "NONE_BY_DESIGN", "fileRead": EXPECTED_FILE_READ, "fileWrite": "NONE_BY_DESIGN",
-            "snapshotStatus": "NOT_ASSESSED", "reason": "NO_SNAPSHOT"}
+            "snapshotStatus": "NOT_ASSESSED", "reason": "NO_SNAPSHOT", "lifecycle": "EXITED_NORMALLY"}
     ok = evaluate(good) == []
+    ok = ok and lifecycle_state(False, False, True) == "EXITED_NORMALLY"
+    ok = ok and lifecycle_state(True, True, True) == "TIMEOUT_KILLED_EXIT_CONFIRMED"
+    ok = ok and lifecycle_state(True, True, False) == "TIMEOUT_KILLED_EXIT_NOT_CONFIRMED"
     for key, bad in (("stderr_bytes", 1), ("protocol", "2025-11-25"), ("tools", EXPECTED_TOOLS[:-1]), ("fileRead", None),
-                     ("snapshotStatus", "DESKTOP_REPORTED"), ("reason", "SNAPSHOT_LOCATION_UNAVAILABLE"), ("exit_code", 1), ("lines", 3)):
+                     ("snapshotStatus", "DESKTOP_REPORTED"), ("reason", "SNAPSHOT_LOCATION_UNAVAILABLE"), ("exit_code", 1), ("lines", 3),
+                     ("lifecycle", "TIMEOUT_KILLED_EXIT_CONFIRMED"), ("lifecycle", "TIMEOUT_KILLED_EXIT_NOT_CONFIRMED"), ("lifecycle", None)):
         ok = ok and evaluate({**good, key: bad}) != []
     print(f"MSIX_PROTOTYPE selftest={'PASS' if ok else 'FAIL'}")
     return ok
