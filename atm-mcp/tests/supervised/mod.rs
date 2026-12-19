@@ -45,11 +45,56 @@ pub struct Proc {
     peak_sample: u64,
 }
 
+/// What the supervisor OBSERVED about the end of the child. A kill request is not proof that the child ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Termination {
+    /// The child ended by itself; its exit code is in `Outcome::code`.
+    Exited,
+    /// The outer limit passed, the supervisor killed the child, and the supervisor then SAW it gone.
+    KilledConfirmed,
+    /// The kill was requested but the child was not seen gone within the confirmation bound. Never reported as terminated.
+    KillUnconfirmed,
+}
+
+impl Termination {
+    pub fn from_observation(killed: bool, seen_gone: bool) -> Termination {
+        match (killed, seen_gone) {
+            (false, _) => Termination::Exited,
+            (true, true) => Termination::KilledConfirmed,
+            (true, false) => Termination::KillUnconfirmed,
+        }
+    }
+
+    /// True only when the end of the child was actually observed.
+    pub fn ended(self) -> bool {
+        !matches!(self, Termination::KillUnconfirmed)
+    }
+}
+
+/// Polls `exited` every `step` until it returns true or `limit` passes. Bounded: it never waits past `limit`. Returns whether the child
+/// was seen gone.
+pub fn confirm_exit(mut exited: impl FnMut() -> bool, limit: Duration, step: Duration) -> bool {
+    let end = Instant::now() + limit;
+    loop {
+        if exited() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(step);
+    }
+}
+
+/// How long the supervisor waits to SEE a killed child gone.
+const KILL_CONFIRM_LIMIT: Duration = Duration::from_secs(10);
+
 pub struct Outcome {
     pub code: Option<i32>,
     pub success: bool,
     /// True when the OUTER limit had to kill the child (a failed bound, never a pass).
     pub killed: bool,
+    pub termination: Termination,
     pub elapsed: Duration,
     pub peak_bytes: Option<u64>,
     pub stderr: String,
@@ -211,6 +256,7 @@ impl Proc {
     pub fn finish(mut self, limit: Duration) -> (Outcome, Vec<Value>, Vec<(Instant, String)>) {
         let end = Instant::now() + limit;
         let mut killed = false;
+        let mut seen_gone = true;
         let mut last_sample = Instant::now() - Duration::from_secs(1);
         let status = loop {
             if last_sample.elapsed() >= Duration::from_millis(100) {
@@ -225,7 +271,11 @@ impl Proc {
             if Instant::now() >= end {
                 killed = true;
                 let _ = self.child.kill();
-                break self.child.wait().ok();
+                // Bounded: a kill request is not proof. The child counts as ended only when it is SEEN gone.
+                let child = &mut self.child;
+                let gone = confirm_exit(|| matches!(child.try_wait(), Ok(Some(_))), KILL_CONFIRM_LIMIT, Duration::from_millis(20));
+                seen_gone = gone;
+                break if gone { self.child.try_wait().ok().flatten() } else { None };
             }
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -248,6 +298,7 @@ impl Proc {
             code: status.and_then(|s| s.code()),
             success: status.map(|s| s.success()).unwrap_or(false),
             killed,
+            termination: Termination::from_observation(killed, seen_gone),
             elapsed,
             peak_bytes: if self.peak_sample > 0 { Some(self.peak_sample) } else { None },
             stderr,
@@ -261,7 +312,9 @@ impl Proc {
 impl Drop for Proc {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Bounded: never block the test run on a child that does not go away.
+        let child = &mut self.child;
+        let _ = confirm_exit(|| matches!(child.try_wait(), Ok(Some(_))), Duration::from_secs(5), Duration::from_millis(20));
     }
 }
 

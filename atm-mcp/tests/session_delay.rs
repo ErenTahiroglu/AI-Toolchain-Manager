@@ -144,3 +144,38 @@ fn a_worker_that_passes_its_deadline_ends_the_process() {
     assert!(out.elapsed < Duration::from_secs(6), "elapsed {:?}", out.elapsed);
     assert_eq!(out.stderr.trim(), "atm-mcp: session bound passed");
 }
+
+/// Combined pressure (CR-01): two stuck native reads, a table that is full and has parked requests, cancellations of both kinds, and EOF
+/// while all of that is still pending. The watchdog ends the process in bounded time; no cancelled id is ever answered; no id is answered
+/// twice; the child ends by itself (never by the outer supervisor); stderr is the one fixed line.
+#[test]
+fn cancellation_stuck_native_reads_a_full_table_and_eof_together_end_in_bounded_time() {
+    let mut p = Proc::spawn(
+        &[("ATM_TEST_HANDLER_DELAY_MS", "700"), ("ATM_TEST_NATIVE_DELAY_MS", "60000"), ("ATM_TEST_WORKER_DEADLINE_MS", "2500")],
+        Consumer::Normal,
+    );
+    let mut lines: Vec<String> = vec![native(1), native(2)];
+    for id in 3..=14 {
+        lines.push(get(id)); // 6 more fill the table (8 slots), 6 park
+    }
+    for id in [1, 3, 4, 13] {
+        lines.push(notification("notifications/cancelled", id)); // a native read, two active, one parked
+    }
+    p.send(&lines.join("\n"));
+    p.close_stdin(); // EOF while the table is full and the reads are stuck
+    let (out, parsed, _) = p.finish(OUTER);
+    report("combined pressure", &out, "");
+    assert_eq!(out.termination, supervised::Termination::Exited, "the child must end by itself");
+    assert!(!out.killed);
+    assert_eq!(out.code, Some(3), "the worker watchdog ends it: {:?} {}", out.code, out.stderr);
+    assert!(out.elapsed < Duration::from_secs(8), "elapsed {:?}", out.elapsed);
+    assert_eq!(out.stderr.trim(), "atm-mcp: session bound passed");
+    let ids: Vec<i64> = parsed.iter().filter_map(|v| v["id"].as_i64()).collect();
+    for cancelled in [1, 3, 4, 13] {
+        assert!(!ids.contains(&cancelled), "cancelled id {cancelled} was answered: {ids:?}");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for id in &ids {
+        assert!(seen.insert(*id), "id {id} answered twice: {ids:?}");
+    }
+}

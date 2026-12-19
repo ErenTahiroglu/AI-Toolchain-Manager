@@ -39,13 +39,15 @@ fn the_withheld_tool_is_answered_like_any_unknown_tool() {
     assert!(f.success && p.listing().is_empty());
 }
 
-/// CONTRACT (excluded by construction, not by a runtime check): the default binary contains neither the tool name nor the file name
-/// of the second evidence file nor any test-hook name.
+/// CONTRACT (excluded by construction, not by a runtime check): the binary contains neither the withheld tool name nor the file name of
+/// the second evidence file; it contains the test-hook names only when `supervised-tests` is on.
 #[test]
 fn the_default_binary_contains_no_trace_of_the_withheld_surface() {
     let bytes = std::fs::read(exe()).expect("read the built binary");
     let has = |needle: &str| bytes.windows(needle.len()).any(|w| w == needle.as_bytes());
-    for needle in [WITHHELD_TOOL, WITHHELD_FILE, "proposal_status.v1", "atm.mcp.proposal-status", "ATM_TEST_"] {
-        assert!(!has(needle), "the default binary contains {needle:?}");
+    for needle in [WITHHELD_TOOL, WITHHELD_FILE, "proposal_status.v1", "atm.mcp.proposal-status"] {
+        assert!(!has(needle), "the binary contains {needle:?}");
     }
+    // The delay hooks exist only with the non-default feature `supervised-tests`; without it the bytes must not name them.
+    assert_eq!(has("ATM_TEST_"), cfg!(feature = "supervised-tests"), "ATM_TEST_ hook names must appear exactly when their feature is on");
 }

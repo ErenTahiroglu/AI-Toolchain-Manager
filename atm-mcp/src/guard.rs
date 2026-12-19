@@ -1152,4 +1152,31 @@ mod tests {
         t.send(answer(1)).await.unwrap();
         assert_eq!(replies(&out).len(), 1, "the initialize answer is written despite the cancel");
     }
+
+    /// CONTRACT (bounded accounting): with one slot and 13 more requests behind it, at most `PARK_MAX` wait in memory at any time, stdin is
+    /// not consumed beyond that, and every request is delivered exactly once and in arrival order as slots free up.
+    #[tokio::test]
+    async fn parked_requests_stay_bounded_and_nothing_is_lost_or_reordered() {
+        let (w, _out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(1 << 16);
+        let (mut t, sup) = transport(rd, w, short(1));
+        for id in 1..=14 {
+            peer.write_all(&ping(id)).await.unwrap();
+        }
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        // Everything else is read until the parking lot is full, then reading stops.
+        nothing_arrives(&mut t).await;
+        assert_eq!(t.parked.len(), PARK_MAX, "parked requests are capped");
+        assert!(sup.is_active(&RequestId::Number(1)));
+        let mut delivered = vec![1];
+        for next in 2..=14 {
+            let done = *delivered.last().unwrap();
+            t.send(answer(done)).await.unwrap(); // retire the one active request
+            let got = tokio::time::timeout(Duration::from_secs(2), t.receive()).await.expect("a parked request is admitted").unwrap();
+            assert_eq!(request_id(got), RequestId::Number(next), "arrival order");
+            assert!(t.parked.len() <= PARK_MAX, "parked {} > cap", t.parked.len());
+            delivered.push(next);
+        }
+        assert_eq!(delivered, (1..=14).collect::<Vec<i64>>());
+    }
 }
