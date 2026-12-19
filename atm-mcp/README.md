@@ -3,12 +3,12 @@
 **Status (RT-12 correction, 2026-12-09): PROTOTYPE, CI-verified on the review branch only.** The package is built and its full test
 suite runs on GitHub-hosted Windows x64 and macOS arm64 runners (`.github/workflows/mcp-mvp-review.yml`). It is still never built on the
 author's machine (Smart App Control blocks Rust build scripts, os error 4551), it is not independently accepted, no real MCP host was
-used with it, and it is not a release: the binary is unsigned and no artifact is published. Version `0.2.0` (the status tool v1 → v2 break,
-`docs/mcp60/MCP_STATUS_V1_TO_V2_MIGRATION.md`). This is a standalone package: not a workspace member, no `src-tauri` dependency, no GUI.
+used with it, and it is not a release: the binary is unsigned and no artifact is published. Version `0.3.0` (CR-05: the default build offers six tools; `atm_proposal_status_v1` is withheld,
+`docs/mcp60/MCP_PROPOSAL_STATUS_WITHHELD.md`; earlier: the status tool v1 → v2 break, `docs/mcp60/MCP_STATUS_V1_TO_V2_MIGRATION.md`). This is a standalone package: not a workspace member, no `src-tauri` dependency, no GUI.
 
 What needs the desktop GUI: the catalog tools, the runtime status and the proposal tool work without it. `atm_checkpoint_summary_v2` needs
-a person to run the CI assessment in the desktop app and press its export button. `atm_proposal_status_v1` needs a desktop confirmation
-of a preview opened with the selector (in this build only in test builds; section "What it does"). Local install state is never observed
+a person to run the CI assessment in the desktop app and press its export button. `atm_proposal_status_v1` is NOT part of the default build (CR-05): it exists only in the CI-only
+feature `synthetic-e2e`, which is a compile error in release builds. Local install state is never observed
 by MCP (`NOT_OBSERVED`); the 24 catalog records are embedded source declarations.
 
 It is an interface proof only. It does **not** provide real ATM install state, a database, or a real ECE verification, and it does not close #60.
@@ -19,8 +19,8 @@ fixed local file: the checkpoint snapshot that the ATM desktop app writes when a
 lists, renames or deletes. RT-02: it reads no environment variable (the location comes from the process token on Windows and the user
 database on macOS), and it opens every folder and the file relative to the handle of the checked parent, so a replaced folder cannot
 redirect it. The snapshot is an UNATTESTED same-user file: any program of the same
-user can write it. RT-07 adds ONE more fixed file in the same folder, read by the same reader: the desktop's latest proposal status
-record (`atm_proposal_status_v1`). So the server reads exactly two fixed files, both read only.
+user can write it. In the CI-only feature `synthetic-e2e` (never default, a compile error in release builds) RT-07 adds ONE more fixed file in the same
+folder: the desktop's latest proposal status record (`atm_proposal_status_v1`). A default build reads exactly ONE fixed file, read only.
 
 ## What it does
 A locally spawned stdio child. One JSON-RPC message per stdout line. It embeds the public catalog (`data/catalog-*.json`, 24 entries) with
@@ -34,7 +34,7 @@ A locally spawned stdio child. One JSON-RPC message per stdout line. It embeds t
 | `atm_checkpoint_summary_v1` | Unchanged: validates commit/run/attempt; always `NOT_ASSESSED` + `LIVE_VERIFICATION_NOT_AVAILABLE_IN_MCP_V1`. |
 | `atm_checkpoint_summary_v2` | Reads the one desktop-exported snapshot and validates it with the C0 rules (`src/snapshot.rs`): `DESKTOP_REPORTED` with the ECE report copied unchanged, or `NOT_ASSESSED` with one closed reason. No ECE call, no network. |
 | `atm_install_proposal_v1` | MVP C (#61) safe part: `id` + `operation` (`install`/`remove`). A typed, digest-bound proposal; always `BLOCKED` with closed blockers, `canExecuteFromMcp: false`, no recipe/artifact/path/command. It cannot approve or execute anything. |
-| `atm_proposal_status_v1` | RT-07: `proposalDigest` (64 lower-case hex). Reads the desktop's LATEST proposal status record (second fixed file in the same owner-only folder, same reader) and reports it as `DESKTOP_REPORTED` (closed fields: selector, plan reference, operation id, outcome, closed code, rollback status, receipt digest) or `NOT_ASSESSED` with one closed reason. Same-user forgeable; not evidence and not an authorization. In this build the desktop writes the record in test builds only. See `docs/mcp60/RT07_PROPOSAL_STATUS_DESIGN.md`. |
+| `atm_proposal_status_v1` (feature `synthetic-e2e` ONLY; absent from the default build, CR-05) | RT-07: `proposalDigest` (64 lower-case hex). Reads the desktop's LATEST proposal status record (second fixed file in the same owner-only folder, same reader) and reports it as `DESKTOP_REPORTED` (closed fields: selector, plan reference, operation id, outcome, closed code, rollback status, receipt digest) or `NOT_ASSESSED` with one closed reason. Same-user forgeable; not evidence and not an authorization. In this build the desktop writes the record in test builds only. See `docs/mcp60/RT07_PROPOSAL_STATUS_DESIGN.md`. |
 
 Every result has three separate layers: `sourceDeclaration: PRESENT`, `machineObservation: NOT_OBSERVED` (v2 checkpoint: `DESKTOP_REPORTED_UNATTESTED`
 when it reports), `humanDecision: NOT_RECORDED`. No top-level value means accepted, installed, verified, reviewed or authorized; a v2 report may
@@ -130,7 +130,7 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
   | `atm_checkpoint_summary_v1` | 2048 | 22828 |
   | `atm_checkpoint_summary_v2` | 4096 | 28972 |
   | `atm_install_proposal_v1` | 2048 | 22828 |
-  | `atm_proposal_status_v1` | 2048 | 22828 |
+  | `atm_proposal_status_v1` (feature `synthetic-e2e` only) | 2048 | 22828 |
   | `tools/list` | 32768 (result) | 49452 |
   | protocol error | - | 16684 |
 
@@ -156,7 +156,7 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
     the table is full (up to 8 requests wait), so cancels and EOF stay visible.
   - **Writer.** One writer thread owns stdout. `send` completes when the line is written and flushed. A failed, partial or late (5 s) write
     ends the session and nothing is written after it. The 5 s counts from the START of that write, not from queueing, so a host that reads slowly but steadily keeps its session. Queued bytes are capped at 8 x 65,836 + 16 KiB. `close` waits for the queue, at most 2 s.
-  - **Native reads.** `atm_checkpoint_summary_v2` and `atm_proposal_status_v1` read a file on the blocking pool (2 permits; the pool has 3 threads,
+  - **Native reads.** `atm_checkpoint_summary_v2` (and, only with `synthetic-e2e`, `atm_proposal_status_v1`) read a file on the blocking pool (2 permits; the pool has 3 threads,
     one is the stdin read). Arguments are checked inline first. With no free permit, or after 10 s, the request is answered `ATM_INTERNAL`;
     catalog tools keep answering meanwhile. A blocked OS call is NOT cancelled; the worker keeps its permit until the call returns.
   - **Watchdog.** A plain OS thread (not the runtime) ends the process with exit code 3 and the fixed stderr line `atm-mcp: session bound passed`

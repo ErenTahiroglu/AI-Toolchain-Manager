@@ -20,6 +20,7 @@ fn t19_environment_secret_and_working_paths_never_appear_in_output() {
         ("atm_catalog_get_v1", json!({"id": "nope"})),
         ("atm_checkpoint_summary_v1", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 3, "runAttempt": 1})),
         ("atm_checkpoint_summary_v2", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 3, "runAttempt": 1})),
+        #[cfg(feature = "synthetic-e2e")]
         ("atm_proposal_status_v1", json!({"proposalDigest": "a".repeat(64)})),
     ];
     calls.push(("atm_catalog_search_v1", json!({"query": "../../secret"})));
@@ -183,6 +184,7 @@ fn t22_server_writes_nothing_under_home_appdata_data_dir_temp_or_cwd() {
         ("atm_catalog_get_v1", json!({"id": "graphify"})),
         ("atm_checkpoint_summary_v1", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 9, "runAttempt": 2})),
         ("atm_checkpoint_summary_v2", json!({"commitSha": "0123456789abcdef0123456789abcdef01234567", "runId": 9, "runAttempt": 2})),
+        #[cfg(feature = "synthetic-e2e")]
         ("atm_proposal_status_v1", json!({"proposalDigest": "b".repeat(64)})),
     ]
     .into_iter()
@@ -266,6 +268,7 @@ fn v2_on_the_built_process_gives_a_closed_not_assessed_answer_for_an_unexported_
     }
 }
 
+#[cfg(feature = "synthetic-e2e")]
 #[test]
 fn rt07_status_on_the_built_process_gives_a_closed_answer_and_leaks_no_path() {
     let p = Probe::new();
@@ -313,6 +316,7 @@ fn p2_01_complete_wire_output_is_measured_and_within_the_documented_bound() {
             (tools::T_CHECKPOINT, json!({"commitSha": sha, "runId": 1, "runAttempt": 1}), tools::CAP_CHECKPOINT),
             (tools::T_CHECKPOINT_V2, json!({"commitSha": sha, "runId": 1, "runAttempt": 1}), tools::CAP_CHECKPOINT_V2),
             // RT-07: the real reader on the real per-user folder (no record there in a test: NOT_ASSESSED with one reason)
+            #[cfg(feature = "synthetic-e2e")]
             (tools::T_PROPOSAL_STATUS, json!({"proposalDigest": "a".repeat(64)}), tools::CAP_PROPOSAL_STATUS),
         ];
         for q in ["a", "e", "i", "o", "t"] {

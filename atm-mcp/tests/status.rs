@@ -1,6 +1,7 @@
 //! RT-07: `atm_proposal_status_v1` and the status record validator. Pinned record bytes (`fixtures/proposal-status/`) are the exact
 //! bytes the desktop builder produces (`src-tauri` test `rt07_status_bytes_equal_the_pinned_fixtures`). Success, failure, mismatch,
 //! missing and corrupt records; every reader failure; the clock.
+#![cfg(feature = "synthetic-e2e")]
 
 use atm_mcp::snapshot_reader::{ReadFailure, READ_FAILURES};
 use atm_mcp::status::{evaluate_status, Reason, MAX_AGE_SECONDS, REASONS};

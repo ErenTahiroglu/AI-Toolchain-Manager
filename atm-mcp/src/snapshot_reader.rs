@@ -36,12 +36,14 @@ pub const APP_FOLDER: &str = "com.erentahiroglu.aitoolchainmanager";
 pub const SNAPSHOT_DIR: &str = "mcp-evidence";
 pub const SNAPSHOT_FILE: &str = "ece-checkpoint.v1.json";
 /// RT-07: the second fixed file in the same folder (the desktop's latest MCP proposal status record).
+#[cfg(feature = "synthetic-e2e")]
 pub const STATUS_FILE: &str = "proposal-status.v1.json";
 
 /// RT-07: the closed set of files this reader may open. There is no name input: a caller can only choose one of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceFile {
     CheckpointSnapshot,
+    #[cfg(feature = "synthetic-e2e")]
     ProposalStatus,
 }
 
@@ -49,6 +51,7 @@ impl EvidenceFile {
     pub fn name(self) -> &'static str {
         match self {
             EvidenceFile::CheckpointSnapshot => SNAPSHOT_FILE,
+            #[cfg(feature = "synthetic-e2e")]
             EvidenceFile::ProposalStatus => STATUS_FILE,
         }
     }
@@ -116,6 +119,7 @@ pub fn read_snapshot() -> Result<Vec<u8>, ReadFailure> {
 }
 
 /// RT-07: the production read of the proposal status record (keeps the file selector inside this, the only file-API module).
+#[cfg(feature = "synthetic-e2e")]
 pub fn read_proposal_status() -> Result<Vec<u8>, ReadFailure> {
     read_evidence(EvidenceFile::ProposalStatus)
 }

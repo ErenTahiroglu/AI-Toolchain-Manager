@@ -30,6 +30,7 @@ pub const CAP_CHECKPOINT: usize = 2 * 1024;
 pub const CAP_CHECKPOINT_V2: usize = 4 * 1024;
 pub const CAP_PROPOSAL: usize = 2 * 1024;
 /// RT-07: the status answer copies at most the closed fields of one 4 KiB record (a test checks the largest shape).
+#[cfg(feature = "synthetic-e2e")]
 pub const CAP_PROPOSAL_STATUS: usize = 2 * 1024;
 
 // ---- RT-05: derived whole-line bounds --------------------------------------------------------------------------------------------------
@@ -68,10 +69,17 @@ pub const T_CHECKPOINT: &str = "atm_checkpoint_summary_v1";
 pub const T_CHECKPOINT_V2: &str = "atm_checkpoint_summary_v2";
 pub const T_PROPOSAL: &str = "atm_install_proposal_v1";
 /// RT-07: the desktop's latest status record for one proposal selector.
+/// CR-05: withheld from the default build. The record cannot yet be tied to one exact operation, so the tool exists only in the CI-only
+/// feature `synthetic-e2e` (which is a compile error in release builds).
+#[cfg(feature = "synthetic-e2e")]
 pub const T_PROPOSAL_STATUS: &str = "atm_proposal_status_v1";
+#[cfg(not(feature = "synthetic-e2e"))]
+pub const TOOL_NAMES: [&str; 6] = [T_SEARCH, T_GET, T_STATUS, T_CHECKPOINT, T_CHECKPOINT_V2, T_PROPOSAL];
+#[cfg(feature = "synthetic-e2e")]
 pub const TOOL_NAMES: [&str; 7] = [T_SEARCH, T_GET, T_STATUS, T_CHECKPOINT, T_CHECKPOINT_V2, T_PROPOSAL, T_PROPOSAL_STATUS];
 
 /// RT-07: fixed limitations of every `atm_proposal_status_v1` answer.
+#[cfg(feature = "synthetic-e2e")]
 pub const STATUS_LIMITATIONS: [&str; 6] = [
     "SAME_USER_FORGERY_POSSIBLE",
     "VISIBLE_TO_ANY_LOCAL_MCP_CLIENT",
@@ -80,6 +88,7 @@ pub const STATUS_LIMITATIONS: [&str; 6] = [
     "LATEST_RECORD_ONLY",
     "SYNTHETIC_OPERATIONS_ONLY_IN_THIS_BUILD",
 ];
+#[cfg(feature = "synthetic-e2e")]
 pub const STATUS_HUMAN_PATH: &str = "ATM_DESKTOP_PREVIEW_WITH_PROPOSAL_THEN_CONFIRM";
 
 /// MVP C (#61) proposal: every blocker code the proposal can carry (closed). In this build at least the first two always apply.
@@ -539,6 +548,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 "operation": {"type": "string", "enum": ["install", "remove"]}}})),
             one_of(proposal_success_schema()),
         ),
+        #[cfg(feature = "synthetic-e2e")]
         (
             T_PROPOSAL_STATUS,
             "Report the latest result that the ATM desktop app recorded for one install proposal (proposalDigest from atm_install_proposal_v1) after a person confirmed it there. Read-only and offline: it reads one fixed local file. The result is an UNATTESTED desktop report (same-user writable), never cryptographic evidence or a human authorization; otherwise NOT_ASSESSED with a closed reason.",
@@ -550,6 +560,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
 }
 
 /// RT-07 output schema, written from `proposal_status` below.
+#[cfg(feature = "synthetic-e2e")]
 fn proposal_status_success_schema() -> Value {
     let hex = json!({"type": "string", "pattern": PAT_SHA256});
     let label = json!({"type": "string", "pattern": PAT_LABEL});
@@ -588,6 +599,7 @@ fn proposal_status_success_schema() -> Value {
 }
 
 /// RT-07: every `reason` of `atm_proposal_status_v1`: the reader's causes for this file, the clock, and the record checks.
+#[cfg(feature = "synthetic-e2e")]
 pub const STATUS_REASONS: [&str; 21] = [
     "STATUS_LOCATION_UNAVAILABLE",
     "STATUS_PATH_REFUSED",
@@ -899,6 +911,7 @@ fn synthetic_e2e_entry(_id: &str) -> Option<ProposedEntry<'static>> {
 
 /// RT-07. `read` is called only after the argument is valid and the clock is known. A `DESKTOP_REPORTED` answer copies the closed
 /// fields of the validated record; every other path is `NOT_ASSESSED` with exactly one closed reason.
+#[cfg(feature = "synthetic-e2e")]
 pub fn proposal_status(
     args: &Map<String, Value>,
     read: impl FnOnce() -> Result<Vec<u8>, ReadFailure>,
@@ -939,6 +952,7 @@ pub fn dispatch(name: &str, args: &Map<String, Value>) -> Option<Result<(Value, 
         T_CHECKPOINT => (checkpoint(args), CAP_CHECKPOINT),
         T_PROPOSAL => (proposal(args), CAP_PROPOSAL),
         T_CHECKPOINT_V2 => (checkpoint_v2(args, snapshot_reader::read_snapshot, snapshot_reader::now_unix()), CAP_CHECKPOINT_V2),
+        #[cfg(feature = "synthetic-e2e")]
         T_PROPOSAL_STATUS => {
             (proposal_status(args, snapshot_reader::read_proposal_status, snapshot_reader::now_unix()), CAP_PROPOSAL_STATUS)
         }
@@ -966,6 +980,7 @@ pub enum Plan {
 pub fn plan(name: &str, args: &Map<String, Value>) -> Option<Plan> {
     let probe = match name {
         T_CHECKPOINT_V2 => checkpoint_v2(args, || Err(ReadFailure::Missing), None),
+        #[cfg(feature = "synthetic-e2e")]
         T_PROPOSAL_STATUS => proposal_status(args, || Err(ReadFailure::Missing), None),
         _ => return dispatch(name, args).map(Plan::Ready),
     };

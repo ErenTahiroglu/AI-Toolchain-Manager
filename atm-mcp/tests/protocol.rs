@@ -46,6 +46,7 @@ fn t02_modern_list_and_call_without_discover() {
             "atm_checkpoint_summary_v1",
             "atm_checkpoint_summary_v2",
             "atm_install_proposal_v1",
+            #[cfg(feature = "synthetic-e2e")]
             "atm_proposal_status_v1"
         ]
     );
@@ -75,7 +76,10 @@ fn legacy_flow(version: &str) {
     assert_eq!(init.pointer("/result/serverInfo/name").and_then(Value::as_str), Some("atm-mcp"));
     s.send(INITIALIZED);
     let list = s.call(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).to_string(), 2);
-    assert_eq!(list.pointer("/result/tools").and_then(Value::as_array).map(Vec::len), Some(7));
+    assert_eq!(
+        list.pointer("/result/tools").and_then(Value::as_array).map(Vec::len),
+        Some(if cfg!(feature = "synthetic-e2e") { 7 } else { 6 })
+    );
     assert!(list.pointer("/result/resultType").is_none(), "legacy peers must not receive resultType (SDK strips it)");
     let call = s.call(legacy_call(3, "atm_runtime_status_v2", json!({})), 3);
     assert_eq!(structured(&call)["schema"], "atm.mcp.runtime_status.v2");

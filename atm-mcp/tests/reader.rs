@@ -382,6 +382,7 @@ fn rt02_a_drive_root_that_is_not_a_fixed_local_drive_is_unavailable() {
 }
 
 /// RT-07 (review MINOR 5): the second fixed file goes through the SAME confined reader. Each file is read only under its own name.
+#[cfg(feature = "synthetic-e2e")]
 #[test]
 fn rt07_the_status_file_is_read_by_the_same_reader_and_only_under_its_own_name() {
     use atm_mcp::snapshot_reader::{read_file_under, EvidenceFile, STATUS_FILE};

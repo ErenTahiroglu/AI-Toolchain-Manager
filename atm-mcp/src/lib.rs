@@ -10,6 +10,7 @@ pub mod guard;
 pub mod server;
 pub mod snapshot;
 pub mod snapshot_reader;
+#[cfg(feature = "synthetic-e2e")]
 pub mod status;
 pub mod supervisor;
 #[cfg(feature = "supervised-tests")]

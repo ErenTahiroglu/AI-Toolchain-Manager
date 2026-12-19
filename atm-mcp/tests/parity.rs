@@ -196,6 +196,7 @@ fn c2_reader_location_matches_the_desktop_writer() {
     }
 }
 
+#[cfg(feature = "synthetic-e2e")]
 /// The quoted strings of a multi-line `const NAME: [..] = [ ... ];` block.
 fn const_block(src: &str, name: &str) -> Vec<String> {
     let start = src.find(&format!("pub const {name}:")).unwrap_or_else(|| panic!("const {name} not found"));
@@ -204,6 +205,7 @@ fn const_block(src: &str, name: &str) -> Vec<String> {
     quoted(block)
 }
 
+#[cfg(feature = "synthetic-e2e")]
 #[test]
 fn rt07_the_status_record_contract_matches_the_desktop_writer() {
     use atm_mcp::{snapshot_reader as r, status as s};

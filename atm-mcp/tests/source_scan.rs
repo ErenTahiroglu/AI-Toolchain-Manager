@@ -308,9 +308,14 @@ fn rt07_the_synthetic_e2e_feature_is_pinned() {
         // CR-01: the `supervised-tests` switches are pinned by `test_hooks_are_feature_gated_and_confined_to_their_own_file`.
         let n = code(&src).replace("feature = \"supervised-tests\"", "").matches("feature = \"").count();
         match name.as_str() {
-            "lib.rs" => assert_eq!(n, 1, "lib.rs: only the release guard"),
+            "lib.rs" => assert_eq!(n, 2, "lib.rs: the release guard and the withheld `status` module"),
+            "snapshot_reader.rs" => {
+                assert_eq!(n, 4, "snapshot_reader.rs: the withheld status file, its selector, its name arm and its reader")
+            }
             "tools.rs" => {
-                assert_eq!(n, 2, "tools.rs: one synthetic function and its empty twin");
+                // CR-05: the status surface is withheld from the default build: its constants, schema, function, list entry and two arms,
+                // plus the one synthetic function and its empty twin.
+                assert_eq!(n, 14, "tools.rs: withheld status surface and the synthetic function pair");
                 assert!(src.contains("#[cfg(feature = \"synthetic-e2e\")]\nfn synthetic_e2e_entry(id: &str)"));
                 assert!(src.contains("#[cfg(not(feature = \"synthetic-e2e\"))]\nfn synthetic_e2e_entry(_id: &str)"));
             }
@@ -318,7 +323,14 @@ fn rt07_the_synthetic_e2e_feature_is_pinned() {
         }
         sites += n;
     }
-    assert_eq!(sites, 3);
+    assert_eq!(sites, 20);
+    // CR-05: every switch is a plain attribute line (no runtime `cfg!` or `if` can stand in for exclusion by construction).
+    for (name, src) in sources() {
+        for line in code(&src).lines().filter(|l| l.contains("feature = \"synthetic-e2e\"")) {
+            let t = line.trim_start();
+            assert!(t.starts_with("#[cfg("), "{name}: a synthetic-e2e switch that is not an attribute: {line}");
+        }
+    }
 }
 
 /// CR-01 / CR-04: the delay hooks exist only behind the non-default feature `supervised-tests`, and no production file names them.

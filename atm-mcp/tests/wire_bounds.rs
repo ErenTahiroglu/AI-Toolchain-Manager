@@ -84,20 +84,23 @@ fn tool_answers() -> Vec<(&'static str, CallToolResult, usize)> {
     }
     let refused = tools::checkpoint_v2(&args(v2_args), || Err(ReadFailure::PathRefused), now).unwrap();
     out.push(("checkpoint_v2_not_assessed", CallToolResult::structured(refused), tools::CAP_CHECKPOINT_V2));
-    // RT-07: the largest valid status record, reported; and a not-assessed answer.
-    let mut big: Value = serde_json::from_str(include_str!("fixtures/proposal-status/completed.json")).unwrap();
-    big["proposal"]["catalogId"] = json!("z".repeat(64));
-    big["plan"]["toolVersion"] = json!("V".repeat(64));
-    big["result"]["code"] = json!(atm_mcp::status::STATUS_CODES.iter().max_by_key(|c| c.len()).unwrap());
-    big["result"]["rollbackStatus"] = json!("not_needed");
-    let big = serde_json::to_vec(&big).unwrap();
-    let asked = args(json!({"proposalDigest": "a".repeat(64)}));
-    let recorded = 1_796_760_000i64; // the fixture time
-    let reported = tools::proposal_status(&asked, move || Ok(big), Some(recorded)).unwrap();
-    assert_eq!(reported["statusState"], "DESKTOP_REPORTED", "{reported}");
-    out.push(("proposal_status_reported", CallToolResult::structured(reported), tools::CAP_PROPOSAL_STATUS));
-    let missing = tools::proposal_status(&asked, || Err(ReadFailure::FolderNotOwnerOnly), Some(recorded)).unwrap();
-    out.push(("proposal_status_not_assessed", CallToolResult::structured(missing), tools::CAP_PROPOSAL_STATUS));
+    // RT-07: the largest valid status record, reported; and a not-assessed answer (only where the status surface exists).
+    #[cfg(feature = "synthetic-e2e")]
+    {
+        let mut big: Value = serde_json::from_str(include_str!("fixtures/proposal-status/completed.json")).unwrap();
+        big["proposal"]["catalogId"] = json!("z".repeat(64));
+        big["plan"]["toolVersion"] = json!("V".repeat(64));
+        big["result"]["code"] = json!(atm_mcp::status::STATUS_CODES.iter().max_by_key(|c| c.len()).unwrap());
+        big["result"]["rollbackStatus"] = json!("not_needed");
+        let big = serde_json::to_vec(&big).unwrap();
+        let asked = args(json!({"proposalDigest": "a".repeat(64)}));
+        let recorded = 1_796_760_000i64; // the fixture time
+        let reported = tools::proposal_status(&asked, move || Ok(big), Some(recorded)).unwrap();
+        assert_eq!(reported["statusState"], "DESKTOP_REPORTED", "{reported}");
+        out.push(("proposal_status_reported", CallToolResult::structured(reported), tools::CAP_PROPOSAL_STATUS));
+        let missing = tools::proposal_status(&asked, || Err(ReadFailure::FolderNotOwnerOnly), Some(recorded)).unwrap();
+        out.push(("proposal_status_not_assessed", CallToolResult::structured(missing), tools::CAP_PROPOSAL_STATUS));
+    }
     out
 }
 
@@ -116,19 +119,14 @@ fn rt05_every_tool_answer_class_is_within_its_derived_bound() {
             }
         }
     }
-    for class in [
-        "search",
-        "get",
-        "proposal",
-        "status",
-        "checkpoint_v1",
-        "checkpoint_v2_success",
-        "checkpoint_v2_not_assessed",
-        "proposal_status_reported",
-        "proposal_status_not_assessed",
-        "tool_error",
-    ] {
+    for class in
+        ["search", "get", "proposal", "status", "checkpoint_v1", "checkpoint_v2_success", "checkpoint_v2_not_assessed", "tool_error"]
+    {
         assert!(max.contains_key(class), "class {class} was measured");
+    }
+    // CR-05: the status answer classes exist only where the status tool does.
+    for class in ["proposal_status_reported", "proposal_status_not_assessed"] {
+        assert_eq!(max.contains_key(class), cfg!(feature = "synthetic-e2e"), "class {class}");
     }
     for (class, (n, bound)) in &max {
         println!("WIRE_BYTES_DERIVED {class} max_bytes={n} bound={bound}");

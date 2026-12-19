@@ -318,7 +318,7 @@ fn status_v2_states_the_one_file_read_and_nothing_else() {
     let s = run(tools::T_STATUS, json!({})).unwrap();
     assert_eq!(s["schema"], "atm.mcp.runtime_status.v2");
     let c = &s["capabilities"];
-    assert_eq!(c["tools"], 7);
+    assert_eq!(c["tools"], if cfg!(feature = "synthetic-e2e") { 7 } else { 6 });
     assert_eq!(c["fileRead"], "TWO_FIXED_EVIDENCE_FILES_READ_ONLY");
     assert_eq!(c["fileWrite"], "NONE_BY_DESIGN");
     assert_eq!(c["network"], "NONE_BY_DESIGN");
@@ -340,7 +340,7 @@ fn status_reports_no_machine_specific_value() {
 #[test]
 fn tool_definitions_are_closed_and_strict() {
     let defs = tools::definitions();
-    assert_eq!(defs.len(), 7);
+    assert_eq!(defs.len(), if cfg!(feature = "synthetic-e2e") { 7 } else { 6 });
     for (name, _, input, output) in &defs {
         assert!(tools::TOOL_NAMES.contains(name));
         assert_eq!(input["type"], "object");
@@ -588,10 +588,12 @@ fn real_outputs() -> Vec<(&'static str, Value)> {
             out.push((tools::T_PROPOSAL, run(tools::T_PROPOSAL, json!({"id": e.id, "operation": op})).unwrap()));
         }
     }
+    #[cfg(feature = "synthetic-e2e")]
     out.extend(status_outputs().into_iter().map(|v| (tools::T_PROPOSAL_STATUS, v)));
     out
 }
 
+#[cfg(feature = "synthetic-e2e")]
 /// RT-07: the largest record the validator accepts (longest id, version and code; a receipt; a rollback status).
 fn largest_status_record() -> Vec<u8> {
     let mut v: Value = serde_json::from_str(include_str!("fixtures/proposal-status/completed.json")).unwrap();
@@ -603,6 +605,7 @@ fn largest_status_record() -> Vec<u8> {
     serde_json::to_vec(&v).unwrap()
 }
 
+#[cfg(feature = "synthetic-e2e")]
 /// RT-07: status outputs for every pinned record, the largest record, every reader failure, the clock, a corrupt file and a mismatch.
 fn status_outputs() -> Vec<Value> {
     use atm_mcp::snapshot_reader::READ_FAILURES;
@@ -631,6 +634,7 @@ fn status_outputs() -> Vec<Value> {
     out
 }
 
+#[cfg(feature = "synthetic-e2e")]
 #[test]
 fn rt07_status_outputs_stay_within_the_cap_and_the_largest_record_is_reported() {
     let outs = status_outputs();
@@ -827,14 +831,17 @@ fn output_schema_rejects_representative_wrong_shapes() {
         let first = v["items"][0].clone();
         v["items"] = json!(vec![first; 11]);
     });
-    // RT-07: an open code, a plan id, a short operation id, a dropped limitation, a positive layer
-    let st = status_outputs().remove(0);
-    variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["observation"]["result"]["code"] = json!("some_new_code"));
-    variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["observation"]["plan"]["planId"] = json!("c".repeat(64)));
-    variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["observation"]["result"]["operationId"] = json!("0".repeat(31)));
-    variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["limitations"] = json!(["NOT_HUMAN_AUTHORIZATION"]));
-    variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["layers"]["humanDecision"] = json!("RECORDED"));
-    variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["reason"] = json!("STATUS_OK"));
+    #[cfg(feature = "synthetic-e2e")]
+    {
+        // RT-07: an open code, a plan id, a short operation id, a dropped limitation, a positive layer
+        let st = status_outputs().remove(0);
+        variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["observation"]["result"]["code"] = json!("some_new_code"));
+        variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["observation"]["plan"]["planId"] = json!("c".repeat(64)));
+        variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["observation"]["result"]["operationId"] = json!("0".repeat(31)));
+        variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["limitations"] = json!(["NOT_HUMAN_AUTHORIZATION"]));
+        variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["layers"]["humanDecision"] = json!("RECORDED"));
+        variant(tools::T_PROPOSAL_STATUS, &st, &|v| v["reason"] = json!("STATUS_OK"));
+    }
     // RT-10: the v2 status decides which fields are null, and every report value is closed
     let v2 = v2_outputs();
     let v2_reported = v2.iter().find(|v| v["snapshotStatus"] == "DESKTOP_REPORTED").expect("a reported v2 answer").clone();
