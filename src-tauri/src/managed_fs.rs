@@ -528,16 +528,7 @@ impl Dir {
         src: Identity,
         dest: Identity,
     ) -> Result<ReplaceOutcome, MoveFailure> {
-        if !valid_name(from) || !valid_name(to) {
-            return Err(MoveFailure::not_moved(FsError::InvalidName));
-        }
-        if hook::unsupported() {
-            return Err(MoveFailure::not_moved(FsError::Unsupported));
-        }
-        if hook::volume_of(self.imp.identity) != hook::volume_of(to_dir.imp.identity) {
-            return Err(MoveFailure::not_moved(FsError::CrossDevice));
-        }
-        let remains = self.imp.rename_file_tracked(from, &to_dir.imp, to, imp::Mode::Replace { dest }, Some(src))?;
+        let remains = self.replace_owned_file_exchange(from, to_dir, to, src, dest)?;
         if !remains {
             return Ok(ReplaceOutcome::Done);
         }
@@ -548,6 +539,35 @@ impl Dir {
             Ok(()) => Ok(ReplaceOutcome::Done),
             Err(_) => Ok(ReplaceOutcome::DisplacedKept),
         }
+    }
+
+    /// The replacement of [`Dir::replace_owned_file_tracked`] WITHOUT the deletion of the displaced file (R2-03). Returns whether a
+    /// displaced file REMAINS under the name `from`. The caller keeps it. A deletion by name after a check is not bound to the checked
+    /// object on every platform (another program can replace the entry between the two steps), so a caller that must not delete by
+    /// guess uses this method and leaves the displaced entry where it is.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn replace_owned_file_retaining(
+        &self,
+        from: &str,
+        to_dir: &Dir,
+        to: &str,
+        src: Identity,
+        dest: Identity,
+    ) -> Result<bool, MoveFailure> {
+        self.replace_owned_file_exchange(from, to_dir, to, src, dest)
+    }
+
+    fn replace_owned_file_exchange(&self, from: &str, to_dir: &Dir, to: &str, src: Identity, dest: Identity) -> Result<bool, MoveFailure> {
+        if !valid_name(from) || !valid_name(to) {
+            return Err(MoveFailure::not_moved(FsError::InvalidName));
+        }
+        if hook::unsupported() {
+            return Err(MoveFailure::not_moved(FsError::Unsupported));
+        }
+        if hook::volume_of(self.imp.identity) != hook::volume_of(to_dir.imp.identity) {
+            return Err(MoveFailure::not_moved(FsError::CrossDevice));
+        }
+        self.imp.rename_file_tracked(from, &to_dir.imp, to, imp::Mode::Replace { dest }, Some(src))
     }
 
     /// Proves, with scratch files in a new uniquely named folder below this one, that THIS volume supports everything the adapter

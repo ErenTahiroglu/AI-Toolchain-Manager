@@ -277,6 +277,10 @@ pub fn write_error(f: Failure) -> AppError {
         (Publication::NotPublished, WriteError::Stage(_) | WriteError::StageMismatch | WriteError::Publish(_)) => {
             ("CI_EXPORT_NOT_WRITTEN", "Kayıt yazılamadı; varsa önceki kayıt değiştirilmedi.")
         }
+        (Publication::NotPublished, WriteError::RetainedLimit) => (
+            "CI_EXPORT_NOT_WRITTEN",
+            "Kanıt klasöründe silinmeden saklanan çok sayıda eski geçici kayıt var; hiçbir şey yazılmadı. Kontrol ettiğiniz geçici kayıtları kendiniz silin.",
+        ),
         (Publication::NotPublished, WriteError::DestinationRefused(_)) => {
             ("CI_EXPORT_DESTINATION_REFUSED", "Hedefteki öğe tek bağlantılı düz bir dosya değil; dokunulmadı ve hiçbir şey yazılmadı.")
         }

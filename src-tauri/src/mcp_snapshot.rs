@@ -51,9 +51,11 @@
 //! authenticated: a same-user process can write the same file.
 #![allow(dead_code)] // the test seam and some error payloads are read only by tests; S2-C1b (`mcp_export.rs`) is the one caller
 
+#[cfg(windows)]
+use crate::managed_fs::Expect;
 use crate::{
     ece_ci::CiEvidenceReport,
-    managed_fs::{Dir, Expect, FsError, Identity, Kind, MoveFailure, MoveState, ReplaceOutcome},
+    managed_fs::{Dir, FsError, Identity, Kind, MoveFailure, MoveState, ReplaceOutcome},
 };
 use serde::Serialize;
 
@@ -98,6 +100,9 @@ pub enum Slot {
     /// never moves aside or deletes a file that it did not create.
     CreateOnly,
 }
+/// R2-03: how many staging or moved-aside entries may stay in the evidence folder before a new export is refused. Such entries are kept,
+/// never deleted by a name check. 32 is a conservative author choice, not an owner policy.
+pub const MAX_RETAINED: usize = 32;
 const STAGE_PREFIX: &str = "stage-";
 const STAGE_SUFFIX: &str = ".tmp";
 /// Windows only: the temporary name of the moved-aside previous record during a replacement (step 4a).
@@ -165,6 +170,9 @@ pub enum WriteError {
     PublishedUnreadable(FsError),
     /// The new file was moved into place, but it does not hold exactly the input. No rollback was made.
     PublishedMismatch,
+    /// R2-03: the folder already holds [`MAX_RETAINED`] or more staging or moved-aside entries that this module keeps and never deletes by
+    /// guess. Nothing was created. A person removes the leftovers they have checked.
+    RetainedLimit,
 }
 
 /// What is known about the snapshot name after a failure (RT-03).
@@ -218,7 +226,7 @@ pub struct Written {
 }
 
 /// What `DisplacedKept` means for the caller: the replacement DID happen. It is never reported as a failure or as a rollback.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn outcome_of_replace(r: ReplaceOutcome) -> WriteOutcome {
     match r {
         ReplaceOutcome::Done => WriteOutcome::Replaced,
@@ -238,6 +246,13 @@ pub fn write_file(anchor: &Dir, file: EvidenceFile, slot: Slot, bytes: &[u8]) ->
         return Err(Failure::before_publication(WriteError::InvalidInput, false));
     }
     let folder = open_folder(anchor).map_err(|error| Failure::before_publication(error, false))?;
+    match retained_count(&folder) {
+        Ok(n) if n < MAX_RETAINED => {}
+        Ok(_) => return Err(Failure::before_publication(WriteError::RetainedLimit, false)),
+        Err(e) => return Err(Failure::before_publication(WriteError::Stage(e), false)),
+    }
+    // A destination that would be refused leaves nothing behind: the refusal comes before any staging file exists.
+    destination_state(&folder, name, slot).map_err(|error| Failure::before_publication(error, false))?;
     let stage_name = format!("{STAGE_PREFIX}{}{STAGE_SUFFIX}", uuid::Uuid::new_v4().simple());
 
     let staged = match stage_file(&folder, &stage_name, bytes) {
@@ -330,25 +345,41 @@ fn moved(f: MoveFailure) -> PublishFailure {
     }
 }
 
-fn publish(folder: &Dir, stage_name: &str, staged: Identity, name: &str, slot: Slot) -> Result<WriteOutcome, PublishFailure> {
-    let refused = |error: WriteError| PublishFailure { error, publication: Publication::NotPublished };
-    let current = folder.stat(name).map_err(|e| refused(WriteError::DestinationRefused(e)))?;
-    match current {
-        None => folder.move_file_tracked(stage_name, folder, name, Some(staged)).map(|()| WriteOutcome::Created).map_err(moved),
-        Some(_) if slot == Slot::CreateOnly => Err(refused(WriteError::DestinationRefused(FsError::Exists))),
-        Some(old) if old.kind == Kind::File && old.links == 1 => replace_checked(folder, stage_name, staged, old.identity, name),
-        Some(old) => Err(refused(WriteError::DestinationRefused(match (old.kind, old.links) {
+/// What is at the evidence name now, judged for `slot`: nothing (`Ok(None)`), or exactly one plain single-link file that may be replaced
+/// (`Ok(Some(identity))`). Anything else is a refusal. Called BEFORE a staging file is created (so a refused destination leaves nothing
+/// behind) and again at publication (the destination can change in between).
+fn destination_state(folder: &Dir, name: &str, slot: Slot) -> Result<Option<Identity>, WriteError> {
+    let refused = WriteError::DestinationRefused;
+    match folder.stat(name).map_err(refused)? {
+        None => Ok(None),
+        Some(_) if slot == Slot::CreateOnly => Err(refused(FsError::Exists)),
+        Some(old) if old.kind == Kind::File && old.links == 1 => Ok(Some(old.identity)),
+        Some(old) => Err(refused(match (old.kind, old.links) {
             (Kind::Link, _) => FsError::Link,
             (Kind::File, _) => FsError::Changed,
             _ => FsError::NotFile,
-        }))),
+        })),
     }
 }
 
-/// macOS (and other non-Windows builds): one atomic exchange of the names, verified afterwards and swapped back when wrong.
+fn publish(folder: &Dir, stage_name: &str, staged: Identity, name: &str, slot: Slot) -> Result<WriteOutcome, PublishFailure> {
+    let refused = |error: WriteError| PublishFailure { error, publication: Publication::NotPublished };
+    match destination_state(folder, name, slot).map_err(refused)? {
+        None => folder.move_file_tracked(stage_name, folder, name, Some(staged)).map(|()| WriteOutcome::Created).map_err(moved),
+        Some(old) => replace_checked(folder, stage_name, staged, old, name),
+    }
+}
+
+/// macOS (and other non-Windows builds): one atomic exchange of the names, verified afterwards and swapped back when wrong. R2-03: the
+/// displaced previous record is KEPT under this call's staging name. A deletion by name after a check is not bound to the checked
+/// object, and another program with write access to the folder could have replaced the entry in between.
 #[cfg(not(windows))]
 fn replace_checked(folder: &Dir, stage_name: &str, staged: Identity, old: Identity, name: &str) -> Result<WriteOutcome, PublishFailure> {
-    folder.replace_owned_file_tracked(stage_name, folder, name, staged, old).map(outcome_of_replace).map_err(moved)
+    match folder.replace_owned_file_retaining(stage_name, folder, name, staged, old) {
+        Ok(true) => Ok(WriteOutcome::ReplacedOldKept),
+        Ok(false) => Ok(WriteOutcome::Replaced),
+        Err(f) => Err(moved(f)),
+    }
 }
 
 /// Windows: steps 4a to 4c of the module text. Every rename is bound to a handle whose identity was checked; no name is replaced.
@@ -377,7 +408,22 @@ fn replace_checked(folder: &Dir, stage_name: &str, staged: Identity, old: Identi
     }
 }
 
-/// Removes the staging file this call created, if it is still exactly that file. Returns whether it is (or may be) STILL there.
+/// How many entries of this folder are staging or moved-aside leftovers (names this module creates). Unlisted kinds count too.
+fn retained_count(folder: &Dir) -> Result<usize, FsError> {
+    Ok(folder.list()?.iter().filter(|(n, _)| n.starts_with(STAGE_PREFIX) || n.starts_with(ASIDE_PREFIX)).count())
+}
+
+/// macOS (and other non-Windows builds), R2-03: the staging file this call created is KEPT, not deleted. The check of an entry and its
+/// removal by name are two steps, and another program with write access can replace the entry between them; a delete would then remove
+/// that program's entry. Returns true: the entry may still be there. It is counted by [`retained_count`], and a person removes it.
+#[cfg(not(windows))]
+fn remove_own_stage(_folder: &Dir, _name: &str, created: Staged) -> bool {
+    !matches!(created, Staged::No)
+}
+
+/// Windows: removes the staging file this call created, if it is still exactly that file (the deletion is bound to the checked handle).
+/// Returns whether it is (or may be) STILL there.
+#[cfg(windows)]
 fn remove_own_stage(folder: &Dir, name: &str, created: Staged) -> bool {
     let identity = match created {
         Staged::No => return false,

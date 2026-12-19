@@ -222,6 +222,15 @@ fn names(dir: &Path) -> Vec<String> {
     v
 }
 
+/// R2-03: the names that are not staging or moved-aside entries. On Windows the staging file is removed by its handle; on macOS (and other
+/// non-Windows builds) staging and displaced entries are KEPT and never deleted by a name check, so only these names are comparable.
+fn plain_names(dir: &Path) -> Vec<String> {
+    names(dir).into_iter().filter(|n| !n.starts_with("stage-") && !n.starts_with("previous-")).collect()
+}
+
+/// R2-03: whether a failure before publication reports its own staging file as left behind. Windows removes it; macOS keeps it.
+const STAGE_KEPT: bool = !cfg!(windows);
+
 fn payload_a() -> Vec<u8> {
     build(&passed(), T0).unwrap()
 }
@@ -728,7 +737,9 @@ fn ten_writes_in_a_row_keep_one_file_with_the_last_content() {
         snap::write(&b.anchor, &last).unwrap();
     }
     assert_eq!(fs::read(destination(&b)).unwrap(), last);
-    assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE]);
+    assert_eq!(plain_names(&folder(&b)), [SNAPSHOT_FILE]);
+    // each replacement keeps its displaced previous record on macOS (9 replacements); Windows removes them
+    assert_eq!(names(&folder(&b)).len(), if cfg!(windows) { 1 } else { 10 });
 }
 
 #[test]
@@ -744,10 +755,10 @@ fn a_write_flush_or_read_back_failure_before_the_move_leaves_the_old_snapshot_an
         let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
         fault::clear();
         assert_eq!(f.error, expected, "{fault_point:?}");
-        assert!(!f.staging_left_behind, "{fault_point:?}");
+        assert_eq!(f.staging_left_behind, STAGE_KEPT, "{fault_point:?}");
         // the failure happened before any move, so the destination is the old file, byte for byte
         assert_eq!(fs::read(destination(&b)).unwrap(), payload_a(), "{fault_point:?}");
-        assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE], "{fault_point:?}");
+        assert_eq!(plain_names(&folder(&b)), [SNAPSHOT_FILE], "{fault_point:?}");
     }
 }
 
@@ -758,7 +769,7 @@ fn a_failed_first_write_leaves_no_snapshot_and_no_staging_file() {
     let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
     fault::clear();
     assert_eq!(f.error, WriteError::Stage(FsError::Io));
-    assert!(names(&folder(&b)).is_empty());
+    assert!(plain_names(&folder(&b)).is_empty());
 }
 
 #[test]
@@ -768,9 +779,9 @@ fn a_volume_without_the_atomic_primitives_is_refused_and_the_old_snapshot_stays(
     hook::set_unsupported(true);
     let replace = snap::write(&b.anchor, &payload_b()).unwrap_err();
     assert_eq!(replace.error, WriteError::Publish(FsError::Unsupported));
-    assert!(!replace.staging_left_behind);
+    assert_eq!(replace.staging_left_behind, STAGE_KEPT);
     assert_eq!(fs::read(destination(&b)).unwrap(), payload_a(), "the platform refused before any move");
-    assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE]);
+    assert_eq!(plain_names(&folder(&b)), [SNAPSHOT_FILE]);
 
     // and a first write on such a volume leaves nothing but the empty folder
     let b2 = bed();
@@ -779,7 +790,7 @@ fn a_volume_without_the_atomic_primitives_is_refused_and_the_old_snapshot_stays(
     hook::set_unsupported(false);
     hook::clear();
     assert_eq!(create.error, WriteError::Publish(FsError::Unsupported));
-    assert!(names(&folder(&b2)).is_empty());
+    assert!(plain_names(&folder(&b2)).is_empty());
 }
 
 #[test]
@@ -796,9 +807,9 @@ fn a_destination_that_appears_during_the_move_is_never_overwritten_by_a_first_wr
     let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
     hook::clear();
     assert_eq!(f.error, WriteError::Publish(FsError::Exists));
-    assert!(!f.staging_left_behind);
+    assert_eq!(f.staging_left_behind, STAGE_KEPT);
     assert_eq!(fs::read(destination(&b)).unwrap(), b"intruder", "the other file was not touched");
-    assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE]);
+    assert_eq!(plain_names(&folder(&b)), [SNAPSHOT_FILE]);
 }
 
 #[test]
@@ -908,7 +919,8 @@ fn rt03_a_file_substituted_at_the_name_during_a_replacement_is_never_displaced_o
     assert_eq!(fs::read(destination(&b)).unwrap(), b"another program's file");
     let all = contents(&folder(&b));
     assert!(all.contains(&payload_a()), "the previous record still exists in the folder");
-    assert!(!all.contains(&payload_b()), "the new record was not published and its staging file was removed");
+    // Windows removes its own staging file by handle; macOS keeps it (R2-03), so the new bytes are still in the folder there
+    assert_eq!(all.contains(&payload_b()), STAGE_KEPT, "the new record was not published; its staging file is removed only on Windows");
     #[cfg(windows)]
     {
         // 4a moved exactly the checked old file (bound to its handle) aside; 4b was refused; moving it back was refused too
@@ -921,7 +933,7 @@ fn rt03_a_file_substituted_at_the_name_during_a_replacement_is_never_displaced_o
         // the swap took the other file; the check saw it and swapped back
         assert_eq!(f.publication, snap::Publication::NotPublished);
         assert_eq!(f.error, WriteError::Publish(FsError::Changed));
-        assert!(!f.staging_left_behind);
+        assert!(f.staging_left_behind, "the staging file is kept, not deleted by a name check");
     }
     let e = crate::mcp_export::write_error(f);
     assert_ne!(e.code, "CI_EXPORT_PUBLISHED_UNVERIFIED");
@@ -1025,6 +1037,86 @@ fn cr03_the_state_after_an_interrupted_move_aside_is_recoverable_and_deletes_not
     assert_eq!(fs::read(&aside).unwrap(), payload_a(), "the moved-aside previous record is untouched and kept for recovery");
 }
 
+/// R2-03 (macOS, create path): the staging name is replaced by another program's file before the no-clobber rename, so the wrong object
+/// lands on the evidence name. A SECOND change then happens before the rollback. The rollback must not move anything again: the state is
+/// uncertain, and every file is still there.
+#[cfg(target_os = "macos")]
+#[test]
+fn r2_03_a_second_change_before_the_rollback_of_a_create_is_uncertain_and_moves_nothing() {
+    let b = bed();
+    b.anchor.create_owner_only_child(SNAPSHOT_DIR).unwrap();
+    let dest = destination(&b);
+    let dir = folder(&b);
+    let mut first = false;
+    let mut second = false;
+    hook::set(move |stage| {
+        if stage == "before-rename" && !first {
+            first = true;
+            let stage_path = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("stage-"))
+                .unwrap();
+            fs::rename(&stage_path, dir.join("our-stage-moved.json")).unwrap();
+            fs::write(&stage_path, b"another program's file").unwrap();
+        } else if stage == "before-move-back" && !second {
+            second = true;
+            fs::rename(&dest, dir.join("second-aside.json")).unwrap();
+            fs::write(&dest, b"a second program's file").unwrap();
+        }
+    });
+    let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
+    hook::clear();
+    assert_eq!(f.publication, snap::Publication::Uncertain, "an unverifiable rollback is not NotPublished");
+    let all = contents(&folder(&b));
+    assert!(all.contains(&b"another program's file".to_vec()), "the first foreign file still exists");
+    assert!(all.contains(&b"a second program's file".to_vec()), "the second foreign file still exists");
+    assert!(all.contains(&payload_a()), "our staged bytes still exist");
+}
+
+/// R2-03 (macOS): a replacement keeps the displaced previous record under the staging name. It is not deleted by a name check.
+#[cfg(not(windows))]
+#[test]
+fn r2_03_a_replacement_keeps_the_displaced_record_and_deletes_nothing() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let w = snap::write(&b.anchor, &payload_b()).unwrap();
+    assert_eq!(w.outcome, snap::WriteOutcome::ReplacedOldKept, "the displaced previous record stays");
+    assert_eq!(fs::read(destination(&b)).unwrap(), payload_b());
+    let all = contents(&folder(&b));
+    assert!(all.contains(&payload_a()), "the previous record is still in the folder");
+}
+
+/// R2-03: leftovers that this module keeps are counted. At the limit a new export is refused before anything is created, and no leftover is
+/// deleted.
+#[test]
+fn r2_03_at_the_retained_limit_a_new_export_is_refused_and_nothing_is_deleted() {
+    let b = bed();
+    let dir = b.anchor.create_owner_only_child(SNAPSHOT_DIR).unwrap();
+    drop(dir);
+    for i in 0..snap::MAX_RETAINED {
+        fs::write(folder(&b).join(format!("stage-{i:032x}.tmp")), format!("left {i}")).unwrap();
+    }
+    let before = names(&folder(&b));
+    let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
+    assert_eq!(f.error, WriteError::RetainedLimit);
+    assert_eq!(f.publication, snap::Publication::NotPublished);
+    assert!(!f.staging_left_behind);
+    assert_eq!(names(&folder(&b)), before, "nothing was created and nothing was deleted");
+    assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_NOT_WRITTEN");
+}
+
+/// R2-03: below the limit a new export still works (one fewer leftover than the limit).
+#[test]
+fn r2_03_below_the_retained_limit_an_export_works() {
+    let b = bed();
+    b.anchor.create_owner_only_child(SNAPSHOT_DIR).unwrap();
+    for i in 0..snap::MAX_RETAINED - 1 {
+        fs::write(folder(&b).join(format!("previous-{i:032x}.tmp")), format!("left {i}")).unwrap();
+    }
+    assert_eq!(snap::write(&b.anchor, &payload_a()).unwrap().outcome, snap::WriteOutcome::Created);
+}
+
 // ---- refusals: links, hard links, folders, permissions --------------------------------------------------------------------------
 
 #[test]
@@ -1109,7 +1201,9 @@ fn other_files_in_the_folder_are_never_deleted_not_even_old_staging_files() {
     {
         assert_eq!(fs::read(folder(&b).join(name)).unwrap(), content, "{name}");
     }
-    assert_eq!(names(&folder(&b)).len(), 4, "the snapshot and the three other files, and no staging file of this call");
+    // Windows: the snapshot, the three other files, and no staging file of this call. macOS keeps the displaced record of the success path
+    // and the staging file of the failed write (R2-03): two more entries.
+    assert_eq!(names(&folder(&b)).len(), if cfg!(windows) { 4 } else { 6 });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

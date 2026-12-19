@@ -502,6 +502,11 @@ impl DirImp {
                     Some(m) if m.identity == src.identity => Ok(false),
                     other => {
                         hook::fire("before-move-back");
+                        // R2-03: the rollback acts on whatever is under the two names NOW. If they no longer hold what was observed after the
+                        // wrong move (`to` holds `other`, `from` is free), they are not exchanged again: the state is uncertain.
+                        if !restored(self, from, None, to_dir, to, other.map(|m| m.identity)) {
+                            return Err(uncertain(FsError::Changed));
+                        }
                         // after the rollback the name `from` must hold what had moved (`other`) and `to` must be empty again
                         match move_back(to_dir, &ct, self, &cf, excl) {
                             Ok(()) if restored(self, from, other.map(|m| m.identity), to_dir, to, None) => Err(nm(FsError::Changed)),
@@ -528,6 +533,11 @@ impl DirImp {
                     hook::fire("before-move-back");
                     // after the rollback `from` must hold what had moved in, and `to` must hold what had been displaced
                     let (want_from, want_to) = (moved_in.map(|m| m.identity), displaced.map(|d| d.identity));
+                    // R2-03: the two names must STILL hold what was observed after the wrong exchange (`from` the displaced entry, `to` the one
+                    // that moved in). If they do not, a second change happened: nothing is exchanged again, and the state is uncertain.
+                    if !restored(self, from, want_to, to_dir, to, want_from) {
+                        return Err(uncertain(FsError::Changed));
+                    }
                     return match move_back(self, &cf, to_dir, &ct, swap) {
                         Ok(()) if restored(self, from, want_from, to_dir, to, want_to) => Err(nm(FsError::Changed)),
                         Ok(()) | Err(_) => Err(uncertain(FsError::Changed)),

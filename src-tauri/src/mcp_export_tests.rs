@@ -233,6 +233,7 @@ fn every_write_failure_maps_to_a_closed_code_without_paths_or_os_text() {
         (WriteError::PublishedUnreadable(FsError::Io), "CI_EXPORT_PUBLISHED_UNVERIFIED"),
         (WriteError::PublishedMismatch, "CI_EXPORT_PUBLISHED_UNVERIFIED"),
         (WriteError::InvalidInput, "CI_EXPORT_INTERNAL"),
+        (WriteError::RetainedLimit, "CI_EXPORT_NOT_WRITTEN"),
     ];
     for (error, code) in cases {
         // a published-after failure is never reported with the before-publication codes, and vice versa
