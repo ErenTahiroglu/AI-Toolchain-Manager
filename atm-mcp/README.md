@@ -1,8 +1,9 @@
 # atm-mcp (S1 prototype): read-only stdio MCP server
 
 **Status (RT-12 correction, 2026-12-09): PROTOTYPE, CI-verified on the review branch only.** The package is built and its full test
-suite runs on GitHub-hosted Windows x64 and macOS arm64 runners (`.github/workflows/mcp-mvp-review.yml`). It is still never built on the
-author's machine (Smart App Control blocks Rust build scripts, os error 4551), it is not independently accepted, no real MCP host was
+suite runs on GitHub-hosted Windows x64 and macOS arm64 runners (`.github/workflows/mcp-mvp-review.yml`). The author builds and tests it
+locally on Windows x64 (the desktop crate `src-tauri` cannot be built on that machine: a build script is refused with os error 5, cause
+undetermined, so desktop tests run only on the hosted runners), it is not independently accepted, no real MCP host was
 used with it, and it is not a release: the binary is unsigned and no artifact is published. Version `0.3.0` (CR-05: the default build offers six tools; `atm_proposal_status_v1` is withheld,
 `docs/mcp60/MCP_PROPOSAL_STATUS_WITHHELD.md`; earlier: the status tool v1 → v2 break, `docs/mcp60/MCP_STATUS_V1_TO_V2_MIGRATION.md`). This is a standalone package: not a workspace member, no `src-tauri` dependency, no GUI.
 

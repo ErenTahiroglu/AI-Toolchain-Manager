@@ -336,7 +336,7 @@ describe("S2-C1b: explicit export of the displayed result for the local MCP serv
     await resolveWith(0, goodReport());
     await screen.findByRole("region", { name: "GitHub CI denetim sonucu" });
   };
-  const okResult = (outcome = "CREATED") => ({ schema: "atm.ci-export.v1", outcome, directoryFlushed: true, recordedAt: "2026-12-08T10:00:00Z", validUntil: "2026-12-08T11:00:00Z" });
+  const okResult = (outcome = "CREATED") => ({ schema: "atm.ci-export.v1", outcome, directoryFlushed: true, recordedAt: "2026-12-08T10:00:00Z", validUntil: "2026-12-08T11:00:00Z", locationMode: "NATIVE" });
 
   it("there is no export control before a result, while an assessment is pending, or for an unrecognized answer", async () => {
     await goCheckpoints();
@@ -422,6 +422,35 @@ describe("S2-C1b: explicit export of the displayed result for the local MCP serv
       expect(t).toContain(code);
       expect(t).toMatch(/Dışa aktarılamadı ya da sonucu kesin değil/);
       expect(t).not.toMatch(/Kayıt oluşturuldu|Kayıt değiştirildi/);
+    }
+  });
+
+  it("CR-08: a NATIVE export says the local MCP server can see it", async () => {
+    await showGood();
+    await userEvent.click(exportButton()!);
+    await act(async () => exportCalls[0].resolve(okResult()));
+    const t = text(outcomeRegion());
+    expect(t).toMatch(/yerel MCP sunucusunun okuduğu klasör/);
+    expect(t).not.toMatch(/GÖRMEZ/);
+  });
+
+  it("CR-08: an isolated export says clearly that the local MCP server CANNOT see it", async () => {
+    await showGood();
+    await userEvent.click(exportButton()!);
+    await act(async () => exportCalls[0].resolve({ ...okResult(), locationMode: "ISOLATED_NOT_VISIBLE_TO_MCP" }));
+    const t = text(outcomeRegion());
+    expect(t).toMatch(/yalıtılmış/);
+    expect(t).toMatch(/yerel MCP sunucusu bu kaydı GÖRMEZ/);
+    expect(t).not.toMatch(/yerel MCP sunucusunun okuduğu klasör/);
+  });
+
+  it("CR-08: a missing or unknown location mode is not shown as a success", async () => {
+    await showGood();
+    for (const [i, mode] of [undefined, "SOMEWHERE", 7].entries()) {
+      await userEvent.click(exportButton()!);
+      await act(async () => exportCalls[i].resolve({ ...okResult(), locationMode: mode }));
+      expect(text(outcomeRegion())).toMatch(/tanınmadı/);
+      expect(text(outcomeRegion())).not.toMatch(/Kayıt oluşturuldu/);
     }
   });
 

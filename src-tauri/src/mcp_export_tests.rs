@@ -269,7 +269,7 @@ fn written_outcomes_map_one_to_one_and_times_are_exact_utc() {
     assert_eq!(
         json,
         serde_json::json!({"schema": "atm.ci-export.v1", "outcome": "REPLACED_OLD_KEPT", "directoryFlushed": true,
-            "recordedAt": "2026-11-22T12:00:00Z", "validUntil": "2026-11-22T13:00:00Z"})
+            "recordedAt": "2026-11-22T12:00:00Z", "validUntil": "2026-11-22T13:00:00Z", "locationMode": "NATIVE"})
     );
     assert_eq!(utc_text(T0).as_deref(), Some("2026-11-22T12:00:00Z"));
     assert_eq!(utc_text(1_700_000_000), None);
@@ -413,4 +413,20 @@ fn e2e_export_writes_the_snapshot_for_the_mcp_reader() {
         r.recorded_at,
         p.bytes.len()
     );
+}
+
+/// CR-08: the service reports the mode of its start-up anchor; `new` (tests, no isolation) is native; an isolation anchor is marked as
+/// invisible to MCP and never changes the anchor path.
+#[test]
+fn the_service_reports_the_location_mode_of_its_anchor() {
+    use crate::evidence_location::{choose_anchor, LocationMode};
+    use std::ffi::OsString;
+    assert_eq!(ExportService::new(None).location_mode(), LocationMode::Native);
+    let native = Some(std::path::PathBuf::from("native-base"));
+    let isolated = ExportService::with_location(choose_anchor(Some(OsString::from("iso")), native.clone()));
+    assert_eq!(isolated.location_mode(), LocationMode::Isolated);
+    assert_eq!(isolated.anchor(), Some(std::path::Path::new("iso")));
+    let normal = ExportService::with_location(choose_anchor(None, native));
+    assert_eq!(normal.location_mode(), LocationMode::Native);
+    assert_eq!(normal.anchor(), Some(std::path::Path::new("native-base")));
 }

@@ -688,6 +688,8 @@ export interface ExportCheckpointResult {
   directoryFlushed: boolean;
   recordedAt: string;
   validUntil: string;
+  /** CR-08: where the record was written. `ISOLATED_NOT_VISIBLE_TO_MCP`: a launch-time isolation folder; the local MCP server cannot see it. */
+  locationMode: "NATIVE" | "ISOLATED_NOT_VISIBLE_TO_MCP";
 }
 export interface RecoverySummary {
   examined: boolean; auditReconciled: number; auditUnreconciled: number; approvalsWithoutOutcome: number; rolledBack: number; rolledForward: number; needsAttention: number; notes: string[];

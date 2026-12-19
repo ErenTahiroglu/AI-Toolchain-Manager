@@ -464,9 +464,13 @@ pub async fn export_atm_checkpoint_snapshot(
     })?;
     let prepared = state.ci_export.prepare(&request, chrono::Utc::now().timestamp())?;
     let anchor = state.ci_export.anchor().map(std::path::Path::to_path_buf);
+    let mode = state.ci_export.location_mode();
     tauri::async_runtime::spawn_blocking(move || {
         let _held = token;
-        crate::mcp_export::write_prepared(anchor.as_deref(), &prepared)
+        crate::mcp_export::write_prepared(anchor.as_deref(), &prepared).map(|mut written| {
+            written.location_mode = mode;
+            written
+        })
     })
     .await
     .map_err(|_| AppError::new("CI_EXPORT_TASK_FAILED", "Dışa aktarma beklenmedik biçimde sonlandı; sonucu geçerli saymayın."))?

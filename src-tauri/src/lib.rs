@@ -127,15 +127,14 @@ fn resolve_data_dir(app: &AppHandle) -> Result<PathBuf, BoxError> {
     Ok(app.path().app_data_dir()?)
 }
 
-/// S2-C1b: the folder that holds `mcp-evidence/`. With `ATM_DATA_DIR` (tests, CI) it is that isolation folder; otherwise the OS
-/// per-user, NON-roaming local app-data folder (Windows `FOLDERID_LocalAppData`, macOS Application Support), which is where the MCP
-/// reader looks. `None` (no folder) makes every export fail closed; there is no fallback.
-fn resolve_evidence_anchor(app: &AppHandle) -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("ATM_DATA_DIR") {
-        return Some(PathBuf::from(dir));
-    }
+/// S2-C1b: the folder that holds `mcp-evidence/`, with its CR-08 mode. With `ATM_DATA_DIR` (tests, CI) it is that isolation folder and
+/// the mode is `Isolated` (the MCP reader cannot see it); otherwise the OS per-user, NON-roaming local app-data folder (Windows
+/// `FOLDERID_LocalAppData`, macOS Application Support), which is where the MCP reader looks. `None` (no folder) makes every export fail
+/// closed; there is no fallback.
+fn resolve_evidence_anchor(app: &AppHandle) -> (Option<PathBuf>, evidence_location::LocationMode) {
     // RT-02: the per-user contract shared with the MCP reader (no environment variable), + the bundle identifier.
-    evidence_location::per_user_local_base().map(|base| base.join(&app.config().identifier))
+    let native = evidence_location::per_user_local_base().map(|base| base.join(&app.config().identifier));
+    evidence_location::choose_anchor(std::env::var_os("ATM_DATA_DIR"), native)
 }
 
 fn audit_event(conn: &rusqlite::Connection, outcome: &'static str, check_id: &'static str, code: Option<&'static str>) {
@@ -213,7 +212,7 @@ fn setup(app: &mut tauri::App) -> Result<(), BoxError> {
         last_report: Mutex::new(None),
         ui_error_count: AtomicU32::new(0),
         ci_assess_in_flight: Arc::new(AtomicBool::new(false)),
-        ci_export: mcp_export::ExportService::new(resolve_evidence_anchor(app.handle())),
+        ci_export: mcp_export::ExportService::with_location(resolve_evidence_anchor(app.handle())),
         install,
     });
     let state = app.state::<AppState>();

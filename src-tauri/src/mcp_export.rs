@@ -20,6 +20,7 @@ use crate::{
     ece_ci::{CiEvidenceReport, CiEvidenceRequest},
     ece_ci_live::{validate, AssessAtmCheckpointRequest, InputError},
     error::AppError,
+    evidence_location::LocationMode,
     managed_fs::Dir,
     mcp_snapshot::{self, Failure, Publication, WriteError, WriteOutcome, Written},
 };
@@ -96,6 +97,9 @@ pub struct ExportResult {
     pub directory_flushed: bool,
     pub recorded_at: String,
     pub valid_until: String,
+    /// CR-08: where the record was written. `ISOLATED_NOT_VISIBLE_TO_MCP` means the local MCP server cannot see it. `result_of` sets
+    /// `NATIVE`; the command overwrites it with the service's mode.
+    pub location_mode: LocationMode,
 }
 
 /// Held by the application state. `anchor` is resolved once at start-up by the application (never by a command argument).
@@ -106,6 +110,7 @@ pub struct ExportResult {
 pub struct ExportService {
     last: Arc<Mutex<Option<LastAssessment>>>,
     anchor: Option<PathBuf>,
+    mode: LocationMode,
 }
 
 /// The write handle for the record, moved into the assessment's blocking work.
@@ -153,7 +158,16 @@ pub fn utc_text(unix: i64) -> Option<String> {
 
 impl ExportService {
     pub fn new(anchor: Option<PathBuf>) -> ExportService {
-        ExportService { last: Arc::new(Mutex::new(None)), anchor }
+        ExportService { last: Arc::new(Mutex::new(None)), anchor, mode: LocationMode::Native }
+    }
+
+    /// CR-08: the start-up anchor with its mode (`evidence_location::choose_anchor`).
+    pub fn with_location(location: (Option<PathBuf>, LocationMode)) -> ExportService {
+        ExportService { last: Arc::new(Mutex::new(None)), anchor: location.0, mode: location.1 }
+    }
+
+    pub fn location_mode(&self) -> LocationMode {
+        self.mode
     }
 
     pub fn anchor(&self) -> Option<&Path> {
@@ -221,7 +235,14 @@ pub fn result_of(written: Written, recorded_at_unix: i64) -> Result<ExportResult
         WriteOutcome::Replaced => ExportOutcome::Replaced,
         WriteOutcome::ReplacedOldKept => ExportOutcome::ReplacedOldKept,
     };
-    Ok(ExportResult { schema: RESULT_SCHEMA, outcome, directory_flushed: written.directory_flushed, recorded_at, valid_until })
+    Ok(ExportResult {
+        schema: RESULT_SCHEMA,
+        outcome,
+        directory_flushed: written.directory_flushed,
+        recorded_at,
+        valid_until,
+        location_mode: LocationMode::Native,
+    })
 }
 
 const STAGING_NOTE: &str = " Kanıt klasöründe geçici bir dosya kalmış olabilir; ATM onu silmez.";

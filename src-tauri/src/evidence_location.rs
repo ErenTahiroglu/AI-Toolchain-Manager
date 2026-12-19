@@ -10,7 +10,27 @@
 //! The caller adds the bundle identifier. The existing `ATM_DATA_DIR` isolation of the desktop (tests, pilots) is applied by the caller
 //! BEFORE this contract and is never seen by the MCP reader.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
+
+/// CR-08: where an export lands, as a closed value the person can see. `Isolated` means a launch-time isolation folder
+/// (`ATM_DATA_DIR`: tests, pilots) holds the evidence: the MCP reader looks only at the native folder, so it CANNOT see that export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum LocationMode {
+    #[serde(rename = "NATIVE")]
+    Native,
+    #[serde(rename = "ISOLATED_NOT_VISIBLE_TO_MCP")]
+    Isolated,
+}
+
+/// CR-08: the evidence anchor and its mode. Pure (no environment, no disk). An isolation folder wins and never falls back to the native
+/// base; an empty value is not a location. Database isolation (`resolve_data_dir`) is separate and unchanged.
+pub fn choose_anchor(isolation_dir: Option<OsString>, native: Option<PathBuf>) -> (Option<PathBuf>, LocationMode) {
+    match isolation_dir.filter(|d| !d.is_empty()) {
+        Some(dir) => (Some(PathBuf::from(dir)), LocationMode::Isolated),
+        None => (native, LocationMode::Native),
+    }
+}
 
 /// The per-user local application-data base, or `None`.
 pub fn per_user_local_base() -> Option<PathBuf> {
@@ -159,5 +179,56 @@ mod imp {
 mod imp {
     pub fn base() -> Option<std::path::PathBuf> {
         None
+    }
+}
+
+#[cfg(test)]
+mod location_choice_tests {
+    //! CR-08: which folder holds `mcp-evidence/`, and whether the MCP reader can see it. Pure: no profile, no environment, no disk.
+    use super::{choose_anchor, LocationMode};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    fn native() -> Option<PathBuf> {
+        Some(PathBuf::from("native-base"))
+    }
+
+    /// CONTRACT: without an isolation folder the native base is used and the export is visible to MCP.
+    #[test]
+    fn no_override_uses_the_native_base() {
+        assert_eq!(choose_anchor(None, native()), (native(), LocationMode::Native));
+    }
+
+    /// CONTRACT (CR-08): an isolation folder is honored (database isolation stays), and the result says it is NOT visible to MCP.
+    #[test]
+    fn an_override_is_honored_and_marked_isolated() {
+        let got = choose_anchor(Some(OsString::from("iso")), native());
+        assert_eq!(got, (Some(PathBuf::from("iso")), LocationMode::Isolated));
+    }
+
+    /// CONTRACT: an isolated anchor never falls back to the native base, so an export can never silently land in the other place.
+    #[test]
+    fn an_override_never_falls_back_to_native() {
+        let got = choose_anchor(Some(OsString::from("iso")), None);
+        assert_eq!(got, (Some(PathBuf::from("iso")), LocationMode::Isolated));
+    }
+
+    /// CONTRACT: an empty override is not a location; it never selects a folder.
+    #[test]
+    fn an_empty_override_is_not_a_location() {
+        assert_eq!(choose_anchor(Some(OsString::new()), native()), (native(), LocationMode::Native));
+    }
+
+    /// CONTRACT: no native base and no override is "no folder" (every export then fails closed); the mode stays native.
+    #[test]
+    fn no_native_base_and_no_override_gives_no_folder() {
+        assert_eq!(choose_anchor(None, None), (None, LocationMode::Native));
+    }
+
+    /// CONTRACT: the closed wire values the UI recognizes.
+    #[test]
+    fn the_wire_values_are_closed() {
+        assert_eq!(serde_json::to_value(LocationMode::Native).unwrap(), "NATIVE");
+        assert_eq!(serde_json::to_value(LocationMode::Isolated).unwrap(), "ISOLATED_NOT_VISIBLE_TO_MCP");
     }
 }

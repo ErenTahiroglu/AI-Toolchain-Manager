@@ -75,7 +75,8 @@ function recognizedExport(r: unknown): r is ExportCheckpointResult {
   if (!r || typeof r !== "object") return false;
   const x = r as Record<string, unknown>;
   return x.schema === "atm.ci-export.v1" && typeof x.outcome === "string" && x.outcome in EXPORT_OUTCOME_LABEL && typeof x.directoryFlushed === "boolean"
-    && typeof x.recordedAt === "string" && UTC_TEXT.test(x.recordedAt) && typeof x.validUntil === "string" && UTC_TEXT.test(x.validUntil);
+    && typeof x.recordedAt === "string" && UTC_TEXT.test(x.recordedAt) && typeof x.validUntil === "string" && UTC_TEXT.test(x.validUntil)
+    && (x.locationMode === "NATIVE" || x.locationMode === "ISOLATED_NOT_VISIBLE_TO_MCP");
 }
 
 function ExportBlock({ busy, onExport }: { busy: boolean; onExport: () => void }) {
@@ -111,6 +112,9 @@ function ExportOutcome({ record, forShown }: { record: ExportRecord; forShown: b
         {state.kind === "done" && (
           <p className="banner banner-note small" role="status">
             {EXPORT_OUTCOME_LABEL[state.result.outcome]} Denetim zamanı (UTC): <code>{state.result.recordedAt}</code> · geçerlilik sonu (UTC): <code>{state.result.validUntil}</code>.
+            {state.result.locationMode === "NATIVE"
+              ? <> Kayıt, yerel MCP sunucusunun okuduğu klasöre yazıldı.</>
+              : <> <strong>Kayıt yalıtılmış bir klasöre yazıldı (ATM_DATA_DIR); yerel MCP sunucusu bu kaydı GÖRMEZ.</strong></>}
             {!state.result.directoryFlushed && <> İşletim sistemi klasör kaydı diske zorlanamadı; ani bir kapanmada kayıt kaybolabilir.</>}
             {" "}Bu bir kabul ya da izin değildir.
           </p>
