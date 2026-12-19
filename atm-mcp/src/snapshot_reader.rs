@@ -702,7 +702,9 @@ mod os {
             return Err(ReadFailure::ReadFailed);
         }
         let token = process_token(TOKEN_QUERY).ok_or(ReadFailure::ReadFailed)?;
-        if !(token_sid_is(&token, TOKEN_USER_CLASS, owner)? || token_sid_is(&token, TOKEN_OWNER_CLASS, owner)?) {
+        let is_user = token_sid_is(&token, TOKEN_USER_CLASS, owner)?;
+        let is_default_owner = token_sid_is(&token, TOKEN_OWNER_CLASS, owner)?;
+        if !super::owner_principal_accepted(is_user, is_default_owner) {
             return Ok(false);
         }
         let mut text: *mut u16 = null_mut();
@@ -716,6 +718,34 @@ mod os {
         // SAFETY: `text` points to `len` initialized units written by the call above; the trailing NUL is excluded.
         let units = unsafe { std::slice::from_raw_parts(text, (len as usize).saturating_sub(1)) };
         Ok(String::from_utf16_lossy(units) == OWNER_ONLY_SDDL)
+    }
+}
+
+/// CR-02: the one Windows owner rule, written as data so it can be tested without a token. The evidence folder's owner must be this process's
+/// user, or this process's DEFAULT OWNER. The second case is a stated exception: in an elevated token the default owner is the Administrators
+/// group, and the writer creates the folder as itself, so the folder it makes is owned by that same default owner. Any other owner is refused.
+/// There is no "any administrator" or "any group" case.
+pub(crate) fn owner_principal_accepted(owner_is_token_user: bool, owner_is_token_default_owner: bool) -> bool {
+    owner_is_token_user || owner_is_token_default_owner
+}
+
+#[cfg(test)]
+mod owner_rule_tests {
+    use super::owner_principal_accepted as accepted;
+
+    #[test]
+    fn the_token_user_is_accepted() {
+        assert!(accepted(true, false));
+    }
+
+    #[test]
+    fn the_default_owner_is_accepted_as_the_stated_exception() {
+        assert!(accepted(false, true));
+    }
+
+    #[test]
+    fn a_foreign_principal_is_refused() {
+        assert!(!accepted(false, false));
     }
 }
 
