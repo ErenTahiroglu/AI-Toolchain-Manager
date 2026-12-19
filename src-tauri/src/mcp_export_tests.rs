@@ -232,6 +232,7 @@ fn every_write_failure_maps_to_a_closed_code_without_paths_or_os_text() {
         (WriteError::DestinationRefused(FsError::NotFile), "CI_EXPORT_DESTINATION_REFUSED"),
         (WriteError::PublishedUnreadable(FsError::Io), "CI_EXPORT_PUBLISHED_UNVERIFIED"),
         (WriteError::PublishedMismatch, "CI_EXPORT_PUBLISHED_UNVERIFIED"),
+        (WriteError::PublishedFileNotOwnerOnly, "CI_EXPORT_PUBLISHED_UNVERIFIED"),
         (WriteError::InvalidInput, "CI_EXPORT_INTERNAL"),
         (WriteError::RetainedLimit, "CI_EXPORT_NOT_WRITTEN"),
     ];

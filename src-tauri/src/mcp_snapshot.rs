@@ -170,6 +170,9 @@ pub enum WriteError {
     PublishedUnreadable(FsError),
     /// The new file was moved into place, but it does not hold exactly the input. No rollback was made.
     PublishedMismatch,
+    /// R2-08 (Windows): the new file was moved into place, but its owner or its DACL is not the owner-only form that the reader requires.
+    /// No rollback was made; the file is not to be trusted and is not readable by the MCP server.
+    PublishedFileNotOwnerOnly,
     /// R2-03: the folder already holds [`MAX_RETAINED`] or more staging or moved-aside entries that this module keeps and never deletes by
     /// guess. Nothing was created. A person removes the leftovers they have checked.
     RetainedLimit,
@@ -280,6 +283,14 @@ pub fn write_file(anchor: &Dir, file: EvidenceFile, slot: Slot, bytes: &[u8]) ->
         publication: Publication::Published,
         displaced_kept: outcome == WriteOutcome::ReplacedOldKept,
     };
+    // R2-08 (Windows): the reader refuses a final file whose owner or DACL is not the owner-only form, so the writer reads the SAME facts from
+    // the published file and does not report success for a file that the reader would refuse. The creation request is not trusted.
+    #[cfg(windows)]
+    {
+        if folder.verify_file_owner_only(name).is_err() || fault::take(fault::Fault::FileNotOwnerOnly) {
+            return Err(after(WriteError::PublishedFileNotOwnerOnly));
+        }
+    }
     let published = if fault::take(fault::Fault::ReadBack) { Err(FsError::Io) } else { folder.read_file(name, MAX_SNAPSHOT_BYTES as u64) }
         .map_err(|e| after(WriteError::PublishedUnreadable(e)))?;
     if published != bytes || fault::take(fault::Fault::PublishedMismatch) {
@@ -456,6 +467,8 @@ pub(crate) mod fault {
         StageStat,
         /// The read-back after publication fails.
         ReadBack,
+        /// R2-08 (Windows): the final file's owner or DACL check fails.
+        FileNotOwnerOnly,
     }
 
     thread_local! {
@@ -502,6 +515,7 @@ mod fault {
         PublishedMismatch,
         StageStat,
         ReadBack,
+        FileNotOwnerOnly,
     }
 
     #[inline(always)]

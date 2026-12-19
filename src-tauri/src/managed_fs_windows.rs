@@ -139,6 +139,11 @@ const CHAIN_ACCESS: u32 = SYNCHRONIZE | FILE_READ_DATA | FILE_TRAVERSE | FILE_RE
 /// cannot write to (read-only share of a checkout, a locked-down ACL) can still be read. `DIR_ACCESS` (used by the writer paths) is unchanged.
 pub(crate) const READ_ANCHOR_ACCESS: u32 = SYNCHRONIZE | FILE_READ_DATA | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
 const OWNER_ONLY_SDDL: &str = "D:P(A;OICI;FA;;;OW)";
+/// R2-08: the DACL that a FILE created inside the owner-only folder has: only the inherited owner-rights ACE (`ID`). The same ACL reads
+/// back with or without the `AI` flag, so both texts are accepted and nothing else. The writer creates the file with an explicit owner and
+/// no DACL of its own, so it takes exactly this from the folder. The same pair is in `atm-mcp/src/snapshot_reader.rs`
+/// (`OWNER_ONLY_FILE_SDDLS`); a parity test compares them.
+const OWNER_ONLY_FILE_SDDLS: [&str; 2] = ["D:(A;ID;FA;;;OW)", "D:AI(A;ID;FA;;;OW)"];
 
 pub fn map_status(status: i32) -> FsError {
     match status as u32 {
@@ -316,6 +321,38 @@ fn token_sid_is(token: &TokenHandle, class: i32, sid: *mut c_void) -> Result<boo
     let token_sid = unsafe { *(buf.as_ptr() as *const *mut c_void) };
     // SAFETY: both SIDs are valid for this scope (one inside `buf`, one inside the caller's security descriptor).
     Ok(!token_sid.is_null() && unsafe { EqualSid(token_sid, sid) } != 0)
+}
+
+/// Reads the owner and the DACL of the object behind `h` (opened with READ_CONTROL). The DACL text must be one of `accepted` exactly, AND the
+/// owner must be this process's user.
+fn verify_owner_and_dacl(h: Handle, accepted: &[&str]) -> Result<(), FsError> {
+    let mut sd: *mut c_void = null_mut();
+    let mut dacl: *mut c_void = null_mut();
+    let mut owner: *mut c_void = null_mut();
+    // SAFETY: out-parameters are valid locals; `h` is a valid handle opened with READ_CONTROL. 5 = OWNER (1) | DACL (4).
+    let rc = unsafe { GetSecurityInfo(h, 1, 5, &mut owner, null_mut(), &mut dacl, null_mut(), &mut sd) };
+    if rc != 0 {
+        return Err(FsError::Denied);
+    }
+    let _free_sd = SecurityDescriptor(sd);
+    let mut out: *mut u16 = null_mut();
+    let mut len = 0u32;
+    // SAFETY: `sd` came from GetSecurityInfo; `out` receives a LocalAlloc'd wide string.
+    if unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 4, &mut out, &mut len) } == 0 {
+        return Err(FsError::Io);
+    }
+    let _free_str = SecurityDescriptor(out as *mut c_void);
+    // SAFETY: `out` points to `len` UTF-16 units (including the NUL) written by the call above.
+    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(out, len.saturating_sub(1) as usize) });
+    if !accepted.contains(&text.as_str()) {
+        return Err(FsError::Denied);
+    }
+    // `owner` points into `sd`, which is alive until `_free_sd` drops at the end of this function.
+    if owner_is_accepted_principal(owner)? {
+        Ok(())
+    } else {
+        Err(FsError::Denied)
+    }
 }
 
 fn owner_is_accepted_principal(owner: *mut c_void) -> Result<bool, FsError> {
@@ -499,33 +536,26 @@ impl DirImp {
     /// Reads the owner and the DACL back. The DACL must be exactly the owner-only protected form that was requested (CR-02), AND the owner
     /// must be this process's user (the same rule as the `atm-mcp` reader).
     pub fn verify_owner_only(&self) -> Result<(), FsError> {
-        let mut sd: *mut c_void = null_mut();
-        let mut dacl: *mut c_void = null_mut();
-        let mut owner: *mut c_void = null_mut();
-        // SAFETY: out-parameters are valid locals; `self.h` is a valid handle opened with READ_CONTROL. 5 = OWNER (1) | DACL (4).
-        let rc = unsafe { GetSecurityInfo(self.h, 1, 5, &mut owner, null_mut(), &mut dacl, null_mut(), &mut sd) };
-        if rc != 0 {
-            return Err(FsError::Denied);
-        }
-        let _free_sd = SecurityDescriptor(sd);
-        let mut out: *mut u16 = null_mut();
-        let mut len = 0u32;
-        // SAFETY: `sd` came from GetSecurityInfo; `out` receives a LocalAlloc'd wide string.
-        if unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 4, &mut out, &mut len) } == 0 {
-            return Err(FsError::Io);
-        }
-        let _free_str = SecurityDescriptor(out as *mut c_void);
-        // SAFETY: `out` points to `len` UTF-16 units (including the NUL) written by the call above.
-        let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(out, len.saturating_sub(1) as usize) });
-        if text != OWNER_ONLY_SDDL {
-            return Err(FsError::Denied);
-        }
-        // `owner` points into `sd`, which is alive until `_free_sd` drops at the end of this function.
-        if owner_is_accepted_principal(owner)? {
-            Ok(())
-        } else {
-            Err(FsError::Denied)
-        }
+        verify_owner_and_dacl(self.h, &[OWNER_ONLY_SDDL])
+    }
+
+    /// R2-08: the same check for the FINAL FILE below this folder, through a fresh handle opened relative to this folder (no link is
+    /// followed): the owner is this process's user and the DACL is one of [`OWNER_ONLY_FILE_SDDLS`]. What the creation request asked for is
+    /// not trusted: this reads what the file has now.
+    pub fn verify_file_owner_only(&self, name: &str) -> Result<(), FsError> {
+        let h = nt_open(
+            self.h,
+            &wide(name),
+            SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            0,
+            null(),
+        )?;
+        // SAFETY: the handle was just opened and is owned by no one else; `File` closes it on drop.
+        let file = unsafe { std::fs::File::from_raw_handle(h) };
+        verify_owner_and_dacl(std::os::windows::io::AsRawHandle::as_raw_handle(&file), &OWNER_ONLY_FILE_SDDLS)
     }
 
     pub fn create_file(&self, name: &str) -> Result<std::fs::File, FsError> {

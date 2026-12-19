@@ -1117,6 +1117,32 @@ fn r2_03_below_the_retained_limit_an_export_works() {
     assert_eq!(snap::write(&b.anchor, &payload_a()).unwrap().outcome, snap::WriteOutcome::Created);
 }
 
+/// R2-08 (Windows): the writer reads the owner and the DACL of the published file. A file that fails that check is reported as published and
+/// unverified (the reader would refuse it), never as a success.
+#[cfg(windows)]
+#[test]
+fn r2_08_a_published_file_that_fails_the_owner_dacl_check_is_not_a_success() {
+    let b = bed();
+    fault::arm(fault::Fault::FileNotOwnerOnly);
+    let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
+    fault::clear();
+    assert_eq!(f.error, WriteError::PublishedFileNotOwnerOnly);
+    assert_eq!(f.publication, snap::Publication::Published);
+    assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_PUBLISHED_UNVERIFIED");
+}
+
+/// R2-08 (Windows): every ordinary export passes the real owner and DACL check of its final file (the check itself, not a fault).
+#[cfg(windows)]
+#[test]
+fn r2_08_the_final_file_of_a_normal_export_has_the_owner_only_dacl() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    snap::write(&b.anchor, &payload_b()).unwrap(); // a replacement, too
+    let folder = b.anchor.child(SNAPSHOT_DIR).unwrap();
+    assert_eq!(folder.verify_file_owner_only(SNAPSHOT_FILE), Ok(()));
+    assert!(folder.verify_file_owner_only("not-there.json").is_err());
+}
+
 // ---- refusals: links, hard links, folders, permissions --------------------------------------------------------------------------
 
 #[test]

@@ -262,7 +262,7 @@ pub fn write_error(f: Failure) -> AppError {
             "CI_EXPORT_PREVIOUS_DISPLACED",
             "Yeni kayıt yerine konamadı ve önceki kayıt eski yerine geri konamadı. Kayıt yerinde değil ya da orada başka bir öğe var; yeniden dışa aktarın.",
         ),
-        (_, WriteError::PublishedUnreadable(_) | WriteError::PublishedMismatch) => (
+        (_, WriteError::PublishedUnreadable(_) | WriteError::PublishedMismatch | WriteError::PublishedFileNotOwnerOnly) => (
             "CI_EXPORT_PUBLISHED_UNVERIFIED",
             "Yeni kayıt yerine kondu ancak geri okunarak doğrulanamadı. Geri alma yapılmadı; bu kayda güvenmeyin ve yeniden dışa aktarın.",
         ),

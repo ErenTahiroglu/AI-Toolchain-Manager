@@ -55,3 +55,20 @@ ACL. New in this round: the evidence file must be owned by the effective user. m
 
 A foreign local group (`CodexSandboxUsers`) has write rights on profile ancestor folders on the author's machine. ATM checks were not
 weakened for it and contain no case for it.
+
+## Round 3 (R2-08): the final file's owner AND DACL (Windows)
+
+- Rule: the final evidence file is owned by the token user AND its DACL is exactly the inherited owner-rights ACE: `D:(A;ID;FA;;;OW)` or
+  `D:AI(A;ID;FA;;;OW)` (the same ACL, rendered with or without the auto-inherited flag). Any other DACL, including an extra reader or a
+  protected explicit ACE, is refused.
+- Measured on a Windows 11 account (author machine): a file created with an explicit owner descriptor inside a folder with
+  `D:P(A;OICI;FA;;;OW)` reads back as `D:(A;ID;FA;;;OW)`. Hosted CI measures the writer's own files (NtCreateFile) in the same way: the
+  writer reads the facts back after publication and reports `CI_EXPORT_PUBLISHED_UNVERIFIED` if they differ.
+- Reader: `snapshot_reader.rs` `is_owner_only_file` (owner + DACL on the open handle). Writer: `Dir::verify_file_owner_only`
+  (`managed_fs_windows.rs`), called after publication. The pair of texts is pinned equal by `parity.rs`.
+- Limits: same-user authenticity is not claimed (a program of the same user can rewrite the file and its ACL). The SDDL text is a string
+  comparison of a measured form, not a full effective-access evaluation. macOS keeps the owner check for the file and the 0700, no-allow-ACL
+  check for the folder; no stricter macOS file contract is claimed.
+- Existing folders: an existing group-owned (Administrators-owned) evidence folder or file still fails closed. Nothing is migrated,
+  recreated or deleted.
+

@@ -170,6 +170,8 @@ fn c2_reader_location_matches_the_desktop_writer() {
     assert_eq!(quoted(const_line(GUI_SNAPSHOT, "SNAPSHOT_DIR")), [r::SNAPSHOT_DIR]);
     assert_eq!(quoted(const_line(GUI_SNAPSHOT, "SNAPSHOT_FILE")), [r::SNAPSHOT_FILE]);
     assert_eq!(quoted(const_line(GUI_FS_WINDOWS, "OWNER_ONLY_SDDL")), [r::OWNER_ONLY_SDDL]);
+    // R2-08: the final file's accepted DACL texts are the same pair in the writer and in the reader.
+    assert_eq!(quoted(const_line(GUI_FS_WINDOWS, "OWNER_ONLY_FILE_SDDLS")), r::OWNER_ONLY_FILE_SDDLS);
     // RT-02: the desktop anchor is the shared per-user contract (+ identifier) unless ATM_DATA_DIR isolates it; never Tauri's
     // environment-dependent app_local_data_dir.
     let resolve = GUI_LIB.split("fn resolve_evidence_anchor").nth(1).expect("resolve_evidence_anchor").split("\n}").next().unwrap();
@@ -261,7 +263,12 @@ fn cr02_the_owner_rule_is_the_same_in_reader_and_writer() {
         text[start..=end].split_whitespace().collect::<Vec<_>>().join(" ")
     };
     assert_eq!(rule(&reader), rule(&writer), "reader and writer must apply the same owner rule");
-    assert!(writer.contains("GetSecurityInfo(self.h, 1, 5, &mut owner"), "the writer must read OWNER and DACL");
+    assert!(writer.contains("GetSecurityInfo(h, 1, 5, &mut owner"), "the writer must read OWNER and DACL");
+    // R2-08: the same read is applied to the final file, through its own handle
+    assert!(
+        writer.contains("pub fn verify_file_owner_only(") && writer.contains("&OWNER_ONLY_FILE_SDDLS"),
+        "the writer checks the final file"
+    );
     assert!(writer.contains("TOKEN_USER_CLASS") && writer.contains("owner_is_accepted_principal(owner)"));
     assert!(writer.contains("fn owner_descriptor(") && writer.contains("explicit owner"), "creation sets the owner explicitly");
     assert!(reader.contains("TOKEN_USER_CLASS"));

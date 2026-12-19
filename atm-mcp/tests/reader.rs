@@ -156,9 +156,14 @@ mod owned {
     }
 
     pub fn write(path: &Path, bytes: &[u8]) {
+        write_with_dacl(path, bytes, "");
+    }
+
+    /// A file whose DACL is given explicitly (R2-08 negative cases). An empty text inherits the folder's DACL.
+    pub fn write_with_dacl(path: &Path, bytes: &[u8], dacl: &str) {
         let w = wide(path);
         // SAFETY: `w` is NUL-terminated; CREATE_ALWAYS (2) with GENERIC_WRITE (0x4000_0000); the handle is closed once.
-        with_descriptor("", |sa| unsafe {
+        with_descriptor(dacl, |sa| unsafe {
             let h = CreateFileW(w.as_ptr(), 0x4000_0000, 0, sa, 2, 0x80, std::ptr::null_mut());
             assert!(h as isize != -1, "CreateFileW");
             let mut done = 0u32;
@@ -499,4 +504,31 @@ fn rt07_the_status_file_is_read_by_the_same_reader_and_only_under_its_own_name()
         return;
     }
     assert_eq!(read(&b), Err(ReadFailure::HardLinked));
+}
+
+/// R2-08 (Windows): the final file must have the owner-only file DACL, not only the right owner. A file with a DACL of its own that is not
+/// the inherited owner-rights ACE is refused, even though it is owned by this user and sits in a correct folder.
+#[cfg(windows)]
+#[test]
+fn r2_08_a_final_file_with_another_dacl_is_refused() {
+    for (label, dacl) in [
+        ("protected, explicit owner ACE (not the inherited ACE)", "D:P(A;;FA;;;OW)"),
+        ("protected, with an extra reader (Everyone)", "D:P(A;;FA;;;OW)(A;;FR;;;WD)"),
+        ("protected, empty DACL (nobody)", "D:P"),
+    ] {
+        let b = Base::new();
+        b.ready();
+        owned::write_with_dacl(&b.file(), GOOD, dacl);
+        // an empty DACL may not even be openable (a closed ReadFailed); every case is a refusal and no byte is returned
+        assert!(matches!(b.read(), Err(ReadFailure::PathRefused | ReadFailure::ReadFailed)), "{label}: {:?}", b.read());
+    }
+}
+
+/// R2-08 (Windows): the inherited owner-only DACL is accepted (the same case as every good fixture, named here as the positive pair).
+#[cfg(windows)]
+#[test]
+fn r2_08_a_final_file_with_the_inherited_owner_only_dacl_is_read() {
+    let b = Base::new();
+    b.with_file(GOOD);
+    assert_eq!(b.read().as_deref(), Ok(GOOD));
 }

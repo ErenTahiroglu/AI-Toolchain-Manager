@@ -397,6 +397,17 @@ impl Dir {
         self.imp.verify_owner_only().is_ok()
     }
 
+    /// R2-08 (Windows): confirms that the file `name` below this folder is owned by this process's user and has exactly the owner-only
+    /// file DACL, read from the file as it is NOW. On macOS no equivalent contract is claimed for files: the folder is owner-only, and
+    /// the reader checks the file's owner (see `docs/mcp60/LOCATION_AND_PRINCIPAL_RULES.md`).
+    #[cfg(windows)]
+    pub fn verify_file_owner_only(&self, name: &str) -> Result<(), FsError> {
+        if !valid_name(name) {
+            return Err(FsError::InvalidName);
+        }
+        self.imp.verify_file_owner_only(name)
+    }
+
     pub fn create_file(&self, name: &str) -> Result<FileH, FsError> {
         if !valid_name(name) {
             return Err(FsError::InvalidName);

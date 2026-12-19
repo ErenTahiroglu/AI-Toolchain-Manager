@@ -58,6 +58,11 @@ impl EvidenceFile {
 }
 /// The exact protected DACL the desktop writer sets on `mcp-evidence` (same text as `src-tauri/src/managed_fs_windows.rs`).
 pub const OWNER_ONLY_SDDL: &str = "D:P(A;OICI;FA;;;OW)";
+/// R2-08 (Windows): the DACL that a file created in that folder has: ONE inherited owner-rights ACE (`ID`), nothing else. The same ACL is
+/// rendered with or without the `AI` (auto-inherited) flag, depending on how the file was created, so both texts are accepted and nothing
+/// else is (same pair as the desktop writer's `OWNER_ONLY_FILE_SDDLS`; a parity test compares them). Measured: a file that is created
+/// with an explicit owner descriptor in a folder with `OWNER_ONLY_SDDL` reads back as the first text.
+pub const OWNER_ONLY_FILE_SDDLS: [&str; 2] = ["D:(A;ID;FA;;;OW)", "D:AI(A;ID;FA;;;OW)"];
 /// Read at most this many bytes. One more than the C0 limit, so an oversized file is seen as oversized and not cut.
 const READ_LIMIT: u64 = crate::snapshot::MAX_SNAPSHOT_BYTES as u64 + 1;
 
@@ -193,7 +198,7 @@ pub fn read_file_under(base: &Path, which: EvidenceFile, observe: &mut dyn FnMut
         return Err(ReadFailure::HardLinked);
     }
     // CR-02: the final file must belong to the same principal rule as its folder (a foreign owner is refused like any refused path).
-    if !os::is_owned_by_principal(&file)? {
+    if !os::is_owner_only_file(&file)? {
         return Err(ReadFailure::PathRefused);
     }
     if first.volume != os::handle_identity(&dir)?.volume || !os::is_local(&file)? {
@@ -692,22 +697,18 @@ mod os {
         Ok(!token_sid.is_null() && unsafe { EqualSid(token_sid, sid) } != 0)
     }
 
-    /// CR-02: the file's owner satisfies the same principal rule as the evidence folder (this process's user).
-    pub fn is_owned_by_principal(f: &File) -> Result<bool, ReadFailure> {
-        let mut owner: *mut c_void = null_mut();
-        let mut sd: *mut c_void = null_mut();
-        // SAFETY: valid handle opened with READ_CONTROL; 1 = OWNER_SECURITY_INFORMATION; unused out-parameters are null.
-        let rc = unsafe { GetSecurityInfo(f.as_raw_handle(), 1, 1, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd) };
-        let _sd = LocalBuf(sd);
-        if rc != 0 || sd.is_null() || owner.is_null() {
-            return Err(ReadFailure::ReadFailed);
-        }
-        let token = process_token(TOKEN_QUERY).ok_or(ReadFailure::ReadFailed)?;
-        Ok(super::owner_principal_accepted(token_sid_is(&token, TOKEN_USER_CLASS, owner)?))
+    /// CR-02 and R2-08: the final file has the same owner rule as the evidence folder (this process's user) AND exactly the owner-only file
+    /// DACL (`OWNER_ONLY_FILE_SDDLS`), read from the open handle now.
+    pub fn is_owner_only_file(f: &File) -> Result<bool, ReadFailure> {
+        owner_and_dacl_are(f, &super::OWNER_ONLY_FILE_SDDLS)
     }
 
     /// Exact rule: the owner is this process's user AND the DACL rendered as SDDL equals `OWNER_ONLY_SDDL`.
     pub fn is_owner_only(dir: &File) -> Result<bool, ReadFailure> {
+        owner_and_dacl_are(dir, &[OWNER_ONLY_SDDL])
+    }
+
+    fn owner_and_dacl_are(dir: &File, accepted: &[&str]) -> Result<bool, ReadFailure> {
         let mut owner: *mut c_void = null_mut();
         let mut dacl: *mut c_void = null_mut();
         let mut sd: *mut c_void = null_mut();
@@ -742,7 +743,7 @@ mod os {
         }
         // SAFETY: `text` points to `len` initialized units written by the call above; the trailing NUL is excluded.
         let units = unsafe { std::slice::from_raw_parts(text, (len as usize).saturating_sub(1)) };
-        Ok(String::from_utf16_lossy(units) == OWNER_ONLY_SDDL)
+        Ok(accepted.contains(&String::from_utf16_lossy(units).as_str()))
     }
 }
 
@@ -970,8 +971,9 @@ mod os {
         Ok(found)
     }
 
-    /// CR-02: the file is owned by the effective user (the folder rule requires the same owner).
-    pub fn is_owned_by_principal(f: &File) -> Result<bool, ReadFailure> {
+    /// CR-02: the file is owned by the effective user (the folder rule requires the same owner). No stricter file contract is claimed on
+    /// macOS: the evidence folder is owner-only, and a file mode or ACL check of the final file is not part of this contract.
+    pub fn is_owner_only_file(f: &File) -> Result<bool, ReadFailure> {
         let m = f.metadata().map_err(|_| ReadFailure::ReadFailed)?;
         // SAFETY: geteuid has no preconditions and cannot fail.
         Ok(m.uid() == unsafe { geteuid() })
@@ -1022,7 +1024,7 @@ mod os {
     pub fn is_local(_: &File) -> Result<bool, ReadFailure> {
         Err(ReadFailure::LocationUnavailable)
     }
-    pub fn is_owned_by_principal(_: &File) -> Result<bool, ReadFailure> {
+    pub fn is_owner_only_file(_: &File) -> Result<bool, ReadFailure> {
         Err(ReadFailure::LocationUnavailable)
     }
     pub fn is_owner_only(_: &File) -> Result<bool, ReadFailure> {
