@@ -29,7 +29,7 @@ class MsixProbeContract(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         start = text.index("Phase 7 MSIX prototype")
         step = text[start:text.index("Existing Python contract checks")]
-        for needle in ("id: msix", "-DeleteKey", "key_file_present", "owned_file_present", "Remove-Item -Recurse -Force -ErrorAction Stop $work",
+        for needle in ("id: msix", "$cngKey.Delete()", "key_file_present", "owned_file_present", "Remove-Item -Recurse -Force -ErrorAction Stop $work",
                        "-not $cleanupOk", "exit 1"):
             self.assertIn(needle, step)
         self.assertNotIn("SilentlyContinue \"Cert:", step, "no silent removal of a certificate entry")

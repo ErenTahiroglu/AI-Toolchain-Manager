@@ -159,6 +159,7 @@ jobs:
           $subject = 'CN=ATM MCP Prototype'
           $cert = $null
           $keyFile = $null
+          $cngKey = $null
           $imported = $false
           $probe = 1
           $cleanupOk = $false
@@ -176,6 +177,7 @@ jobs:
             # the key container file that this certificate created (CNG): recorded now so the cleanup can verify that it is gone
             $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
             if ($rsa -and $rsa.Key -and $rsa.Key.UniqueName) {
+              $cngKey = $rsa.Key
               $keyFile = Get-ChildItem -Path (Join-Path $env:APPDATA 'Microsoft\Crypto\Keys') -Filter $rsa.Key.UniqueName -Force -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
             }
             Write-Output "MSIX_PROTOTYPE key_file_recorded=$([bool]$keyFile)"
@@ -201,9 +203,11 @@ jobs:
               $owned = Get-AppxPackage -Name $identity | Where-Object { $_.Publisher -eq $subject }
               if ($owned) { $owned | Remove-AppxPackage -ErrorAction Stop }
             } catch { $problems.Add('package_remove') }
+            # the key is deleted through its own key object (the provider's -DeleteKey did not remove it on the hosted runner, run 50519588268)
+            try { if ($cngKey) { $cngKey.Delete() } } catch { $problems.Add("key_delete_$($_.Exception.GetType().Name)") }
             if ($cert) {
               try { if (Test-Path "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)") { Remove-Item -Force -ErrorAction Stop "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)" } } catch { $problems.Add('trusted_people_remove') }
-              try { if (Test-Path "Cert:\CurrentUser\My\$($cert.Thumbprint)") { Remove-Item -Force -DeleteKey -ErrorAction Stop "Cert:\CurrentUser\My\$($cert.Thumbprint)" } } catch { $problems.Add('my_store_remove_with_key') }
+              try { if (Test-Path "Cert:\CurrentUser\My\$($cert.Thumbprint)") { Remove-Item -Force -ErrorAction Stop "Cert:\CurrentUser\My\$($cert.Thumbprint)" } } catch { $problems.Add("my_store_remove_$($_.Exception.GetType().Name)") }
             }
             try { if (Test-Path $work) { Remove-Item -Recurse -Force -ErrorAction Stop $work } } catch { $problems.Add('work_folder_remove') }
             # verify, do not assume
