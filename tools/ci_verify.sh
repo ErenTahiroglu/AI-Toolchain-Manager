@@ -48,7 +48,8 @@ require_ok() { # <log> <name>...
   local log="$1"; shift
   local name
   for name in "$@"; do
-    strip_cr < "$log" | grep -qE "^test .*${name} \.\.\. ok$" || fail "required test did not run and pass: $name ($log)"
+    # No `grep -q` in a pipeline: it exits at the first match, the upstream `tr` then dies of SIGPIPE, and `pipefail` reports a failure.
+    strip_cr < "$log" | grep -E "^test .*${name} \.\.\. ok$" >/dev/null || fail "required test did not run and pass: $name ($log)"
   done
 }
 
@@ -57,7 +58,7 @@ suite_total() { # <log> <label>
   local failed
   failed=$(strip_cr < "$1" | grep -E '^test result:' | awk '{f+=$6} END {print f+0}')
   [ "$failed" -eq 0 ] || fail "$2: $failed failed test(s)"
-  strip_cr < "$1" | grep -qE '^test result:' || fail "$2: no test result line (nothing ran)"
+  strip_cr < "$1" | grep -E '^test result:' >/dev/null || fail "$2: no test result line (nothing ran)"
 }
 
 stage_preflight() {
@@ -87,7 +88,7 @@ stage_desktop() {
   cargo test --locked --no-fail-fast --target "$TARGET" 2>&1 | tee "$LOG/desktop-tests.log"
   [ "${PIPESTATUS[0]}" -eq 0 ] || fail "desktop tests"
   suite_total "$LOG/desktop-tests.log" DESKTOP_SUITE_TOTAL
-  if strip_cr < "$LOG/desktop-tests.log" | grep -q 'NOT_RUN'; then strip_cr < "$LOG/desktop-tests.log" | grep -B2 'NOT_RUN'; fail "NOT_RUN markers present: not a pass"; fi
+  if strip_cr < "$LOG/desktop-tests.log" | grep 'NOT_RUN' >/dev/null; then strip_cr < "$LOG/desktop-tests.log" | grep -B2 'NOT_RUN'; fail "NOT_RUN markers present: not a pass"; fi
 }
 
 stage_mcp() {

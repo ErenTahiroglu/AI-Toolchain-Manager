@@ -157,6 +157,8 @@ pub fn utc_text(unix: i64) -> Option<String> {
 }
 
 impl ExportService {
+    /// Test-only: production always starts with a chosen location (`with_location`), so this has no non-test caller.
+    #[cfg(test)]
     pub fn new(anchor: Option<PathBuf>) -> ExportService {
         ExportService { last: Arc::new(Mutex::new(None)), anchor, mode: LocationMode::Native }
     }
