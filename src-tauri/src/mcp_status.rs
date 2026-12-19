@@ -35,7 +35,7 @@ pub const ROLLBACK_STATUSES: [&str; 4] = ["not_needed", "restored", "partial", "
 /// The closed list of result codes a record may carry (review N1). Identical to `atm-mcp/src/status.rs` `STATUS_CODES` (a parity test
 /// compares them). A desktop code outside the list is written as its family (`installed_state_mismatch`, `root_state_unexpected`,
 /// `fs_other`, `pilot_other`) or as `other`. No caller text reaches the record.
-pub const STATUS_CODES: [&str; 45] = [
+pub const STATUS_CODES: [&str; 46] = [
     "consent_bad_identifier",
     "consent_unknown",
     "consent_already_used",
@@ -44,6 +44,7 @@ pub const STATUS_CODES: [&str; 45] = [
     "consent_superseded",
     "consent_preview_changed",
     "consent_not_acknowledged",
+    "confirmation_policy_denied",
     "consent_binding_mismatch",
     "consent_actor_mismatch",
     "mcp_proposal_bad_shape",

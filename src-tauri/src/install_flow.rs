@@ -498,6 +498,7 @@ fn refusal_text(code: &str) -> String {
         "consent_superseded" => "Bu araç için daha yeni bir önizleme açıldı; eskisi geçersiz.",
         "consent_preview_changed" => "Onaylanan önizleme, uygulamanın elindeki önizlemeyle aynı değil. Hiçbir şey yapılmadı.",
         "consent_not_acknowledged" => "Açık onay verilmedi. Hiçbir şey yapılmadı.",
+        "confirmation_policy_denied" => "Onay ilkesi bu işleme izin vermedi. Hiçbir şey yapılmadı. Önizlemeyi yeniden açın.",
         "mcp_proposal_bad_shape" | "mcp_proposal_unsupported_operation" | "mcp_proposal_mismatch" | "mcp_proposal_not_proposable" => {
             "MCP önerisi bu önizlemeyle eşleşmiyor (başka araç, işlem, katalog verisi veya platform). Hiçbir şey önerilmedi ve yapılmadı."
         }
@@ -553,6 +554,9 @@ pub struct InstallService {
     /// Tools this process is working on right now (so "installing" is told from "left unfinished by a crash").
     busy: Mutex<HashSet<String>>,
     last: Mutex<HashMap<String, InstallResult>>,
+    /// T8: the confirmation policy. Until onboarding and storage exist (not built in this round) it is the in-memory D1 default, which is
+    /// what this flow always did: one native confirmation, with an explicit acknowledgement, for every operation.
+    policy: Mutex<crate::confirmation_policy::Record>,
     #[cfg(test)]
     pub(crate) fault: Option<FaultHook>,
     /// RT-07 (review B1): where the MCP status record may be written. It exists in TEST builds only; every other build answers
@@ -648,6 +652,7 @@ impl InstallService {
             clock,
             busy: Mutex::new(HashSet::new()),
             last: Mutex::new(HashMap::new()),
+            policy: Mutex::new(Self::default_policy()),
             #[cfg(test)]
             fault: None,
             #[cfg(test)]
@@ -662,6 +667,42 @@ impl InstallService {
 
     fn now(&self) -> DateTime<Utc> {
         (self.clock)()
+    }
+
+    /// T8: D1 Standard, chosen by the person at the desktop (the only origin that may onboard). A failure here is fail-closed.
+    fn default_policy() -> crate::confirmation_policy::Record {
+        use crate::confirmation_policy::{onboard, Mode, Origin, Record};
+        onboard(&Record::Missing, Origin::LocalHuman, Mode::D1Standard).unwrap_or(Record::Corrupt)
+    }
+
+    /// T8: the policy decides before anything else is done for a confirmed offer. This call IS the per-operation native confirmation
+    /// (it carries the explicit acknowledgement); the platform user verification does not exist yet, so D2 denies. Real operations are
+    /// closed separately (`production_adapter_not_enabled`); this gate states `real_operation: false` because it only handles the synthetic flow.
+    fn policy_gate(&self, b: &Binding) -> Result<(), &'static str> {
+        use crate::confirmation_policy::{decide, Confirmation, Decision, Op, Request};
+        let op = match b.action {
+            Action::Install | Action::Update => Op::Install,
+            Action::Uninstall => Op::Remove,
+        };
+        let Ok(mut rec) = self.policy.lock() else { return Err("confirmation_policy_denied") };
+        let request = Request {
+            catalog_id: &b.tool_id,
+            operation: op,
+            now: self.now().timestamp(),
+            real_operation: false,
+            confirmation: Confirmation { per_operation_native: true, platform_user_verification: false },
+        };
+        let outcome = decide(&rec, &request);
+        *rec = outcome.next;
+        match outcome.decision {
+            Decision::Allow(_) => Ok(()),
+            Decision::Deny(_) => Err("confirmation_policy_denied"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_policy_for_test(&self, rec: crate::confirmation_policy::Record) {
+        *self.policy.lock().unwrap() = rec;
     }
 
     // ---- identity and the manager's folder ----------------------------------------------------------------------------
@@ -1436,6 +1477,17 @@ impl InstallService {
             }
         };
         let b = grant.binding().clone();
+        // T8: the confirmation policy decides first. The offer is already used, so a denial needs a new preview.
+        if let Err(code) = self.policy_gate(&b) {
+            let recorded = Self::with_conn(db, |c| {
+                Self::audit(
+                    c,
+                    NewEvent::plain("approve", "blocked", "install-confirmation", Some(leak(upper(code))), "human-review", "user"),
+                )
+            })
+            .unwrap_or(false);
+            return Self::with_row(Self::refuse(code, Some(b.action), Some(&b.tool_id)), recorded);
+        }
         let result = self.confirm_granted(db, grant, &b);
         // RT-07: after the answer is final (and remembered), the MCP status record; it never changes the answer's outcome or audit flag
         self.report_to_mcp(&b, result)

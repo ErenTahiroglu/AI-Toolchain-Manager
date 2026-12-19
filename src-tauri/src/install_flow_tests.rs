@@ -1617,3 +1617,43 @@ fn rt07_e2e_chain_2_desktop() {
         r.receipt.as_ref().unwrap().receipt_digest
     );
 }
+
+// ---- T8: the confirmation policy gate in `confirm` ---------------------------------------------------------------------------------
+
+#[test]
+fn t8_a_policy_that_is_not_active_or_is_stricter_than_this_flow_denies_before_anything_is_done() {
+    use crate::confirmation_policy::{onboard, Mode, Origin, Record};
+    let d2 = onboard(&Record::Missing, Origin::LocalHuman, Mode::D2Enhanced).unwrap();
+    for (name, rec) in [
+        ("missing", Record::Missing),
+        ("corrupt", Record::Corrupt),
+        ("unsupported", Record::Unsupported { version: 7 }),
+        ("revoked", Record::Revoked),
+        ("d2", d2),
+    ] {
+        let l = lab();
+        l.svc.set_policy_for_test(rec);
+        let p = l.preview(HELLO, Action::Install);
+        let r = l
+            .svc
+            .confirm(&l.db, &ConfirmRequest { offer_id: p.offer_id.clone(), preview_digest: p.preview_digest.clone(), acknowledged: true });
+        assert_eq!((r.outcome.as_str(), code(&r)), ("refused", "confirmation_policy_denied"), "{name}");
+        assert!(r.receipt.is_none(), "{name}: no receipt");
+        assert!(!l.data.join("atm-managed").exists(), "{name}: nothing was created");
+        // the offer is used: the same confirmation cannot be retried
+        let again = l
+            .svc
+            .confirm(&l.db, &ConfirmRequest { offer_id: p.offer_id.clone(), preview_digest: p.preview_digest.clone(), acknowledged: true });
+        assert_eq!(code(&again), "consent_already_used", "{name}");
+    }
+}
+
+#[test]
+fn t8_the_default_policy_is_d1_and_keeps_the_existing_behaviour() {
+    let l = lab();
+    let p = l.preview(HELLO, Action::Install);
+    let r = l
+        .svc
+        .confirm(&l.db, &ConfirmRequest { offer_id: p.offer_id.clone(), preview_digest: p.preview_digest.clone(), acknowledged: true });
+    assert_ne!(code(&r), "confirmation_policy_denied", "D1 allows what the flow allowed before");
+}

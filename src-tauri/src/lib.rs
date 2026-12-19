@@ -36,6 +36,9 @@ mod commands;
 mod config02c_support;
 #[cfg(test)]
 mod config_txn;
+mod confirmation_policy;
+#[cfg(test)]
+mod confirmation_policy_tests;
 mod consent;
 mod crash;
 mod db;

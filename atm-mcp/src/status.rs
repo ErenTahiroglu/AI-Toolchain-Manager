@@ -19,7 +19,7 @@ pub const OUTCOMES: [&str; 5] = ["COMPLETED", "ALREADY_APPLIED", "FAILED", "REFU
 pub const ROLLBACK_STATUSES: [&str; 4] = ["not_needed", "restored", "partial", "failed"];
 
 /// The closed result codes; identical to `src-tauri/src/mcp_status.rs` (`tests/parity.rs` compares the two lists).
-pub const STATUS_CODES: [&str; 45] = [
+pub const STATUS_CODES: [&str; 46] = [
     "consent_bad_identifier",
     "consent_unknown",
     "consent_already_used",
@@ -28,6 +28,7 @@ pub const STATUS_CODES: [&str; 45] = [
     "consent_superseded",
     "consent_preview_changed",
     "consent_not_acknowledged",
+    "confirmation_policy_denied",
     "consent_binding_mismatch",
     "consent_actor_mismatch",
     "mcp_proposal_bad_shape",

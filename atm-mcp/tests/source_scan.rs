@@ -372,3 +372,20 @@ fn cr04_the_optimized_build_guard_does_not_depend_on_debug_assertions() {
     assert!(code.contains("CARGO_FEATURE_SYNTHETIC_E2E") && code.contains("OPT_LEVEL") && code.contains("PROFILE"));
     assert!(!code.contains("debug_assertions"));
 }
+
+/// T8: the MCP server has no way to read or change the confirmation policy. The policy lives in the desktop crate only.
+#[test]
+fn t8_the_mcp_server_contains_no_confirmation_policy_surface() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for entry in std::fs::read_dir(&root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "rs") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for needle in
+                ["mod confirmation_policy", "confirmation_policy::", "D0NoAdditional", "fn set_mode", "fn revoke_policy", "fn onboard"]
+            {
+                assert!(!text.contains(needle), "{} must not mention {needle}", path.file_name().unwrap().to_string_lossy());
+            }
+        }
+    }
+}
