@@ -1588,12 +1588,12 @@ fn rt07_a_failed_record_write_never_changes_the_answer() {
 /// RT-07 end-to-end, step 2 of 3 (CI only, `#[ignore]`, run by exact name). Step 1 (`atm-mcp` `e2e_chain_1_propose`) asked the REAL MCP
 /// binary for a proposal of `synthetic-hello` and passed its selector in `ATM_E2E_SELECTOR`. Here the desktop opens the preview with that
 /// selector, the test confirms it, the synthetic transaction runs in a temporary data folder, and the status record is CREATED (never
-/// replaced) in the runner's real application folder, which `e2e_guard` derives from the OS identity and allows on the hosted runner
-/// account only. Step 3 (`e2e_chain_3_status`) reads it back through the real MCP binary.
+/// replaced) in the application folder of the DISPOSABLE ROOT (CR-04: `ATM_E2E_DISPOSABLE_ROOT`, checked by `e2e_guard`; the account's real
+/// application folder is never used). Step 3 (`e2e_chain_3_status`) reads it back through the real MCP binary.
 #[test]
-#[ignore = "CI end-to-end step only: GitHub-hosted runner account, see e2e_guard"]
+#[ignore = "CI end-to-end step only: disposable root on a GitHub-hosted runner, see e2e_guard"]
 fn rt07_e2e_chain_2_desktop() {
-    let anchor = crate::e2e_guard::real_anchor_or_panic();
+    let anchor = crate::e2e_guard::reopen_anchor_or_panic();
     let selector = std::env::var("ATM_E2E_SELECTOR").unwrap_or_default();
     assert!(crate::mcp_proposal::is_digest(&selector), "E2E_CHAIN_NO_SELECTOR");
     crate::e2e_guard::ensure_app_folder(&anchor);

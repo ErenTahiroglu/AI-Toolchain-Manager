@@ -44,6 +44,8 @@ mod diagnostics;
 mod discovery;
 mod discovery_probe;
 #[cfg(test)]
+mod e2e_disposable;
+#[cfg(test)]
 mod e2e_guard;
 mod ece_ci;
 mod ece_ci_live;

@@ -382,14 +382,15 @@ fn the_assessment_and_the_export_share_one_single_flight_token() {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // CI-only end-to-end step (master order Phase 2.4). Run explicitly by exact name on a GitHub-hosted runner with ATM_E2E_RUN_ID set.
-// RT-07 (review B2): the anchor is no longer taken from the environment. `e2e_guard` derives it from the OS identity and refuses
-// anywhere but the hosted runner account; the snapshot must be absent before and created (never replaced) by this step.
+// CR-04: the chain writes only inside a disposable root that the workflow creates under the runner's temporary folder
+// (`ATM_E2E_DISPOSABLE_ROOT`, checked by `e2e_guard`). It never touches the account's real application folder. The snapshot must be
+// absent before and created (never replaced) by this step.
 // ---------------------------------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "CI end-to-end step only: GitHub-hosted runner account, see e2e_guard"]
+#[ignore = "CI end-to-end step only: disposable root on a GitHub-hosted runner, see e2e_guard"]
 fn e2e_export_writes_the_snapshot_for_the_mcp_reader() {
-    let anchor = crate::e2e_guard::real_anchor_or_panic();
+    let anchor = crate::e2e_guard::disposable_anchor_or_panic();
     crate::e2e_guard::ensure_app_folder(&anchor);
     assert!(!anchor.join(SNAPSHOT_DIR).join(SNAPSHOT_FILE).exists(), "E2E_GUARD_SNAPSHOT_ALREADY_PRESENT");
     let now = chrono::Utc::now().timestamp();
@@ -397,14 +398,14 @@ fn e2e_export_writes_the_snapshot_for_the_mcp_reader() {
     let id = s.recorder().record(request(), passed(), now);
     let p = s.prepare(&shown(&id), now).unwrap();
     // review MINOR 3: the real serializer output, written CREATE-ONLY (an entry that appears after the check is refused, never replaced)
-    let dir = Dir::open_anchor(s.anchor().unwrap()).expect("the runner's application folder");
+    let dir = Dir::open_anchor(s.anchor().unwrap()).expect("the application folder inside the disposable root");
     let written = crate::mcp_snapshot::write_file(
         &dir,
         crate::mcp_snapshot::EvidenceFile::CheckpointSnapshot,
         crate::mcp_snapshot::Slot::CreateOnly,
         &p.bytes,
     )
-    .expect("export into the runner's local application folder");
+    .expect("export into the disposable root");
     let r = result_of(written, p.recorded_at_unix).unwrap();
     assert_eq!(r.outcome, ExportOutcome::Created, "the step creates the snapshot; it never replaces one");
     println!(

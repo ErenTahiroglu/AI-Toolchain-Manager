@@ -136,6 +136,51 @@ stage_mcp_evidence() {
   echo "MCP_EVIDENCE_OK target=$TARGET"
 }
 
+stage_e2e() {
+  # CR-04 / CR-06: the desktop-to-MCP chain in a DISPOSABLE ROOT below the runner's temporary folder. The account's real application folder
+  # is never read or written. Hosted runners only: the workflow condition and this check both say so.
+  [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] || fail "the end-to-end chain runs only on a GitHub-hosted runner"
+  [ -n "${RUNNER_TEMP:-}" ] && [ -n "${GITHUB_RUN_ID:-}" ] || fail "RUNNER_TEMP and GITHUB_RUN_ID are required"
+  local root="$RUNNER_TEMP/atm-e2e-$GITHUB_RUN_ID"
+  case "$root" in "$RUNNER_TEMP"/atm-e2e-[0-9]*) ;; *) fail "unexpected disposable root name" ;; esac
+  [ ! -e "$root" ] || fail "the disposable root already exists"
+  mkdir "$root"
+  if command -v cygpath >/dev/null 2>&1; then ATM_E2E_DISPOSABLE_ROOT="$(cygpath -w "$root")"; else ATM_E2E_DISPOSABLE_ROOT="$root"; fi
+  export ATM_E2E_DISPOSABLE_ROOT
+  local out="$LOG/e2e"; mkdir -p "$out"
+  local rc=0
+  e2e_chain "$out" || rc=$?
+  rm -rf "$root"
+  [ ! -e "$root" ] || fail "the disposable root was not removed"
+  [ "$rc" -eq 0 ] || fail "the end-to-end chain failed (status $rc)"
+  echo "E2E_CHAIN_OK target=$TARGET root=disposable removed=true"
+}
+
+e2e_chain() { # <log dir>; runs in a subshell-free function so that `fail` ends the stage
+  local out="$1" SEL PLAN OPID LINE
+  (cd "$ROOT/src-tauri" && cargo test --locked --target "$TARGET" --lib e2e_export_writes_the_snapshot_for_the_mcp_reader -- --ignored --show-output) 2>&1 | tee "$out/export.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
+  strip_cr < "$out/export.log" | grep -E '^E2E_EXPORT outcome=Created ' || { echo "E2E export did not create the snapshot"; return 1; }
+  (cd "$ROOT/atm-mcp" && cargo test --locked --target "$TARGET" --test e2e -- --ignored --show-output) 2>&1 | tee "$out/mcp.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
+  strip_cr < "$out/mcp.log" | grep -E '^E2E_MCP snapshotStatus=DESKTOP_REPORTED ' || { echo "the reader did not report the exported snapshot"; return 1; }
+  cd "$ROOT/atm-mcp"
+  cargo test --locked --target "$TARGET" --features synthetic-e2e --test e2e_chain e2e_chain_1_propose -- --ignored --exact --show-output 2>&1 | tee "$out/chain1.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
+  SEL="$(strip_cr < "$out/chain1.log" | sed -n 's/^E2E_CHAIN_SELECTOR=\([0-9a-f]\{64\}\)$/\1/p' | head -n 1)"
+  [ "${#SEL}" -eq 64 ] || { echo "no selector from step 1"; return 1; }
+  (cd "$ROOT/src-tauri" && ATM_E2E_SELECTOR="$SEL" cargo test --locked --target "$TARGET" --lib rt07_e2e_chain_2_desktop -- --ignored --show-output) 2>&1 | tee "$out/chain2.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
+  LINE="$(strip_cr < "$out/chain2.log" | grep -E '^E2E_CHAIN_DESKTOP write=WRITTEN outcome=COMPLETED ' | head -n 1 || true)"
+  [ -n "$LINE" ] || { echo "the desktop step did not write the record"; return 1; }
+  PLAN="$(echo "$LINE" | sed -n 's/.* planReference=\([0-9a-f]\{64\}\) .*/\1/p')"
+  OPID="$(echo "$LINE" | sed -n 's/.* operationId=\([0-9a-f]\{32\}\) .*/\1/p')"
+  [ "${#PLAN}" -eq 64 ] && [ "${#OPID}" -eq 32 ] || { echo "plan reference or operation id missing"; return 1; }
+  ATM_E2E_SELECTOR="$SEL" ATM_E2E_PLAN_REFERENCE="$PLAN" ATM_E2E_OPERATION_ID="$OPID" cargo test --locked --target "$TARGET" --features synthetic-e2e --test e2e_chain e2e_chain_3_status -- --ignored --exact --show-output 2>&1 | tee "$out/chain3.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
+  strip_cr < "$out/chain3.log" | grep -E '^E2E_CHAIN_STATUS statusState=DESKTOP_REPORTED outcome=COMPLETED planMatches=true operationMatches=true mismatchReason=STATUS_PROPOSAL_MISMATCH$' || { echo "the reader did not report the bound record"; return 1; }
+}
+
 stage_mcp_release() {
   cd "$ROOT/atm-mcp"
   cargo build --locked --release --target "$TARGET"
@@ -176,8 +221,9 @@ case "${1:-}" in
   desktop) stage_desktop ;;
   mcp) stage_mcp ;;
   mcp-evidence) stage_mcp_evidence ;;
+  e2e) stage_e2e ;;
   mcp-release) stage_mcp_release ;;
   msrv) stage_msrv ;;
   integrity) stage_integrity ;;
-  *) echo "usage: $0 preflight|advisory|desktop|mcp|mcp-evidence|mcp-release|msrv|integrity" >&2; exit 2 ;;
+  *) echo "usage: $0 preflight|advisory|desktop|mcp|mcp-evidence|e2e|mcp-release|msrv|integrity" >&2; exit 2 ;;
 esac

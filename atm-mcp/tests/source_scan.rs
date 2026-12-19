@@ -362,3 +362,13 @@ fn test_hooks_are_feature_gated_and_confined_to_their_own_file() {
         }
     }
 }
+
+/// CR-04: the guard that keeps the synthetic test feature out of optimized builds decides from the profile facts Cargo gives the build
+/// script, not from `debug_assertions` (a custom optimized profile can switch those on).
+#[test]
+fn cr04_the_optimized_build_guard_does_not_depend_on_debug_assertions() {
+    let build = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs")).expect("build.rs");
+    let code: String = build.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    assert!(code.contains("CARGO_FEATURE_SYNTHETIC_E2E") && code.contains("OPT_LEVEL") && code.contains("PROFILE"));
+    assert!(!code.contains("debug_assertions"));
+}

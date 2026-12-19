@@ -1,10 +1,12 @@
 //! RT-07 end-to-end chain, CI only: the REAL MCP binary → the desktop → the REAL MCP binary. Built only with the test feature
 //! `synthetic-e2e` (never default; a compile error in release builds), which makes `synthetic-hello` proposable.
 //!
-//! Step 1 `e2e_chain_1_propose` prints the selector. Step 2 is the desktop test `rt07_e2e_chain_2_desktop` (src-tauri): it confirms a
-//! preview with that selector and creates the status record in the runner's real application folder (guarded: hosted runner account
-//! only). Step 3 `e2e_chain_3_status` asks the real binary for the record and checks the binding; a different selector is a mismatch.
-//! The record is a synthetic desktop report on a disposable runner: not an installation of anything real, not an authorization.
+//! Step 1 `e2e_chain_1_propose` (the real binary) prints the selector. Step 2 is the desktop test `rt07_e2e_chain_2_desktop` (src-tauri): it
+//! confirms a preview with that selector and creates the status record in the DISPOSABLE ROOT (CR-04: `ATM_E2E_DISPOSABLE_ROOT`, created by
+//! the workflow below the runner's temporary folder; the account's real application folder is never used). Step 3 `e2e_chain_3_status`
+//! reads the record from that root through the shared reader core, in process, and checks the binding; a different selector is a mismatch
+//! (the `mismatchReason` in the printed line comes from that deliberate second call with a wrong digest).
+//! The record is a synthetic desktop report in a throw-away folder: not an installation of anything real, not an authorization.
 #![cfg(feature = "synthetic-e2e")]
 
 mod common;
@@ -68,13 +70,17 @@ fn e2e_chain_3_status() {
     let selector = env_hex("ATM_E2E_SELECTOR", 64);
     let plan = env_hex("ATM_E2E_PLAN_REFERENCE", 64);
     let operation = env_hex("ATM_E2E_OPERATION_ID", 32);
-    let (_p, mut s) = session();
-    let r = s.call(modern_call(1, "atm_proposal_status_v1", json!({"proposalDigest": selector})), 1);
-    let v = structured(&r).clone();
+    // CR-04: read from the disposable root through the shared reader core, in this process (the real profile is never read).
+    let base = std::path::PathBuf::from(std::env::var_os("ATM_E2E_DISPOSABLE_ROOT").expect("ATM_E2E_DISPOSABLE_ROOT"));
+    let read = || atm_mcp::snapshot_reader::read_file_under(&base, atm_mcp::snapshot_reader::EvidenceFile::ProposalStatus, &mut |_| {});
+    let now = atm_mcp::snapshot_reader::now_unix();
+    let ask = |digest: &str| {
+        let args = json!({"proposalDigest": digest});
+        tools::proposal_status(args.as_object().unwrap(), read, now).expect("the tool answers")
+    };
+    let v = ask(&selector);
     let other = "0".repeat(64);
-    let m = s.call(modern_call(2, "atm_proposal_status_v1", json!({"proposalDigest": other})), 2);
-    let mismatch = structured(&m).clone();
-    let _ = s.finish();
+    let mismatch = ask(&other);
     println!(
         "E2E_CHAIN_STATUS statusState={} outcome={} planMatches={} operationMatches={} mismatchReason={}",
         v["statusState"].as_str().unwrap_or("?"),

@@ -114,6 +114,10 @@ jobs:
       - name: MCP server measured evidence markers (reader, known folder, wire sizes) [shared stage]
         run: bash tools/ci_verify.sh mcp-evidence
 
+      - name: Desktop-to-MCP end-to-end chain in a disposable root (hosted runner only; the real application folder is never used) [shared stage]
+        if: runner.environment == 'github-hosted'
+        run: bash tools/ci_verify.sh e2e
+
       - name: MCP server release binary (unsigned; identified by SHA-256; excluded-by-construction check; not uploaded) [shared stage]
         run: bash tools/ci_verify.sh mcp-release
 
