@@ -122,7 +122,7 @@ stage_desktop() {
 stage_mcp() {
   cd "$ROOT/atm-mcp"
   cargo fmt --check
-  local fs flag label log
+  local fs flag label log ignored_list
   for fs in "${MCP_FEATURE_SETS[@]}"; do
     flag=(); label=default
     if [ -n "$fs" ]; then flag=(--features "$fs"); label="$fs"; fi
@@ -132,7 +132,12 @@ stage_mcp() {
     cargo test --locked --no-fail-fast --target "$TARGET" ${flag[@]+"${flag[@]}"} 2>&1 | tee "$log"
     [ "${PIPESTATUS[0]}" -eq 0 ] || fail "atm-mcp tests ($label)"
     suite_total "$log" "MCP_SUITE_TOTAL[$label]"
-    expect_ignored "$log" "$label" "$(case "$label" in default|supervised-tests) echo "$IGNORED_DEFAULT" ;; *) echo "$IGNORED_SYNTH" ;; esac)"
+    # (a `case` inside `$( )` breaks bash 3.2 on the macOS runner, so the list is chosen with a plain statement)
+    case "$label" in
+      default | supervised-tests) ignored_list="$IGNORED_DEFAULT" ;;
+      *) ignored_list="$IGNORED_SYNTH" ;;
+    esac
+    expect_ignored "$log" "$label" "$ignored_list"
     # the "six tools, no status tool" tests exist only where the status surface is absent (no synthetic-e2e)
     case "$label" in
       default) require_ok "$log" "${REQUIRED_DEFAULT[@]}" ;;
