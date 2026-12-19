@@ -975,6 +975,56 @@ fn rt03_a_failed_rollback_after_a_substitution_is_uncertain_and_deletes_nothing(
     assert!(all.contains(&payload_a()) && all.contains(&payload_b()), "nothing was deleted");
 }
 
+/// CR-03: a SECOND change between the check and the rollback exchange. The rollback then acts on something else, so the names do not hold
+/// what they held before; the result must be uncertain (never `NotWritten`), and nothing may be exchanged or deleted again.
+#[cfg(target_os = "macos")]
+#[test]
+fn cr03_a_second_substitution_before_the_rollback_is_uncertain_and_deletes_nothing() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let dest = destination(&b);
+    let first_aside = folder(&b).join("moved-away.json");
+    let second_aside = folder(&b).join("second-aside.json");
+    let mut first = false;
+    let mut second = false;
+    hook::set(move |stage| {
+        if stage == "before-rename" && !first {
+            first = true;
+            fs::rename(&dest, &first_aside).unwrap();
+            fs::write(&dest, b"another program's file").unwrap();
+        } else if stage == "before-move-back" && !second {
+            second = true;
+            fs::rename(&dest, &second_aside).unwrap();
+            fs::write(&dest, b"a second program's file").unwrap();
+        }
+    });
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    hook::clear();
+    assert_eq!(f.publication, snap::Publication::Uncertain, "a rollback that cannot be verified is not NotPublished");
+    assert!(f.staging_left_behind, "no file is removed by guess");
+    assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_STATE_UNCERTAIN");
+    let all = contents(&folder(&b));
+    assert!(all.contains(&b"another program's file".to_vec()), "the first foreign file still exists");
+    assert!(all.contains(&b"a second program's file".to_vec()), "the second foreign file still exists");
+    assert!(all.contains(&payload_a()) && all.contains(&payload_b()), "nothing was deleted");
+}
+
+/// CR-03 (Windows replacement, between steps 4a and 4b): the old record has been moved aside and the new one was never published, because
+/// the process ended there. This models that exact state (a real kill cannot be staged in a unit test). What must hold: the next export
+/// creates the file with the no-clobber rename; the aside file is NEVER removed by guess; the old bytes stay recoverable by a person.
+#[test]
+fn cr03_the_state_after_an_interrupted_move_aside_is_recoverable_and_deletes_nothing() {
+    let b = bed();
+    b.anchor.create_owner_only_child(SNAPSHOT_DIR).unwrap();
+    let aside = folder(&b).join("previous-0123456789abcdef0123456789abcdef.tmp");
+    fs::write(&aside, payload_a()).unwrap();
+    assert!(!destination(&b).exists(), "the empty slot: no file at the evidence name");
+    let w = snap::write(&b.anchor, &payload_b()).expect("the next export publishes into the free name");
+    assert_eq!(w.outcome, snap::WriteOutcome::Created);
+    assert_eq!(fs::read(destination(&b)).unwrap(), payload_b());
+    assert_eq!(fs::read(&aside).unwrap(), payload_a(), "the moved-aside previous record is untouched and kept for recovery");
+}
+
 // ---- refusals: links, hard links, folders, permissions --------------------------------------------------------------------------
 
 #[test]

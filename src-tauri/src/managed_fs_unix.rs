@@ -481,6 +481,14 @@ impl DirImp {
                 a.exchange(fa, b, fb, flags)
             }
         }
+        // CR-03: after a rollback exchange succeeds, the two names must hold exactly what they held before the wrong exchange. A second change
+        // between the check and the rollback makes the exchange act on something else; then the state is uncertain, and nothing is exchanged
+        // or deleted again to "fix" it.
+        fn restored(a: &DirImp, fa: &str, want_a: Option<Identity>, b: &DirImp, fb: &str, want_b: Option<Identity>) -> bool {
+            let now_a = a.stat_name(fa).ok().map(|s| s.map(|x| x.identity));
+            let now_b = b.stat_name(fb).ok().map(|s| s.map(|x| x.identity));
+            now_a == Some(want_a) && now_b == Some(want_b)
+        }
         match mode {
             Mode::NoReplace => {
                 // an early, cheap refusal; the atomic authority is the exclusive rename below
@@ -492,10 +500,14 @@ impl DirImp {
                 // the source was verified by name before the move; verify what actually moved, and put it back if it was wrong
                 match post_stat(to_dir, to).map_err(uncertain)? {
                     Some(m) if m.identity == src.identity => Ok(false),
-                    _ => match move_back(to_dir, &ct, self, &cf, excl) {
-                        Ok(()) => Err(nm(FsError::Changed)),
-                        Err(_) => Err(uncertain(FsError::Changed)),
-                    },
+                    other => {
+                        hook::fire("before-move-back");
+                        // after the rollback the name `from` must hold what had moved (`other`) and `to` must be empty again
+                        match move_back(to_dir, &ct, self, &cf, excl) {
+                            Ok(()) if restored(self, from, other.map(|m| m.identity), to_dir, to, None) => Err(nm(FsError::Changed)),
+                            Ok(()) | Err(_) => Err(uncertain(FsError::Changed)),
+                        }
+                    }
                 }
             }
             Mode::Replace { dest } => {
@@ -513,9 +525,12 @@ impl DirImp {
                 let ok = displaced.is_some_and(|d| d.identity == dest && d.kind == Kind::File)
                     && moved_in.is_some_and(|m| m.identity == src.identity);
                 if !ok {
+                    hook::fire("before-move-back");
+                    // after the rollback `from` must hold what had moved in, and `to` must hold what had been displaced
+                    let (want_from, want_to) = (moved_in.map(|m| m.identity), displaced.map(|d| d.identity));
                     return match move_back(self, &cf, to_dir, &ct, swap) {
-                        Ok(()) => Err(nm(FsError::Changed)),
-                        Err(_) => Err(uncertain(FsError::Changed)),
+                        Ok(()) if restored(self, from, want_from, to_dir, to, want_to) => Err(nm(FsError::Changed)),
+                        Ok(()) | Err(_) => Err(uncertain(FsError::Changed)),
                     };
                 }
                 Ok(true)
