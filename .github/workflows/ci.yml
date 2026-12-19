@@ -35,8 +35,15 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      # CR-06: the shared verification stages (tools/ci_verify.sh) are the same file the review workflow runs.
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -51,6 +58,9 @@ jobs:
 
       - name: Verify immutable GitHub Actions pins
         run: python tools/check_action_pins.py
+
+      - name: Shared preflight (exact SHA, clean tree) [shared stage]
+        run: bash tools/ci_verify.sh preflight
 
       - name: Rust toolchain (stable, ${{ matrix.target }})
         run: |
@@ -85,42 +95,22 @@ jobs:
           npm test
           npm run build
 
-      - name: Rust format, lint and unit tests
-        working-directory: src-tauri
-        run: |
-          cargo fmt --check
-          cargo clippy --target ${{ matrix.target }} --all-targets -- -D warnings
-          cargo test --target ${{ matrix.target }}
+      - name: Dependency advisory check (RustSec, both Rust locks; npm audit) [shared stage]
+        run: bash tools/ci_verify.sh advisory
+
+      - name: Rust format, locked lint and unit tests (src-tauri) [shared stage]
+        run: bash tools/ci_verify.sh desktop
 
       # Remediation Phase 8 (RT-11): the standalone MCP server `atm-mcp/` in THIS job (the ECE policy atm-ci-two-runner-v1 allows no
       # extra job). Same commands as the review-branch workflow `.github/workflows/mcp-mvp-review.yml`, where they ran first.
-      - name: MCP server (atm-mcp) format, strict lint, full tests and synthetic-e2e feature regressions
-        working-directory: atm-mcp
-        run: |
-          cargo fmt --check
-          cargo clippy --locked --target ${{ matrix.target }} --all-targets -- -D warnings
-          cargo test --locked --target ${{ matrix.target }} 2>&1 | tee "$RUNNER_TEMP/mcp-tests.log"
-          test "${PIPESTATUS[0]}" -eq 0
-          tr -d '\r' < "$RUNNER_TEMP/mcp-tests.log" | grep -E '^test result:' | awk '{p+=$4; f+=$6; i+=$8; n+=1} END {printf "MCP_SUITE_TOTAL binaries=%d passed=%d failed=%d ignored=%d\n", n, p, f, i}'
-          tr -d '\r' < "$RUNNER_TEMP/mcp-tests.log" | grep -E ' \.\.\. ignored' || echo "no ignored atm-mcp test"
-          cargo clippy --locked --target ${{ matrix.target }} --all-targets --features synthetic-e2e -- -D warnings
-          cargo test --locked --target ${{ matrix.target }} --features synthetic-e2e --test e2e_chain
+      - name: MCP server (atm-mcp) format, strict lint and full tests in all four feature sets [shared stage]
+        run: bash tools/ci_verify.sh mcp
 
-      - name: MCP server release binary (unsigned; identified by SHA-256; not uploaded)
-        working-directory: atm-mcp
-        run: |
-          cargo build --locked --release --target ${{ matrix.target }}
-          BIN="target/${{ matrix.target }}/release/atm-mcp"; [ "$RUNNER_OS" = "Windows" ] && BIN="$BIN.exe"
-          if grep -a -q 'synthetic-hello' "$BIN"; then echo "the release binary contains the synthetic id"; exit 1; fi
-          if command -v sha256sum >/dev/null; then H=$(sha256sum "$BIN" | cut -d' ' -f1); else H=$(shasum -a 256 "$BIN" | cut -d' ' -f1); fi
-          echo "MCP_RELEASE commit=$GITHUB_SHA target=${{ matrix.target }} rustc=$(rustc -V | cut -d' ' -f2) profile=release features=none locked=true sha256=$H bytes=$(wc -c < "$BIN" | tr -d ' ')"
+      - name: MCP server release binary (unsigned; identified by SHA-256; excluded-by-construction check; not uploaded) [shared stage]
+        run: bash tools/ci_verify.sh mcp-release
 
-      - name: MSRV 1.90 (atm-mcp and src-tauri check with the declared rust-version)
-        run: |
-          rustup toolchain install 1.90.0 --profile minimal --target ${{ matrix.target }}
-          (cd atm-mcp && cargo +1.90.0 check --locked --target ${{ matrix.target }} --all-targets)
-          (cd src-tauri && cargo +1.90.0 check --locked --target ${{ matrix.target }} --all-targets)
-          echo "MSRV_1_90 atm-mcp=PASS src-tauri=PASS"
+      - name: MSRV 1.90 (atm-mcp, atm-mcp with test features, and src-tauri; strict) [shared stage]
+        run: bash tools/ci_verify.sh msrv
 
       # CONFIG-02C (Issue #40): machine-visible evidence per case and per operating system. Every Rust and vitest case prints one
       # `CONFIG02C_RESULT|<id>|<os>|<status>|<reason>` line; tools/config02c_results_check.py fails this step when an id has no line (NOT RUN),
@@ -133,7 +123,7 @@ jobs:
           OSNAME=windows
           if [ "${{ matrix.name }}" = "macos-arm64" ]; then OSNAME=macos; fi
           RC=0
-          (cd src-tauri && CONFIG02C_RESULTS="$OUT/rust-results.txt" cargo test --target ${{ matrix.target }} config02c -- --nocapture --test-threads=1) 2>&1 | tee "$OUT/rust.log" || RC=1
+          (cd src-tauri && CONFIG02C_RESULTS="$OUT/rust-results.txt" cargo test --locked --target ${{ matrix.target }} config02c -- --nocapture --test-threads=1) 2>&1 | tee "$OUT/rust.log" || RC=1
           npx vitest run src/FileSnapshot.test.tsx --reporter=verbose 2>&1 | tee "$OUT/vitest.log" || RC=1
           python tools/config02c_results_check.py --os "$OSNAME" --manifest tests/config02c_expected_results.json --results "$OUT/rust-results.txt" "$OUT/vitest.log" --summary "$OUT/summary.txt" || RC=1
           exit $RC
@@ -150,8 +140,8 @@ jobs:
       - name: Synthetic-pilot feature configuration (lint and tests; never part of the release build)
         working-directory: src-tauri
         run: |
-          cargo clippy --target ${{ matrix.target }} --all-targets --features synthetic-pilot -- -D warnings
-          cargo test --target ${{ matrix.target }} --features synthetic-pilot
+          cargo clippy --locked --target ${{ matrix.target }} --all-targets --features synthetic-pilot -- -D warnings
+          cargo test --locked --target ${{ matrix.target }} --features synthetic-pilot
 
       # Phase 3D-4 (B2): the jq pilot configuration. The feature is Windows-only (a compile error elsewhere), off by default and never part of the
       # release build below. Even where it compiles, the real jq bytes stay locked; the tests use synthetic bytes only. CI-generated, SUPPORTING evidence.
@@ -159,14 +149,14 @@ jobs:
         if: matrix.name == 'windows-x64'
         working-directory: src-tauri
         run: |
-          cargo clippy --target ${{ matrix.target }} --all-targets --features jq-pilot -- -D warnings
-          cargo test --target ${{ matrix.target }} --features jq-pilot
+          cargo clippy --locked --target ${{ matrix.target }} --all-targets --features jq-pilot -- -D warnings
+          cargo test --locked --target ${{ matrix.target }} --features jq-pilot
 
       - name: jq-pilot feature is refused on macOS at compile time (the default build there stays unable to install jq)
         if: matrix.name == 'macos-arm64'
         working-directory: src-tauri
         run: |
-          if cargo check --target ${{ matrix.target }} --features jq-pilot > "${{ runner.temp }}/jq-pilot-macos.txt" 2>&1; then
+          if cargo check --locked --target ${{ matrix.target }} --features jq-pilot > "${{ runner.temp }}/jq-pilot-macos.txt" 2>&1; then
             echo "the jq-pilot feature compiled on macOS: it must not"; exit 1
           fi
           grep -q "Windows-only" "${{ runner.temp }}/jq-pilot-macos.txt"
@@ -277,3 +267,6 @@ jobs:
           path: ${{ runner.temp }}/jq-pilot-unsigned/
           retention-days: 3
           if-no-files-found: error
+
+      - name: Whole-tree integrity (nothing tracked changed, nothing untracked appeared) [shared stage]
+        run: bash tools/ci_verify.sh integrity

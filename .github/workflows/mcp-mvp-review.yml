@@ -44,10 +44,12 @@ jobs:
       TARGET: ${{ matrix.target }}
       EXPECT_ARCH: ${{ matrix.arch }}
       EXE: ${{ matrix.exe }}
+      # CR-06: every shared stage below is tools/ci_verify.sh (the same file the permanent ci.yml runs).
     steps:
       - name: Checkout the exact triggering SHA (no persisted credentials)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0, pin already in ATM ci.yml
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
 
@@ -102,21 +104,11 @@ jobs:
           host=$(rustc -vV | sed -n 's/^host: //p')
           [ "$host" = "$TARGET" ] || { echo "rustc host $host is not $TARGET"; exit 1; }
 
-      - name: Dependency advisory check (RustSec via cargo-audit 0.23.0, both Rust locks; npm audit on the frontend lock)
-        run: |
-          # Vulnerability advisories fail the step. Informational advisories (unmaintained, unsound) are printed as warnings.
-          # The remediation report lists each remaining warning and whether it is in this target's runtime graph.
-          cargo install cargo-audit --locked --version 0.23.0
-          cargo audit --version
-          cargo audit --file src-tauri/Cargo.lock 2>&1 | tee "$RUNNER_TEMP/audit-desktop.log"
-          cargo audit --file atm-mcp/Cargo.lock 2>&1 | tee "$RUNNER_TEMP/audit-mcp.log"
-          npm audit --package-lock-only --audit-level=low
-          echo ADVISORY_CHECK_OK
+      - name: Dependency advisory check (RustSec via cargo-audit 0.23.0, both Rust locks; npm audit on the frontend lock) [shared stage]
+        run: bash tools/ci_verify.sh advisory
 
-      - name: Rust formatting (src-tauri and atm-mcp)
-        run: |
-          (cd src-tauri && cargo fmt --check)
-          (cd atm-mcp && cargo fmt --check)
+      - name: Shared preflight (exact SHA, clean tree)
+        run: bash tools/ci_verify.sh preflight
 
       - name: Frontend typecheck, tests and build
         run: |
@@ -125,13 +117,12 @@ jobs:
           npm test 2>&1 | tee "$RUNNER_TEMP/frontend.log"
           npm run build
 
-      - name: atm-mcp strict Clippy and full test suite (locked)
+      - name: atm-mcp format, strict Clippy and full tests in all four feature sets [shared stage]
+        run: bash tools/ci_verify.sh mcp
+
+      - name: atm-mcp measured evidence markers (default features)
         working-directory: atm-mcp
         run: |
-          cargo clippy --locked --target "$TARGET" --all-targets -- -D warnings
-          cargo test --locked --no-fail-fast --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/mcp-tests.log"
-          tr -d '\r' < "$RUNNER_TEMP/mcp-tests.log" | grep -E '^test result:' | awk '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "MCP_SUITE_TOTAL binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", n, p, f, i, x}'
-          tr -d '\r' < "$RUNNER_TEMP/mcp-tests.log" | grep -E ' \.\.\. ignored' || echo "no ignored atm-mcp test"
           # S2-C2 reader evidence with visible output: a NOT_RUN marker (missing link privilege) is not a pass.
           cargo test --locked --target "$TARGET" --test reader --test known_folder_env -- --show-output 2>&1 | tee "$RUNNER_TEMP/mcp-reader.log"
           tr -d '\r' < "$RUNNER_TEMP/mcp-reader.log" | grep -E 'KNOWN_FOLDER_ENV' || echo "KNOWN_FOLDER_ENV not applicable on this OS"
@@ -142,17 +133,8 @@ jobs:
           tr -d '\r' < "$RUNNER_TEMP/mcp-reader.log" | grep -E '^PROTECTED_BY_OS ' || echo "no PROTECTED_BY_OS marker"
           if tr -d '\r' < "$RUNNER_TEMP/mcp-reader.log" | grep -q 'NOT_RUN'; then tr -d '\r' < "$RUNNER_TEMP/mcp-reader.log" | grep 'NOT_RUN'; echo "NOT_RUN markers present: not a pass"; exit 1; fi
 
-      - name: src-tauri strict Clippy (all targets, deny warnings)
-        working-directory: src-tauri
-        run: cargo clippy --locked --target "$TARGET" --all-targets -- -D warnings
-
-      - name: src-tauri full default-feature test suite
-        working-directory: src-tauri
-        run: |
-          cargo test --locked --no-fail-fast --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/full-tests.log"
-          tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -E '^test result:' | awk '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "DESKTOP_SUITE_TOTAL binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", n, p, f, i, x}'
-          tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -E ' \.\.\. ignored' || echo "no ignored desktop test"
-          if tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -q 'NOT_RUN'; then tr -d '\r' < "$RUNNER_TEMP/full-tests.log" | grep -B2 'NOT_RUN'; echo "NOT_RUN markers present: not a pass"; exit 1; fi
+      - name: src-tauri format, strict Clippy (locked) and full default-feature test suite [shared stage]
+        run: bash tools/ci_verify.sh desktop
 
       - name: End-to-end desktop export then MCP v2 read (this runner's own application folder)
         # RT-07 (review B2): no anchor from the environment. The test derives it from the OS identity (e2e_guard) and refuses anywhere but
@@ -195,24 +177,11 @@ jobs:
           ATM_E2E_SELECTOR="$SEL" ATM_E2E_PLAN_REFERENCE="$PLAN" ATM_E2E_OPERATION_ID="$OPID" cargo test --locked --target "$TARGET" --features synthetic-e2e --test e2e_chain e2e_chain_3_status -- --ignored --exact --show-output 2>&1 | tee "$RUNNER_TEMP/rt07-3.log"
           tr -d '\r' < "$RUNNER_TEMP/rt07-3.log" | grep -E '^E2E_CHAIN_STATUS statusState=DESKTOP_REPORTED outcome=COMPLETED planMatches=true operationMatches=true mismatchReason=STATUS_PROPOSAL_MISMATCH$' || fail "the MCP server did not report the record as bound"
 
-      - name: Phase 8 MCP release binary identification (unsigned; not uploaded)
-        working-directory: atm-mcp
-        run: |
-          cargo build --locked --release --target "$TARGET"
-          BIN="target/$TARGET/release/atm-mcp"; [ "$RUNNER_OS" = "Windows" ] && BIN="$BIN.exe"
-          if grep -a -q 'synthetic-hello' "$BIN"; then echo "the release binary contains the synthetic id"; exit 1; fi
-          if command -v sha256sum >/dev/null; then H=$(sha256sum "$BIN" | cut -d' ' -f1); else H=$(shasum -a 256 "$BIN" | cut -d' ' -f1); fi
-          echo "MCP_RELEASE commit=$GITHUB_SHA target=$TARGET rustc=$(rustc -V | cut -d' ' -f2) profile=release features=none locked=true sha256=$H bytes=$(wc -c < "$BIN" | tr -d ' ')"
+      - name: MCP release binary identification and excluded-by-construction check (unsigned; not uploaded) [shared stage]
+        run: bash tools/ci_verify.sh mcp-release
 
-      - name: Phase 8 MSRV 1.90 (atm-mcp and src-tauri check with the declared rust-version)
-        # Evidence first: a FAIL is reported by its MSRV_1_90 marker and does not hide later steps. ci.yml runs the same check strictly.
-        continue-on-error: true
-        run: |
-          rustup toolchain install 1.90.0 --profile minimal --target "$TARGET"
-          (cd atm-mcp && cargo +1.90.0 check --locked --target "$TARGET" --all-targets) && A=PASS || A=FAIL
-          (cd src-tauri && cargo +1.90.0 check --locked --target "$TARGET" --all-targets) && D=PASS || D=FAIL
-          echo "MSRV_1_90 atm-mcp=$A src-tauri=$D"
-          [ "$A" = PASS ] && [ "$D" = PASS ]
+      - name: MSRV 1.90 (atm-mcp, atm-mcp with test features, and src-tauri; strict, no continue-on-error) [shared stage]
+        run: bash tools/ci_verify.sh msrv
 
       - name: Phase 7 MSIX prototype (hosted Windows runner only; throw-away self-signed package; never published)
         # Answers only what the documents do not: does an MCP host's stdio pipe reach the packaged server through its execution alias,
@@ -271,7 +240,7 @@ jobs:
           npx tauri build --no-bundle --target "$TARGET"
           ls -l "src-tauri/target/$TARGET/release/$EXE"
 
-      - name: Final verdict (tracked sources unchanged)
+      - name: Whole-tree integrity and final verdict [shared stage]
         run: |
-          git diff --quiet HEAD -- src-tauri/src src-tauri/Cargo.toml src-tauri/Cargo.lock atm-mcp .github src || { echo "a tracked source changed during the run"; exit 1; }
+          bash tools/ci_verify.sh integrity
           echo "MCP_MVP_REVIEW_SUPPORTING_EVIDENCE_ONLY_NOT_INDEPENDENT_ACCEPTANCE target=$TARGET sha=$GITHUB_SHA"

@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# CR-06: the ONE verification implementation that the permanent workflow (.github/workflows/ci.yml, job `desktop`) and the review workflow
+# (.github/workflows/mcp-mvp-review.yml) both call. A stage prints a marker on success; any failure, and any required marker that is
+# missing, ends the stage with a non-zero exit code. No stage uses `|| true` on a required check.
+#
+# Usage:  tools/ci_verify.sh <stage>      with TARGET (a Rust target triple) and, in CI, GITHUB_SHA / RUNNER_TEMP set.
+# Stages: preflight | advisory | desktop | mcp | mcp-release | msrv | integrity
+#
+# A green stage proves only what its commands did on that machine. It is not an independent review.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOG="${CI_LOG_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
+mkdir -p "$LOG"
+: "${TARGET:?TARGET must name the Rust target triple}"
+
+fail() { echo "CI_VERIFY_FAILED: $*" >&2; exit 1; }
+strip_cr() { tr -d '\r'; }
+
+# Features that the MCP crate is verified with. The status surface exists only with `synthetic-e2e` (CR-05), and the process tests with
+# delay hooks exist only with `supervised-tests` (CR-01). Every combination is built, linted and tested; none may be skipped.
+MCP_FEATURE_SETS=("" "synthetic-e2e" "supervised-tests" "synthetic-e2e,supervised-tests")
+
+# Test names that MUST appear as `... ok` in the named run. A renamed, filtered-out or feature-skipped test is a failure, not a pass.
+REQUIRED_DEFAULT=(
+  the_default_tool_list_has_six_tools_and_no_status_tool
+  the_withheld_tool_is_answered_like_any_unknown_tool
+  the_default_binary_contains_no_trace_of_the_withheld_surface
+)
+REQUIRED_FULL=(
+  pipelining_below_at_and_above_the_admission_limit_answers_every_request_once
+  a_stopped_stdout_consumer_ends_the_child_in_bounded_time
+  eof_under_backpressure_ends_the_child_in_bounded_time
+  a_host_that_closes_stdout_mid_answer_ends_the_child
+  notification_pressure_creates_no_work_and_no_output
+  a_worker_that_passes_its_deadline_ends_the_process
+  cancellation_while_admission_is_full_is_honored_without_wire_responses
+  a_cancelled_native_read_keeps_its_worker_until_it_retires
+  native_workers_are_bounded_by_the_permit_count
+  a_stuck_native_read_does_not_block_catalog_answers_and_is_answered_at_its_deadline
+  cancellation_stuck_native_reads_a_full_table_and_eof_together_end_in_bounded_time
+  a_child_that_outlives_the_limit_is_recorded_as_killed_and_confirmed_gone
+  parked_requests_stay_bounded_and_nothing_is_lost_or_reordered
+  a_cancel_of_the_initialize_request_is_ignored
+)
+
+require_ok() { # <log> <name>...
+  local log="$1"; shift
+  local name
+  for name in "$@"; do
+    strip_cr < "$log" | grep -qE "^test .*${name} \.\.\. ok$" || fail "required test did not run and pass: $name ($log)"
+  done
+}
+
+suite_total() { # <log> <label>
+  strip_cr < "$1" | grep -E '^test result:' | awk -v l="$2" '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "%s binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", l, n, p, f, i, x}'
+  local failed
+  failed=$(strip_cr < "$1" | grep -E '^test result:' | awk '{f+=$6} END {print f+0}')
+  [ "$failed" -eq 0 ] || fail "$2: $failed failed test(s)"
+  strip_cr < "$1" | grep -qE '^test result:' || fail "$2: no test result line (nothing ran)"
+}
+
+stage_preflight() {
+  cd "$ROOT"
+  if [ -n "${GITHUB_SHA:-}" ]; then
+    [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || fail "HEAD is not GITHUB_SHA"
+  fi
+  [ -z "$(git status --porcelain=v1 --untracked-files=all)" ] || fail "the checkout is not clean before the build"
+  echo "CI_PREFLIGHT_OK head=$(git rev-parse HEAD) target=$TARGET"
+}
+
+stage_advisory() {
+  cd "$ROOT"
+  # Vulnerability advisories fail the stage. Informational advisories (unmaintained, unsound) are printed as warnings.
+  cargo install cargo-audit --locked --version 0.23.0
+  cargo audit --version
+  cargo audit --file src-tauri/Cargo.lock 2>&1 | tee "$LOG/audit-desktop.log"
+  cargo audit --file atm-mcp/Cargo.lock 2>&1 | tee "$LOG/audit-mcp.log"
+  npm audit --package-lock-only --audit-level=low
+  echo "ADVISORY_CHECK_OK"
+}
+
+stage_desktop() {
+  cd "$ROOT/src-tauri"
+  cargo fmt --check
+  cargo clippy --locked --target "$TARGET" --all-targets -- -D warnings
+  cargo test --locked --no-fail-fast --target "$TARGET" 2>&1 | tee "$LOG/desktop-tests.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || fail "desktop tests"
+  suite_total "$LOG/desktop-tests.log" DESKTOP_SUITE_TOTAL
+  if strip_cr < "$LOG/desktop-tests.log" | grep -q 'NOT_RUN'; then strip_cr < "$LOG/desktop-tests.log" | grep -B2 'NOT_RUN'; fail "NOT_RUN markers present: not a pass"; fi
+}
+
+stage_mcp() {
+  cd "$ROOT/atm-mcp"
+  cargo fmt --check
+  local fs flag label log
+  for fs in "${MCP_FEATURE_SETS[@]}"; do
+    flag=(); label=default
+    if [ -n "$fs" ]; then flag=(--features "$fs"); label="$fs"; fi
+    cargo clippy --locked --target "$TARGET" --all-targets ${flag[@]+"${flag[@]}"} -- -D warnings
+    log="$LOG/mcp-tests-${label//,/_}.log"
+    # The process tests measure a real child over real pipes: they are run directly (no wrapper), and their exit code is checked.
+    cargo test --locked --no-fail-fast --target "$TARGET" ${flag[@]+"${flag[@]}"} 2>&1 | tee "$log"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || fail "atm-mcp tests ($label)"
+    suite_total "$log" "MCP_SUITE_TOTAL[$label]"
+    strip_cr < "$log" | grep -E ' \.\.\. ignored' || echo "no ignored atm-mcp test ($label)"
+    case "$label" in
+      default) require_ok "$log" "${REQUIRED_DEFAULT[@]}" ;;
+      synthetic-e2e,supervised-tests) require_ok "$log" "${REQUIRED_FULL[@]}" ;;
+    esac
+  done
+  echo "MCP_VERIFY_OK feature_sets=${#MCP_FEATURE_SETS[@]} target=$TARGET"
+}
+
+stage_mcp_release() {
+  cd "$ROOT/atm-mcp"
+  cargo build --locked --release --target "$TARGET"
+  local bin="target/$TARGET/release/atm-mcp"
+  [ "${RUNNER_OS:-}" = "Windows" ] || case "$TARGET" in *windows*) bin="$bin.exe" ;; esac
+  [ -f "$bin" ] || fail "release binary missing: $bin"
+  # Excluded by construction, checked on the artifact itself: none of these may appear in the shipped bytes.
+  local needle
+  for needle in synthetic-hello atm_proposal_status_v1 proposal-status.v1.json atm.mcp.proposal-status ATM_TEST_; do
+    if grep -a -q -- "$needle" "$bin"; then fail "the release binary contains $needle"; fi
+  done
+  local h
+  if command -v sha256sum >/dev/null; then h=$(sha256sum "$bin" | cut -d' ' -f1); else h=$(shasum -a 256 "$bin" | cut -d' ' -f1); fi
+  echo "MCP_RELEASE commit=${GITHUB_SHA:-$(git -C "$ROOT" rev-parse HEAD)} target=$TARGET rustc=$(rustc -V | cut -d' ' -f2) profile=release features=none locked=true sha256=$h bytes=$(wc -c < "$bin" | tr -d ' ')"
+}
+
+stage_msrv() {
+  rustup toolchain install 1.90.0 --profile minimal --target "$TARGET"
+  (cd "$ROOT/atm-mcp" && cargo +1.90.0 check --locked --target "$TARGET" --all-targets) || fail "MSRV atm-mcp"
+  (cd "$ROOT/atm-mcp" && cargo +1.90.0 check --locked --target "$TARGET" --all-targets --features synthetic-e2e,supervised-tests) || fail "MSRV atm-mcp (features)"
+  (cd "$ROOT/src-tauri" && cargo +1.90.0 check --locked --target "$TARGET" --all-targets) || fail "MSRV src-tauri"
+  echo "MSRV_1_90 atm-mcp=PASS src-tauri=PASS"
+}
+
+stage_integrity() {
+  cd "$ROOT"
+  # Whole tree, not selected paths: nothing tracked changed and nothing untracked appeared (ignored build output is not counted).
+  git diff --quiet HEAD -- || { git status --short | head -20; fail "a tracked file changed during the run"; }
+  [ -z "$(git status --porcelain=v1 --untracked-files=all)" ] || { git status --short | head -20; fail "the tree is not clean after the run"; }
+  echo "TREE_INTEGRITY_OK head=$(git rev-parse HEAD)"
+}
+
+case "${1:-}" in
+  preflight) stage_preflight ;;
+  advisory) stage_advisory ;;
+  desktop) stage_desktop ;;
+  mcp) stage_mcp ;;
+  mcp-release) stage_mcp_release ;;
+  msrv) stage_msrv ;;
+  integrity) stage_integrity ;;
+  *) echo "usage: $0 preflight|advisory|desktop|mcp|mcp-release|msrv|integrity" >&2; exit 2 ;;
+esac
