@@ -70,12 +70,23 @@ fn e2e_chain_3_status() {
     let selector = env_hex("ATM_E2E_SELECTOR", 64);
     let plan = env_hex("ATM_E2E_PLAN_REFERENCE", 64);
     let operation = env_hex("ATM_E2E_OPERATION_ID", 32);
+    let receipt = env_hex("ATM_E2E_RECEIPT_DIGEST", 64);
     // CR-04: read from the disposable root through the shared reader core, in this process (the real profile is never read).
     let base = std::path::PathBuf::from(std::env::var_os("ATM_E2E_DISPOSABLE_ROOT").expect("ATM_E2E_DISPOSABLE_ROOT"));
     let read = || atm_mcp::snapshot_reader::read_file_under(&base, atm_mcp::snapshot_reader::EvidenceFile::ProposalStatus, &mut |_| {});
     let now = atm_mcp::snapshot_reader::now_unix();
     let ask = |digest: &str| {
         let args = json!({"proposalDigest": digest});
+        tools::proposal_status(args.as_object().unwrap(), read, now).expect("the tool answers")
+    };
+    let ask_with = |pin: Option<&str>, expected: Option<&str>| {
+        let mut args = json!({"proposalDigest": selector});
+        if let Some(p) = pin {
+            args["operationRef"] = json!(p);
+        }
+        if let Some(r) = expected {
+            args["expectedReceiptDigest"] = json!(r);
+        }
         tools::proposal_status(args.as_object().unwrap(), read, now).expect("the tool answers")
     };
     let v = ask(&selector);
@@ -101,4 +112,24 @@ fn e2e_chain_3_status() {
     assert_eq!(mismatch["statusState"], "NOT_ASSESSED");
     assert_eq!(mismatch["reason"], "STATUS_PROPOSAL_MISMATCH");
     assert!(mismatch["observation"].is_null());
+
+    // T7 / CR-05: the exact operation and the receipt digest. The expected reference is computed HERE from the three values that the
+    // desktop step produced, not read back from the reader's answer.
+    let expected_ref = atm_mcp::status::operation_ref(&selector, &plan, &operation);
+    assert_eq!(v["observation"]["operationRef"], expected_ref.as_str(), "the reader's reference is the independently computed one");
+    assert_eq!(v["observation"]["result"]["receiptDigest"], receipt.as_str(), "the receipt digest is the one the desktop printed");
+    let both = ask_with(Some(&expected_ref), Some(&receipt));
+    assert_eq!(both["statusState"], "DESKTOP_REPORTED", "{both}");
+    assert_eq!(both["observation"]["correlation"], "OPERATION_PINNED_AND_RECEIPT_MATCHED");
+    let wrong_pin = ask_with(Some(&"0".repeat(64)), None);
+    let wrong_receipt = ask_with(None, Some(&"0".repeat(64)));
+    assert_eq!(wrong_pin["reason"], "STATUS_OPERATION_MISMATCH");
+    assert_eq!(wrong_receipt["reason"], "STATUS_RECEIPT_MISMATCH");
+    assert!(wrong_pin["observation"].is_null() && wrong_receipt["observation"].is_null());
+    println!(
+        "E2E_CHAIN_CORRELATION operationRefIndependent=true receiptMatches=true pinned={} wrongPin={} wrongReceipt={}",
+        both["observation"]["correlation"].as_str().unwrap_or("?"),
+        wrong_pin["reason"].as_str().unwrap_or("?"),
+        wrong_receipt["reason"].as_str().unwrap_or("?")
+    );
 }

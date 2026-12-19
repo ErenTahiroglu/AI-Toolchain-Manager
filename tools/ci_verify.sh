@@ -186,7 +186,7 @@ stage_e2e() {
 }
 
 e2e_chain() { # <log dir>; runs in a subshell-free function so that `fail` ends the stage
-  local out="$1" SEL PLAN OPID LINE
+  local out="$1" SEL PLAN OPID RCPT LINE
   (cd "$ROOT/src-tauri" && cargo test --locked --target "$TARGET" --lib e2e_export_writes_the_snapshot_for_the_mcp_reader -- --ignored --show-output) 2>&1 | tee "$out/export.log"
   [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
   strip_cr < "$out/export.log" | grep -E '^E2E_EXPORT outcome=Created ' || { echo "E2E export did not create the snapshot"; return 1; }
@@ -204,10 +204,12 @@ e2e_chain() { # <log dir>; runs in a subshell-free function so that `fail` ends 
   [ -n "$LINE" ] || { echo "the desktop step did not write the record"; return 1; }
   PLAN="$(echo "$LINE" | sed -n 's/.* planReference=\([0-9a-f]\{64\}\) .*/\1/p')"
   OPID="$(echo "$LINE" | sed -n 's/.* operationId=\([0-9a-f]\{32\}\) .*/\1/p')"
-  [ "${#PLAN}" -eq 64 ] && [ "${#OPID}" -eq 32 ] || { echo "plan reference or operation id missing"; return 1; }
-  ATM_E2E_SELECTOR="$SEL" ATM_E2E_PLAN_REFERENCE="$PLAN" ATM_E2E_OPERATION_ID="$OPID" cargo test --locked --target "$TARGET" --features synthetic-e2e --test e2e_chain e2e_chain_3_status -- --ignored --exact --show-output 2>&1 | tee "$out/chain3.log"
+  RCPT="$(echo "$LINE" | sed -n 's/.* receiptDigest=\([0-9a-f]\{64\}\)\( .*\)\{0,1\}$/\1/p')"
+  [ "${#PLAN}" -eq 64 ] && [ "${#OPID}" -eq 32 ] && [ "${#RCPT}" -eq 64 ] || { echo "plan reference, operation id or receipt digest missing"; return 1; }
+  ATM_E2E_SELECTOR="$SEL" ATM_E2E_PLAN_REFERENCE="$PLAN" ATM_E2E_OPERATION_ID="$OPID" ATM_E2E_RECEIPT_DIGEST="$RCPT" cargo test --locked --target "$TARGET" --features synthetic-e2e --test e2e_chain e2e_chain_3_status -- --ignored --exact --show-output 2>&1 | tee "$out/chain3.log"
   [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
   strip_cr < "$out/chain3.log" | grep -E '^E2E_CHAIN_STATUS statusState=DESKTOP_REPORTED outcome=COMPLETED planMatches=true operationMatches=true mismatchReason=STATUS_PROPOSAL_MISMATCH$' || { echo "the reader did not report the bound record"; return 1; }
+  strip_cr < "$out/chain3.log" | grep -E '^E2E_CHAIN_CORRELATION operationRefIndependent=true receiptMatches=true pinned=OPERATION_PINNED_AND_RECEIPT_MATCHED wrongPin=STATUS_OPERATION_MISMATCH wrongReceipt=STATUS_RECEIPT_MISMATCH$' || { echo "the operation reference or receipt correlation was not verified"; return 1; }
 }
 
 stage_mcp_release() {

@@ -156,3 +156,18 @@ fn rt07_the_status_write_exists_in_test_builds_only() {
         }
     }
 }
+
+#[test]
+fn t7_the_writer_refuses_a_completed_record_that_reports_a_rollback_that_ran() {
+    for outcome in ["COMPLETED", "ALREADY_APPLIED"] {
+        // only COMPLETED carries a receipt digest (the writer requires it there and refuses it elsewhere)
+        let receipt = if outcome == "COMPLETED" { completed().receipt_digest } else { None };
+        for bad in ["restored", "partial", "failed"] {
+            let i = StatusInput { rollback_status: Some(bad), receipt_digest: receipt.clone(), ..input(outcome) };
+            assert!(build(&i, RECORDED).is_err(), "{outcome} with rollback {bad} must be refused");
+        }
+        let i = StatusInput { rollback_status: Some("not_needed"), receipt_digest: receipt.clone(), ..input(outcome) };
+        assert!(build(&i, RECORDED).is_ok(), "{outcome} with not_needed is consistent");
+    }
+    assert!(build(&failed(), RECORDED).is_ok(), "a FAILED record may report a restored rollback");
+}

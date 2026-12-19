@@ -191,6 +191,12 @@ pub enum BuildError {
     TooLarge,
 }
 
+/// T7: an outcome of `COMPLETED` or `ALREADY_APPLIED` cannot carry a rollback that ran. The MCP reader enforces the same rule
+/// (`atm-mcp/src/status.rs`, pinned by `atm-mcp/tests/parity.rs`).
+pub fn rollback_consistent(outcome: &str, rollback_status: Option<&str>) -> bool {
+    !matches!(outcome, "COMPLETED" | "ALREADY_APPLIED") || matches!(rollback_status, None | Some("not_needed"))
+}
+
 fn valid(i: &StatusInput) -> bool {
     let receipt_ok = match (i.outcome, &i.receipt_digest) {
         ("COMPLETED", Some(d)) => is_hex(d, 64),
@@ -209,6 +215,7 @@ fn valid(i: &StatusInput) -> bool {
         && OUTCOMES.contains(&i.outcome)
         && i.code.is_none_or(|c| STATUS_CODES.contains(&c))
         && i.rollback_status.is_none_or(|s| ROLLBACK_STATUSES.contains(&s))
+        && rollback_consistent(i.outcome, i.rollback_status)
         && receipt_ok
 }
 

@@ -46,8 +46,8 @@ fn edited(base: &str, f: impl FnOnce(&mut Value)) -> Vec<u8> {
 fn rt07_the_fixture_time_is_the_constant() {
     let v: Value = serde_json::from_str(COMPLETED).unwrap();
     assert_eq!(v["recordedAt"], "2026-12-08T20:00:00Z");
-    assert!(evaluate_status(Some(COMPLETED.as_bytes()), &asked(), RECORDED).is_ok(), "RECORDED is the fixture time");
-    assert_eq!(evaluate_status(Some(COMPLETED.as_bytes()), &asked(), RECORDED - 1), Err(Reason::Future));
+    assert!(evaluate_status(Some(COMPLETED.as_bytes()), &asked(), RECORDED, None, None).is_ok(), "RECORDED is the fixture time");
+    assert_eq!(evaluate_status(Some(COMPLETED.as_bytes()), &asked(), RECORDED - 1, None, None), Err(Reason::Future));
 }
 
 #[test]
@@ -188,9 +188,112 @@ fn rt07_the_reason_list_is_closed_and_complete() {
 fn rt07_no_input_crashes_the_validator() {
     let good = COMPLETED.as_bytes();
     for cut in 0..good.len() {
-        let _ = evaluate_status(Some(&good[..cut]), &asked(), NOW);
+        let _ = evaluate_status(Some(&good[..cut]), &asked(), NOW, None, None);
     }
     for now in [i64::MIN, -1, 0, RECORDED, i64::MAX] {
-        let _ = evaluate_status(Some(good), &asked(), now);
+        let _ = evaluate_status(Some(good), &asked(), now, None, None);
     }
+}
+
+// ---- T7 / CR-05: one exact operation, receipt correlation, internal consistency -----------------------------------------------------
+
+fn completed_observation() -> Value {
+    answer(Ok(COMPLETED.as_bytes().to_vec()), Some(NOW))["observation"].clone()
+}
+
+#[test]
+fn t7_the_report_carries_an_opaque_reference_of_exactly_this_operation() {
+    let o = completed_observation();
+    let r = o["operationRef"].as_str().unwrap().to_string();
+    assert_eq!(r.len(), 64);
+    assert_eq!(o["correlation"], "NOT_REQUESTED");
+    let want = atm_mcp::status::operation_ref(
+        o["proposal"]["proposalDigest"].as_str().unwrap(),
+        o["plan"]["planReference"].as_str().unwrap(),
+        o["result"]["operationId"].as_str().unwrap(),
+    );
+    assert_eq!(r, want, "the reference is a pure function of selector, plan reference and operation id");
+}
+
+#[test]
+fn t7_another_operation_gets_another_reference() {
+    let a = atm_mcp::status::operation_ref(&"a".repeat(64), &"b".repeat(64), &"c".repeat(32));
+    assert_ne!(a, atm_mcp::status::operation_ref(&"a".repeat(64), &"b".repeat(64), &"d".repeat(32)), "operation id");
+    assert_ne!(a, atm_mcp::status::operation_ref(&"a".repeat(64), &"e".repeat(64), &"c".repeat(32)), "plan reference");
+    assert_ne!(a, atm_mcp::status::operation_ref(&"f".repeat(64), &"b".repeat(64), &"c".repeat(32)), "selector");
+    // field boundaries are part of the input: moving a character between two parts changes the digest
+    assert_ne!(atm_mcp::status::operation_ref("ab", "c", "d"), atm_mcp::status::operation_ref("a", "bc", "d"),);
+}
+
+#[test]
+fn t7_a_pinned_reference_is_reported_only_for_that_operation() {
+    let pin = completed_observation()["operationRef"].as_str().unwrap().to_string();
+    let ok = evaluate_status(Some(COMPLETED.as_bytes()), &asked(), NOW, Some(&pin), None).unwrap();
+    assert_eq!(ok.observation["correlation"], "OPERATION_PINNED");
+    // a later record of ANOTHER operation under the same selector is refused, not reported in place of the pinned one
+    let later = edited(COMPLETED, |v| v["result"]["operationId"] = json!("fedcba9876543210fedcba9876543210"));
+    assert_eq!(evaluate_status(Some(&later), &asked(), NOW, Some(&pin), None), Err(Reason::OperationMismatch));
+    // without the pin the same record is reported (the selector alone cannot tell the two operations apart)
+    assert!(evaluate_status(Some(&later), &asked(), NOW, None, None).is_ok());
+    let other_plan = edited(COMPLETED, |v| v["plan"]["planReference"] = json!("9".repeat(64)));
+    assert_eq!(evaluate_status(Some(&other_plan), &asked(), NOW, Some(&pin), None), Err(Reason::OperationMismatch));
+}
+
+#[test]
+fn t7_the_receipt_digest_is_compared_and_a_record_without_a_receipt_never_matches() {
+    let receipt = completed_observation()["result"]["receiptDigest"].as_str().unwrap().to_string();
+    let ok = evaluate_status(Some(COMPLETED.as_bytes()), &asked(), NOW, None, Some(&receipt)).unwrap();
+    assert_eq!(ok.observation["correlation"], "RECEIPT_MATCHED");
+    assert_eq!(evaluate_status(Some(COMPLETED.as_bytes()), &asked(), NOW, None, Some(&"0".repeat(64))), Err(Reason::ReceiptMismatch));
+    let pin = completed_observation()["operationRef"].as_str().unwrap().to_string();
+    let both = evaluate_status(Some(COMPLETED.as_bytes()), &asked(), NOW, Some(&pin), Some(&receipt)).unwrap();
+    assert_eq!(both.observation["correlation"], "OPERATION_PINNED_AND_RECEIPT_MATCHED");
+    // FAILED / REFUSED records have no receipt: any expected digest is a mismatch
+    for record in [FAILED, REFUSED] {
+        assert_eq!(evaluate_status(Some(record.as_bytes()), &asked(), NOW, None, Some(&receipt)), Err(Reason::ReceiptMismatch));
+    }
+}
+
+#[test]
+fn t7_a_completed_or_already_applied_record_cannot_report_a_rollback_that_ran() {
+    use atm_mcp::status::rollback_consistent as ok;
+    for outcome in ["COMPLETED", "ALREADY_APPLIED"] {
+        assert!(ok(outcome, None) && ok(outcome, Some("not_needed")), "{outcome}");
+        for bad in ["restored", "partial", "failed"] {
+            assert!(!ok(outcome, Some(bad)), "{outcome} {bad}");
+        }
+    }
+    for outcome in ["FAILED", "REFUSED", "NEEDS_ATTENTION"] {
+        for any in [None, Some("not_needed"), Some("restored"), Some("partial"), Some("failed")] {
+            assert!(ok(outcome, any), "{outcome} may report any rollback");
+        }
+    }
+    let bad = edited(COMPLETED, |v| v["result"]["rollbackStatus"] = json!("failed"));
+    assert_eq!(evaluate_status(Some(&bad), &asked(), NOW, None, None), Err(Reason::FieldInvalid));
+}
+
+#[test]
+fn t7_the_tool_refuses_a_malformed_reference_or_receipt_digest() {
+    for key in ["operationRef", "expectedReceiptDigest"] {
+        for bad in [json!("xyz"), json!(5), json!("A".repeat(64)), json!("a".repeat(63))] {
+            let mut a = args(&asked());
+            a.insert(key.to_string(), bad);
+            let e = tools::proposal_status(&a, || Err(ReadFailure::Missing), Some(NOW)).unwrap_err();
+            assert_eq!(e.code, "ATM_INPUT_INVALID", "{key}");
+            assert_eq!(e.field, Some(key));
+        }
+    }
+}
+
+#[test]
+fn t7_the_tool_answers_with_the_new_closed_reasons() {
+    let pin = "1".repeat(64);
+    let mut a = args(&asked());
+    a.insert("operationRef".into(), json!(pin));
+    let v = tools::proposal_status(&a, || Ok(COMPLETED.as_bytes().to_vec()), Some(NOW)).unwrap();
+    not_assessed(&v, "STATUS_OPERATION_MISMATCH");
+    let mut b = args(&asked());
+    b.insert("expectedReceiptDigest".into(), json!("2".repeat(64)));
+    let v = tools::proposal_status(&b, || Ok(COMPLETED.as_bytes().to_vec()), Some(NOW)).unwrap();
+    not_assessed(&v, "STATUS_RECEIPT_MISMATCH");
 }

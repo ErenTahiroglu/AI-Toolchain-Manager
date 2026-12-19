@@ -268,3 +268,18 @@ fn cr02_the_owner_rule_is_the_same_in_reader_and_writer() {
     // there is no group exception on either side
     assert!(!writer.contains("TOKEN_OWNER_CLASS") && !reader.contains("TOKEN_OWNER_CLASS") && !reader.contains("is_default_owner"));
 }
+
+/// T7: the rollback consistency rule has ONE text in the MCP reader and in the desktop writer.
+#[test]
+fn t7_the_rollback_consistency_rule_is_the_same_in_reader_and_writer() {
+    let reader = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/status.rs")).expect("reader");
+    let writer = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../src-tauri/src/mcp_status.rs")).expect("writer");
+    let rule = |text: &str| -> String {
+        let start = text.find("pub fn rollback_consistent(").expect("rule present");
+        let body_start = text[start..].find('{').expect("body") + start;
+        let end = text[body_start..].find("\n}").expect("end") + body_start + 2;
+        text[start..end].split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(rule(&reader), rule(&writer));
+    assert!(writer.contains("&& rollback_consistent(i.outcome, i.rollback_status)"), "the writer applies the rule");
+}

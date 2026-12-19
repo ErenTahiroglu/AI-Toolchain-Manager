@@ -87,6 +87,8 @@ pub enum Reason {
     Future,
     Stale,
     ProposalMismatch,
+    OperationMismatch,
+    ReceiptMismatch,
 }
 
 impl Reason {
@@ -104,11 +106,13 @@ impl Reason {
             Reason::Future => "STATUS_FUTURE",
             Reason::Stale => "STATUS_STALE",
             Reason::ProposalMismatch => "STATUS_PROPOSAL_MISMATCH",
+            Reason::OperationMismatch => "STATUS_OPERATION_MISMATCH",
+            Reason::ReceiptMismatch => "STATUS_RECEIPT_MISMATCH",
         }
     }
 }
 
-pub const REASONS: [Reason; 12] = [
+pub const REASONS: [Reason; 14] = [
     Reason::NoStatus,
     Reason::TooLarge,
     Reason::NotJson,
@@ -121,6 +125,8 @@ pub const REASONS: [Reason; 12] = [
     Reason::Future,
     Reason::Stale,
     Reason::ProposalMismatch,
+    Reason::OperationMismatch,
+    Reason::ReceiptMismatch,
 ];
 
 /// The reader failure as a status reason (the same causes as the checkpoint reader, named for this file).
@@ -200,6 +206,25 @@ fn is_label(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// T7: an outcome of `COMPLETED` or `ALREADY_APPLIED` cannot carry a rollback that ran. The desktop writer enforces the same rule.
+pub fn rollback_consistent(outcome: &str, rollback_status: Option<&str>) -> bool {
+    !matches!(outcome, "COMPLETED" | "ALREADY_APPLIED") || matches!(rollback_status, None | Some("not_needed"))
+}
+
+/// T7: the opaque reference of ONE operation: a digest over the selector, the plan reference and the operation id of the record.
+/// A client that holds it can later ask for exactly that operation; a different operation under the same selector is a different reference.
+/// It is not a secret and not an authorization: the record is same-user writable.
+pub fn operation_ref(proposal_digest: &str, plan_reference: &str, operation_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"atm.mcp.operation-ref.v1\n");
+    for part in [proposal_digest, plan_reference, operation_id] {
+        h.update(part.as_bytes());
+        h.update(b"\n");
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn fields_valid(r: &Record) -> bool {
     let p = &r.proposal;
     let plan = &r.plan;
@@ -223,6 +248,7 @@ fn fields_valid(r: &Record) -> bool {
         && res.code.as_deref().is_none_or(|c| STATUS_CODES.contains(&c))
         && res.rollback_status.as_deref().is_none_or(|s| ROLLBACK_STATUSES.contains(&s))
         && receipt_ok
+        && rollback_consistent(&res.outcome, res.rollback_status.as_deref())
 }
 
 /// The validated record as it is reported (only the closed fields above, copied).
@@ -232,7 +258,13 @@ pub struct Reported {
 }
 
 /// `bytes == None` means "no file". `asked` is the caller's selector (already shape-checked). `now_unix` is whole seconds since 1970.
-pub fn evaluate_status(bytes: Option<&[u8]>, asked: &str, now_unix: i64) -> Result<Reported, Reason> {
+pub fn evaluate_status(
+    bytes: Option<&[u8]>,
+    asked: &str,
+    now_unix: i64,
+    pinned_operation: Option<&str>,
+    expected_receipt: Option<&str>,
+) -> Result<Reported, Reason> {
     let bytes = bytes.ok_or(Reason::NoStatus)?;
     if bytes.len() > MAX_STATUS_BYTES {
         return Err(Reason::TooLarge);
@@ -276,10 +308,27 @@ pub fn evaluate_status(bytes: Option<&[u8]>, asked: &str, now_unix: i64) -> Resu
     if r.proposal.proposal_digest != asked {
         return Err(Reason::ProposalMismatch);
     }
+    let reference = operation_ref(&r.proposal.proposal_digest, &r.plan.plan_reference, &r.result.operation_id);
+    // T7: a pinned reference names ONE operation. A later record for the same selector is a different operation, never silently reported.
+    if pinned_operation.is_some_and(|pin| pin != reference) {
+        return Err(Reason::OperationMismatch);
+    }
+    // T7: the receipt digest the caller expects must be exactly the one recorded; a record without a receipt never matches.
+    if expected_receipt.is_some_and(|d| r.result.receipt_digest.as_deref() != Some(d)) {
+        return Err(Reason::ReceiptMismatch);
+    }
+    let correlation = match (pinned_operation.is_some(), expected_receipt.is_some()) {
+        (false, false) => "NOT_REQUESTED",
+        (true, false) => "OPERATION_PINNED",
+        (false, true) => "RECEIPT_MATCHED",
+        (true, true) => "OPERATION_PINNED_AND_RECEIPT_MATCHED",
+    };
     let (p, plan, res) = (r.proposal, r.plan, r.result);
     Ok(Reported {
         observation: json!({
             "source": SOURCE_LABEL,
+            "operationRef": reference,
+            "correlation": correlation,
             "recordedAt": r.recorded_at,
             "ageSeconds": age_seconds,
             "proposal": {"proposalDigest": p.proposal_digest, "catalogId": p.catalog_id, "operation": p.operation},

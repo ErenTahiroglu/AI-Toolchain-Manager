@@ -187,7 +187,19 @@ fn obj(v: Value) -> Map<String, Value> {
 
 pub const ERROR_CODES: [&str; 4] = ["ATM_INPUT_INVALID", "ATM_UNKNOWN_CATALOG_ID", "ATM_RESULT_TOO_LARGE", "ATM_INTERNAL"];
 /// Every `field` value the code can emit (fixed names, never caller text), plus `null` (added by the schema).
-pub const ERROR_FIELDS: [&str; 9] = ["query", "kind", "limit", "id", "commitSha", "runId", "runAttempt", "operation", "proposalDigest"];
+pub const ERROR_FIELDS: [&str; 11] = [
+    "query",
+    "kind",
+    "limit",
+    "id",
+    "commitSha",
+    "runId",
+    "runAttempt",
+    "operation",
+    "proposalDigest",
+    "operationRef",
+    "expectedReceiptDigest",
+];
 pub const LICENSE_STATES: [&str; 3] = ["known", "review-required", "unknown"];
 pub const COMPAT_STATES: [&str; 2] = ["vendor-declared", "unknown"];
 pub const LIMITATION_CODES: [&str; 8] = [
@@ -553,7 +565,9 @@ pub fn definitions() -> Vec<ToolDefinition> {
             T_PROPOSAL_STATUS,
             "Report the latest result that the ATM desktop app recorded for one install proposal (proposalDigest from atm_install_proposal_v1) after a person confirmed it there. Read-only and offline: it reads one fixed local file. The result is an UNATTESTED desktop report (same-user writable), never cryptographic evidence or a human authorization; otherwise NOT_ASSESSED with a closed reason.",
             obj(json!({"type": "object", "additionalProperties": false, "required": ["proposalDigest"], "properties": {
-                "proposalDigest": {"type": "string", "pattern": PAT_SHA256}}})),
+                "proposalDigest": {"type": "string", "pattern": PAT_SHA256},
+                "operationRef": {"type": "string", "pattern": PAT_SHA256},
+                "expectedReceiptDigest": {"type": "string", "pattern": PAT_SHA256}}})),
             one_of(proposal_status_success_schema()),
         ),
     ]
@@ -569,8 +583,9 @@ fn proposal_status_success_schema() -> Value {
     let mut rollback: Vec<Value> = crate::status::ROLLBACK_STATUSES.iter().map(|c| json!(c)).collect();
     rollback.push(Value::Null);
     let observation = closed(
-        &["source", "recordedAt", "ageSeconds", "proposal", "plan", "result"],
-        json!({"source": {"const": crate::status::SOURCE_LABEL}, "recordedAt": {"type": "string", "pattern": PAT_UTC, "maxLength": 20},
+        &["source", "operationRef", "correlation", "recordedAt", "ageSeconds", "proposal", "plan", "result"],
+        json!({"source": {"const": crate::status::SOURCE_LABEL}, "operationRef": hex,
+            "correlation": {"enum": ["NOT_REQUESTED", "OPERATION_PINNED", "RECEIPT_MATCHED", "OPERATION_PINNED_AND_RECEIPT_MATCHED"]}, "recordedAt": {"type": "string", "pattern": PAT_UTC, "maxLength": 20},
             "ageSeconds": {"type": "integer", "minimum": 0, "maximum": crate::status::MAX_AGE_SECONDS},
             "proposal": closed(&["proposalDigest", "catalogId", "operation"], json!({"proposalDigest": hex,
                 "catalogId": {"type": "string", "pattern": PAT_ID}, "operation": {"enum": ["INSTALL", "REMOVE"]}})),
@@ -600,7 +615,7 @@ fn proposal_status_success_schema() -> Value {
 
 /// RT-07: every `reason` of `atm_proposal_status_v1`: the reader's causes for this file, the clock, and the record checks.
 #[cfg(feature = "synthetic-e2e")]
-pub const STATUS_REASONS: [&str; 21] = [
+pub const STATUS_REASONS: [&str; 23] = [
     "STATUS_LOCATION_UNAVAILABLE",
     "STATUS_PATH_REFUSED",
     "STATUS_FOLDER_NOT_OWNER_ONLY",
@@ -622,6 +637,8 @@ pub const STATUS_REASONS: [&str; 21] = [
     "STATUS_FUTURE",
     "STATUS_STALE",
     "STATUS_PROPOSAL_MISMATCH",
+    "STATUS_OPERATION_MISMATCH",
+    "STATUS_RECEIPT_MISMATCH",
 ];
 
 /// Checks the argument object: serialized size, exact key set. Unknown keys are refused without naming them.
@@ -917,17 +934,27 @@ pub fn proposal_status(
     read: impl FnOnce() -> Result<Vec<u8>, ReadFailure>,
     now: Option<i64>,
 ) -> Result<Value, ToolError> {
-    check_args(args, &["proposalDigest"])?;
+    check_args(args, &["proposalDigest", "operationRef", "expectedReceiptDigest"])?;
     let asked = args
         .get("proposalDigest")
         .and_then(Value::as_str)
         .filter(|s| crate::status::is_hex64(s))
         .ok_or(INVALID(Some("proposalDigest")))?
         .to_string();
+    let optional_hex = |key: &'static str| -> Result<Option<String>, ToolError> {
+        match args.get(key) {
+            None => Ok(None),
+            Some(v) => v.as_str().filter(|s| crate::status::is_hex64(s)).map(|s| Some(s.to_string())).ok_or(INVALID(Some(key))),
+        }
+    };
+    let pinned = optional_hex("operationRef")?;
+    let expected = optional_hex("expectedReceiptDigest")?;
     let verdict = match now {
         None => Err("CLOCK_UNAVAILABLE"),
         Some(now) => match read() {
-            Ok(bytes) => crate::status::evaluate_status(Some(&bytes), &asked, now).map_err(|r| r.as_str()),
+            Ok(bytes) => {
+                crate::status::evaluate_status(Some(&bytes), &asked, now, pinned.as_deref(), expected.as_deref()).map_err(|r| r.as_str())
+            }
             Err(ReadFailure::Missing) => Err("NO_STATUS"),
             Err(f) => Err(crate::status::reader_reason(f)),
         },
