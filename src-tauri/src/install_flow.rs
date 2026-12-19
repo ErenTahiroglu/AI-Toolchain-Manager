@@ -542,6 +542,13 @@ fn upper(code: &str) -> String {
 // The service
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// T8 isolation (round 3): the two facts that `policy_gate` hands to the confirmation policy engine. They are stated ONCE, here, and are not
+/// attestations. See `docs/mcp60/T8_ISOLATION_AND_DEFERRED.md` and the doc comment of `policy_gate`.
+/// The person's acknowledgement of one offer reached this process. NOT a native OS confirmation; no provenance.
+const GATE_PER_OPERATION_ACKNOWLEDGED: bool = true;
+/// This gate handles the synthetic flow only. Real operations are closed separately (`production_adapter_not_enabled`).
+const GATE_REAL_OPERATION: bool = false;
+
 type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 #[cfg(test)]
 pub(crate) type FaultHook = Arc<dyn Fn(crate::lifecycle::Point) -> Option<crate::lifecycle::Fault> + Send + Sync>;
@@ -555,7 +562,7 @@ pub struct InstallService {
     busy: Mutex<HashSet<String>>,
     last: Mutex<HashMap<String, InstallResult>>,
     /// T8: the confirmation policy. Until onboarding and storage exist (not built in this round) it is the in-memory D1 default, which is
-    /// what this flow always did: one native confirmation, with an explicit acknowledgement, for every operation.
+    /// what this flow always did: one explicit acknowledgement of the offer for every operation (not a native, attested confirmation).
     policy: Mutex<crate::confirmation_policy::Record>,
     #[cfg(test)]
     pub(crate) fault: Option<FaultHook>,
@@ -669,15 +676,24 @@ impl InstallService {
         (self.clock)()
     }
 
-    /// T8: D1 Standard, chosen by the person at the desktop (the only origin that may onboard). A failure here is fail-closed.
+    /// T8: the built-in starting policy is D1 Standard. It is NOT a recorded choice of the person: no onboarding dialog, no stored record and
+    /// no D0 or D2 selection exist yet (see `docs/mcp60/T8_ISOLATION_AND_DEFERRED.md`). `Origin::LocalHuman` appears here ONLY because the
+    /// engine demands an origin to start from `Missing`; the flow never creates a D0 grant and never changes a mode. A failure here is fail-closed.
     fn default_policy() -> crate::confirmation_policy::Record {
         use crate::confirmation_policy::{onboard, Mode, Origin, Record};
         onboard(&Record::Missing, Origin::LocalHuman, Mode::D1Standard).unwrap_or(Record::Corrupt)
     }
 
-    /// T8: the policy decides before anything else is done for a confirmed offer. This call IS the per-operation native confirmation
-    /// (it carries the explicit acknowledgement); the platform user verification does not exist yet, so D2 denies. Real operations are
-    /// closed separately (`production_adapter_not_enabled`); this gate states `real_operation: false` because it only handles the synthetic flow.
+    /// T8: the policy decides before anything else is done for a confirmed offer.
+    ///
+    /// ISOLATION (round 3, owner-approved correction of a misleading classification). The two facts passed to the engine are named constants
+    /// ([`GATE_PER_OPERATION_ACKNOWLEDGED`], [`GATE_REAL_OPERATION`]) and are NOT attestations:
+    /// * `GATE_PER_OPERATION_ACKNOWLEDGED` means only that the person's explicit acknowledgement of THIS one offer reached this process through
+    ///   the confirm command. It is NOT a native OS confirmation and has no provenance (a same-user process could call the same command).
+    ///   Native confirmation provenance is deferred work. This gate therefore never grants anything the flow did not already allow.
+    /// * `GATE_REAL_OPERATION` is `false` because every real operation is closed elsewhere (`production_adapter_not_enabled`); this gate
+    ///   handles the synthetic flow only. It is not a license to run a real operation, and the closure below does not depend on it.
+    /// The platform user verification does not exist yet, so D2 denies. No D0 grant can exist: the flow has no code that creates one.
     fn policy_gate(&self, b: &Binding) -> Result<(), &'static str> {
         use crate::confirmation_policy::{decide, Confirmation, Decision, Op, Request};
         let op = match b.action {
@@ -689,8 +705,8 @@ impl InstallService {
             catalog_id: &b.tool_id,
             operation: op,
             now: self.now().timestamp(),
-            real_operation: false,
-            confirmation: Confirmation { per_operation_native: true, platform_user_verification: false },
+            real_operation: GATE_REAL_OPERATION,
+            confirmation: Confirmation { per_operation_native: GATE_PER_OPERATION_ACKNOWLEDGED, platform_user_verification: false },
         };
         let outcome = decide(&rec, &request);
         *rec = outcome.next;
