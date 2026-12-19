@@ -397,7 +397,9 @@ class Evidence(unittest.TestCase):
         ):
             self.assertIn(needle, ci, needle)
         self.assertIn("exit $RC", ci)
-        self.assertIn("if: always()", ci[ci.index("config02c-results-${{ matrix.name }}") - 120: ci.index("config02c-results-${{ matrix.name }}")])
+        self.assertIn("if: always()", ci[ci.index("config02c-results-${{ matrix.name }}") - 220: ci.index("config02c-results-${{ matrix.name }}")])
+        # R2-05: the upload runs only for a manual dispatch with publish_artifacts=true; the gate itself runs in every event
+        self.assertIn("inputs.publish_artifacts == true", ci[ci.index("config02c-results-${{ matrix.name }}") - 200: ci.index("config02c-results-${{ matrix.name }}")])
 
     def test_blocked_and_skipped_are_never_counted_as_pass_by_the_gate_documentation(self):
         checker = read("tools/config02c_results_check.py")
