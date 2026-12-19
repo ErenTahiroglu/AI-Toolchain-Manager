@@ -233,7 +233,7 @@ jobs:
 
       - name: Desktop release build (Tauri, no bundle, no signing)
         run: |
-          npx tauri build --no-bundle --target "$TARGET"
+          npx tauri build --no-bundle --target "$TARGET" -- --locked
           ls -l "src-tauri/target/$TARGET/release/$EXE"
 
       - name: Whole-tree integrity and final verdict [shared stage]

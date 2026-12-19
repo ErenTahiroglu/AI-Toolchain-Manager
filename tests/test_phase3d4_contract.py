@@ -178,7 +178,7 @@ class TheReleaseStaysClosed(unittest.TestCase):
         ci = text(ROOT / ".github" / "workflows" / "ci.yml")
         # R2-05: the permanent workflow no longer builds or uploads the experimental jq-pilot executable (JQ-PILOT-NEXT-04 was removed from it,
         # so that an integration push cannot package or publish it). Only the lint and test configuration of the feature stays.
-        release = "npx tauri build --no-bundle --target ${{ matrix.target }}"
+        release = "npx tauri build --no-bundle --target ${{ matrix.target }} -- --locked"
         self.assertEqual(ci.count(release), 1, "the one release build line is unchanged and carries no feature")
         for line in ci.splitlines():
             if "tauri build" in line:

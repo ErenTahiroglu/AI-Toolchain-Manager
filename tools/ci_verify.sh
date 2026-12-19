@@ -27,6 +27,18 @@ REQUIRED_DEFAULT=(
   the_withheld_tool_is_answered_like_any_unknown_tool
   the_default_binary_contains_no_trace_of_the_withheld_surface
 )
+# R2: tests of the round-3 boundaries that exist in EVERY feature set (answer ownership, watchdog start, truthful capability value).
+REQUIRED_EVERY=(
+  a_rejection_for_a_parked_id_is_suppressed
+  cancel_while_the_answer_waits_in_the_writer_queue_suppresses_it
+  cancel_after_the_write_started_does_not_stop_that_answer
+  a_watchdog_that_cannot_start_is_reported
+  status_v2_states_the_one_file_read_and_nothing_else
+)
+REQUIRED_WINDOWS=(
+  r2_08_a_final_file_with_another_dacl_is_refused
+  r2_08_a_final_file_with_the_inherited_owner_only_dacl_is_read
+)
 REQUIRED_SYNTH=(
   rt07_a_completed_record_is_reported_with_its_closed_fields_only
   rt07_another_selector_is_a_mismatch_and_never_shows_the_record
@@ -36,6 +48,7 @@ REQUIRED_SYNTH=(
   rt07_the_feature_changes_only_the_proposal_of_one_synthetic_id
 )
 REQUIRED_SUP=(
+  a_watchdog_that_cannot_start_ends_the_process_without_serving
   a_cancelled_native_read_keeps_its_worker_until_it_retires
   a_duplicate_active_id_gets_one_answer_and_the_id_is_reusable_afterwards
   a_stuck_native_read_does_not_block_catalog_answers_and_is_answered_at_its_deadline
@@ -64,6 +77,37 @@ REQUIRED_FULL=(
   a_cancel_of_the_initialize_request_is_ignored
 )
 
+# R2-09: the desktop crate (src-tauri) is checked the same way. Its tests that cover the CR/R2 boundaries must appear as `... ok` (a rename,
+# a filter or a cfg that removes one is a failure), and the ignored tests are an EXACT list with multiplicity. The ignored tests are of two
+# classes and are kept apart: E2E tests (run only by the `e2e` stage, on a hosted runner, in a disposable root) and helper tests that a
+# parent test starts as a child process or a person starts by hand. A regular suite never ignores anything else.
+DESK_REQUIRED_ALL=(
+  cr04_this_host_refuses_without_a_disposable_root
+  a_fresh_root_below_the_runner_temp_passes
+  r2_04_the_app_folder_is_created_owner_only_and_a_second_call_accepts_it
+  r2_04_a_link_at_the_app_folder_name_is_refused_and_its_target_is_untouched
+  r2_04_a_redirected_root_is_refused_and_its_target_is_untouched
+  r2_04_the_creation_is_bound_to_the_root_handle
+  r2_03_at_the_retained_limit_a_new_export_is_refused_and_nothing_is_deleted
+  r2_03_below_the_retained_limit_an_export_works
+  cr03_the_state_after_an_interrupted_move_aside_is_recoverable_and_deletes_nothing
+  rt07_the_record_binds_the_selector_the_plan_reference_and_the_receipt
+  rt07_a_failed_record_write_never_changes_the_answer
+)
+DESK_REQUIRED_WINDOWS=(
+  r2_08_a_published_file_that_fails_the_owner_dacl_check_is_not_a_success
+  r2_08_the_final_file_of_a_normal_export_has_the_owner_only_dacl
+)
+DESK_REQUIRED_NOT_WINDOWS=(
+  r2_03_a_replacement_keeps_the_displaced_record_and_deletes_nothing
+)
+DESK_REQUIRED_MACOS=(
+  r2_03_a_second_change_before_the_rollback_of_a_create_is_uncertain_and_moves_nothing
+  cr03_a_second_substitution_before_the_rollback_is_uncertain_and_deletes_nothing
+)
+DESK_IGNORED_E2E="e2e_export_writes_the_snapshot_for_the_mcp_reader rt07_e2e_chain_2_desktop"
+DESK_IGNORED_HELPER="child_abort_during_consume generate_synthetic_v4_fixture"
+
 require_ok() { # <log> <name>...
   local log="$1"; shift
   local name
@@ -71,6 +115,16 @@ require_ok() { # <log> <name>...
     # No `grep -q` in a pipeline: it exits at the first match, the upstream `tr` then dies of SIGPIPE, and `pipefail` reports a failure.
     strip_cr < "$log" | grep -E "^test ([A-Za-z0-9_]+::)*${name} \.\.\. ok$" >/dev/null || fail "required test did not run and pass: $name ($log)"
   done
+}
+
+# Like expect_ignored, but keeps multiplicity (no `sort -u`): a name that is ignored twice, or a duplicate hidden by uniqueness, is a failure.
+expect_ignored_exact() { # <log> <label> <space separated exact names, sorted>
+  local got n
+  got=$(strip_cr < "$1" | { grep -aE '^test .* \.\.\. ignored' || true; } | sed -E 's/^test (([A-Za-z0-9_]+::)*)//; s/ \.\.\. ignored.*$//' | sort | tr '\n' ' ' | sed 's/ $//')
+  strip_cr < "$1" | { grep -aE '^test .* \.\.\. ignored' || true; }
+  [ "$got" = "$3" ] || fail "ignored tests ($2): expected [$3] but found [$got]"
+  n=$(printf '%s\n' "$3" | wc -w | tr -d ' ')
+  echo "DESKTOP_IGNORED_EXACT label=$2 count=$n"
 }
 
 expect_ignored() { # <log> <label> <space separated exact names>
@@ -117,6 +171,17 @@ stage_desktop() {
   [ "${PIPESTATUS[0]}" -eq 0 ] || fail "desktop tests"
   suite_total "$LOG/desktop-tests.log" DESKTOP_SUITE_TOTAL
   if strip_cr < "$LOG/desktop-tests.log" | grep 'NOT_RUN' >/dev/null; then strip_cr < "$LOG/desktop-tests.log" | grep -B2 'NOT_RUN'; fail "NOT_RUN markers present: not a pass"; fi
+  require_ok "$LOG/desktop-tests.log" "${DESK_REQUIRED_ALL[@]}"
+  case "$TARGET" in
+    *windows*) require_ok "$LOG/desktop-tests.log" "${DESK_REQUIRED_WINDOWS[@]}" ;;
+    *) require_ok "$LOG/desktop-tests.log" "${DESK_REQUIRED_NOT_WINDOWS[@]}" ;;
+  esac
+  case "$TARGET" in
+    *apple*) require_ok "$LOG/desktop-tests.log" "${DESK_REQUIRED_MACOS[@]}" ;;
+  esac
+  # the union of the two classes, sorted by name (the order `sort` gives), with multiplicity
+  expect_ignored_exact "$LOG/desktop-tests.log" "desktop" "$(printf '%s\n' $DESK_IGNORED_E2E $DESK_IGNORED_HELPER | sort | tr '\n' ' ' | sed 's/ $//')"
+  echo "DESKTOP_CRITICAL_TESTS_OK target=$TARGET e2e_class=[$DESK_IGNORED_E2E] helper_class=[$DESK_IGNORED_HELPER]"
 }
 
 stage_mcp() {
@@ -132,6 +197,10 @@ stage_mcp() {
     cargo test --locked --no-fail-fast --target "$TARGET" ${flag[@]+"${flag[@]}"} 2>&1 | tee "$log"
     [ "${PIPESTATUS[0]}" -eq 0 ] || fail "atm-mcp tests ($label)"
     suite_total "$log" "MCP_SUITE_TOTAL[$label]"
+    require_ok "$log" "${REQUIRED_EVERY[@]}"
+    case "$TARGET" in
+      *windows*) require_ok "$log" "${REQUIRED_WINDOWS[@]}" ;;
+    esac
     # (a `case` inside `$( )` breaks bash 3.2 on the macOS runner, so the list is chosen with a plain statement)
     case "$label" in
       default | supervised-tests) ignored_list="$IGNORED_DEFAULT" ;;
