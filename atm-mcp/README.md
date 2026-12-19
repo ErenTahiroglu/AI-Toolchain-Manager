@@ -155,8 +155,14 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
     the same step whether the id was cancelled. A cancel that arrives while the answer waits in the writer queue therefore still withdraws it.
     A cancel that arrives after the writer took the answer is ignored (that write has started). The admission slot is charged until the SDK
     answer reaches that point, and a native worker keeps its permit until its read really returns (a native read cannot be interrupted), so
-    accounting is never released early. A guard rejection is never sent for an id that is admitted or parked. A cancel for an unknown or finished id is ignored and never sticks to a later use
-    of the id. All other notifications (progress, roots, unknown) and duplicate `initialized` are dropped. The guard keeps reading while
+    accounting is never released early. A guard rejection is never sent for an id that is admitted, parked or already used. A cancel for an unknown or finished id is ignored and never sticks to
+    anything.
+  - **Request identity (round 3.1, S1).** MCP 2025-06-18 and 2025-11-25 say that a request id MUST NOT be reused in a session. The guard keeps a
+    bounded memory of the ids it has seen (`USED_IDS_MAX` = 1024 keyed 64-bit hashes, oldest forgotten first, about 16 KiB for ever). A frame
+    that reuses an id which is admitted or parked is dropped (the first request keeps its one answer). A frame that reuses an id which is
+    finished, cancelled or was answered with a rejection is a client protocol violation: no reply, no admission, and the session ends. An id that
+    is older than the window cannot be recognised: that is a stated limit. `initialize` is marked when it is read, so a cancel of a parked
+    `initialize` is ignored. All other notifications (progress, roots, unknown) and duplicate `initialized` are dropped. The guard keeps reading while
     the table is full (up to 8 requests wait), so cancels and EOF stay visible.
   - **Writer.** One writer thread owns stdout. `send` completes when the line is written and flushed. A failed, partial or late (5 s) write
     ends the session and nothing is written after it. The 5 s counts from the START of that write, not from queueing, so a host that reads slowly but steadily keeps its session. Queued bytes are capped at 8 x 65,836 + 16 KiB. `close` waits for the queue, at most 2 s.

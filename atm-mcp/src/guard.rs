@@ -12,8 +12,20 @@
 //!   4. sends every line through the ONE `writer::Writer` thread (same bytes as rmcp's codec: compact JSON plus `\n`).
 //!
 //! It does not implement JSON-RPC semantics. Rejections are answered with a fixed `-32600` error that carries the request id when the frame
-//! has exactly one readable `id` and that id is neither admitted NOR parked (waiting for a slot); otherwise the frame is dropped. An id that
-//! is admitted or parked already has its one answer coming (R2-01).
+//! has exactly one readable `id` and that id is neither admitted NOR parked (waiting for a slot) NOR already used; otherwise the frame is
+//! dropped. An id that is admitted or parked already has its one answer coming (R2-01).
+//!
+//! REQUEST IDENTITY (round 3.1, S1). MCP 2025-06-18 (basic, "Requests") says: the request id MUST NOT have been previously used by the
+//! requestor within the same session. 2025-11-25 keeps the rule. The guard keeps a BOUNDED set of the ids it has seen (`UsedIds`: a keyed 64-bit
+//! hash per id, at most `USED_IDS_MAX` entries, oldest evicted first, so memory is fixed whatever the client sends). It applies this model:
+//!   * an id that is admitted or parked: the new frame is dropped without a reply (the first request keeps its one answer);
+//!   * an id that was used before and is finished, cancelled or was answered with a rejection: that is a protocol violation by the client. No
+//!     reply is sent (a second terminal message for one id, or a reply that a client attributes to another request, is never produced), the
+//!     request is NOT admitted (a cancelled admission is never resurrected), and the SESSION ENDS (the same close as end of input);
+//!   * an id older than the window can no longer be recognised. That is a stated limit, not a guarantee. A client that follows the MCP rule
+//!     never reaches it.
+//!
+//! Cancellation of an id that is unknown or finished is ignored and never sticks to anything.
 //!
 //! SESSION BOUNDS (RT-04, CR-01).
 //!   5. ADMISSION: at most `Limits::max_in_flight` requests are handed to the SDK at a time. While the limit is reached, stdin is NOT read
@@ -71,6 +83,44 @@ impl Limits {
 pub const PARK_MAX: usize = 8;
 
 pub const WRITER_BUDGET: usize = 8 * 65_836 + 16 * 1024;
+
+/// How many used request ids the guard remembers. Each entry is 8 bytes plus the queue slot, so the memory bound is about 16 KiB for ever.
+pub const USED_IDS_MAX: usize = 1024;
+
+/// Bounded memory of the request ids seen in this session (S1). The ids are kept as a per-process keyed 64-bit hash: the key is random, so a
+/// client cannot choose two ids that collide, and a long id costs the same as a short one.
+struct UsedIds {
+    hasher: std::collections::hash_map::RandomState,
+    set: HashSet<u64>,
+    order: VecDeque<u64>,
+    cap: usize,
+}
+
+impl UsedIds {
+    fn new(cap: usize) -> Self {
+        Self { hasher: Default::default(), set: HashSet::new(), order: VecDeque::new(), cap }
+    }
+    fn key(&self, id: &RequestId) -> u64 {
+        use std::hash::BuildHasher;
+        self.hasher.hash_one(id)
+    }
+    fn contains(&self, id: &RequestId) -> bool {
+        self.set.contains(&self.key(id))
+    }
+    /// Remembers the id; the oldest entry leaves when the cap is reached.
+    fn insert(&mut self, id: &RequestId) {
+        let k = self.key(id);
+        if !self.set.insert(k) {
+            return;
+        }
+        self.order.push_back(k);
+        while self.order.len() > self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
+}
 
 /// Shared between `receive` and the `'static` send futures.
 struct Session {
@@ -262,8 +312,11 @@ pub struct GuardedTransport<R: AsyncRead> {
     /// Requests read while the table was full, in arrival order.
     parked: VecDeque<RxJsonRpcMessage<RoleServer>>,
     initialized_forwarded: bool,
-    /// Id of the `initialize` request: MCP forbids cancelling it, so a cancel naming it is ignored.
+    /// Id of the `initialize` request: MCP forbids cancelling it, so a cancel naming it is ignored. It is set when the request is READ (before it
+    /// may wait for a slot), so a cancel that names a parked `initialize` is ignored too (S2). Ids are never reused (UsedIds), so it needs no reset.
     init_id: Option<RequestId>,
+    /// The request ids seen in this session (bounded, S1).
+    used: UsedIds,
     inflight: Option<SendFuture>,
     session: Arc<Session>,
 }
@@ -292,6 +345,7 @@ where
             parked: VecDeque::new(),
             initialized_forwarded: false,
             init_id: None,
+            used: UsedIds::new(USED_IDS_MAX),
             inflight: None,
             session: Arc::new(Session { limits, sup, writer, freed: Notify::new(), dead: AtomicBool::new(false) }),
         }
@@ -402,14 +456,21 @@ where
         }
     }
 
-    fn reject(&mut self, frame: &[u8]) {
+    /// Answers a rejected frame when it is safe. Returns `true` when the frame reuses an id that was used before and is finished (a protocol
+    /// violation, S1): then nothing is queued and the caller ends the session.
+    fn reject(&mut self, frame: &[u8]) -> bool {
         if let Some(id) = readable_id(frame) {
             let parked = self.parked.iter().any(|m| matches!(m, JsonRpcMessage::Request(r) if r.id == id));
-            if !parked && !self.session.sup.is_active(&id) {
-                self.pending
-                    .push_back(TxJsonRpcMessage::<RoleServer>::error(ErrorData::invalid_request("Invalid request", None), Some(id)));
+            if parked || self.session.sup.is_active(&id) {
+                return false; // that id has its one answer coming
             }
+            if self.used.contains(&id) {
+                return true;
+            }
+            self.used.insert(&id); // answered with a rejection: the id is spent
+            self.pending.push_back(TxJsonRpcMessage::<RoleServer>::error(ErrorData::invalid_request("Invalid request", None), Some(id)));
         }
+        false
     }
 }
 
@@ -489,7 +550,10 @@ where
                 continue;
             }
             if let Err(_reason) = check_frame(&frame) {
-                self.reject(&frame);
+                if self.reject(&frame) {
+                    self.session.sup.mark_ended(Instant::now());
+                    return None;
+                }
                 continue;
             }
             match serde_json::from_slice::<RxJsonRpcMessage<RoleServer>>(&frame) {
@@ -520,6 +584,13 @@ where
                     if waiting || self.session.sup.is_active(&request.id) {
                         continue;
                     }
+                    // S1: an id that was used and is finished or cancelled. No reply, no admission, and the session ends.
+                    if self.used.contains(&request.id) {
+                        self.session.sup.mark_ended(Instant::now());
+                        return None;
+                    }
+                    self.used.insert(&request.id);
+                    self.note_initialize(&request); // S2: before it may wait for a slot
                     if self.session.full() {
                         self.parked.push_back(JsonRpcMessage::Request(request));
                         continue;
@@ -530,7 +601,12 @@ where
                     }
                     continue;
                 }
-                Err(_) => self.reject(&frame),
+                Err(_) => {
+                    if self.reject(&frame) {
+                        self.session.sup.mark_ended(Instant::now());
+                        return None;
+                    }
+                }
             }
         }
     }
@@ -704,7 +780,7 @@ mod tests {
 
     fn sink_writer() -> (Writer, Bytes) {
         let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
-        (Writer::spawn(Throttled(Arc::clone(&bytes)), WRITER_BUDGET), bytes)
+        (Writer::spawn(Throttled(Arc::clone(&bytes)), WRITER_BUDGET).unwrap(), bytes)
     }
 
     fn transport<R: AsyncRead + Unpin + Send>(rd: R, writer: Writer, limits: Limits) -> (GuardedTransport<R>, Arc<Supervisor>) {
@@ -849,7 +925,8 @@ mod tests {
         assert_eq!(sup.admitted_count(), 1);
     }
 
-    /// CONTRACT: a request whose id is still active is dropped without an answer; after the answer the id can be used again.
+    /// CONTRACT: a request whose id is still active is dropped without an answer; after the answer the id is SPENT (S1): a reuse gets no reply,
+    /// is not admitted, and ends the session.
     #[tokio::test]
     async fn a_request_with_an_active_id_is_dropped() {
         let (w, out) = sink_writer();
@@ -863,7 +940,8 @@ mod tests {
         assert!(replies(&out).is_empty(), "the dropped request gets no answer of its own");
         t.send(answer(7)).await.unwrap();
         peer.write_all(&ping(7)).await.unwrap();
-        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(7), "the id is free again after its answer");
+        assert!(t.receive().await.is_none(), "a reuse of the spent id ends the session");
+        assert_eq!(replies(&out).len(), 1, "and gets no reply of its own");
     }
 
     /// CONTRACT (CR-01 duplicate terminal response): a malformed frame that carries an ACTIVE id gets no guard reply, so the admitted
@@ -888,7 +966,7 @@ mod tests {
     async fn the_id_is_freed_when_the_writer_takes_the_line_not_after_the_write() {
         let open = Arc::new(AtomicBool::new(false));
         let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
-        let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET);
+        let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET).unwrap();
         let (rd, mut peer) = tokio::io::duplex(4096);
         let (mut t, sup) = transport(rd, w, Limits::DEFAULT);
         peer.write_all(&ping(1)).await.unwrap();
@@ -910,7 +988,7 @@ mod tests {
     #[tokio::test]
     async fn a_partial_write_ends_the_session_and_nothing_follows() {
         let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
-        let w = Writer::spawn(PartialThenFail { ok: 5, bytes: Arc::clone(&bytes) }, WRITER_BUDGET);
+        let w = Writer::spawn(PartialThenFail { ok: 5, bytes: Arc::clone(&bytes) }, WRITER_BUDGET).unwrap();
         let (rd, mut peer) = tokio::io::duplex(4096);
         let (mut t, sup) = transport(rd, w, short(8));
         peer.write_all(&ping(1)).await.unwrap();
@@ -928,7 +1006,7 @@ mod tests {
     /// returns within its deadline although the writer thread is still blocked.
     #[tokio::test]
     async fn a_stdout_that_is_not_read_ends_the_session_in_bounded_time() {
-        let w = Writer::spawn(Stuck, WRITER_BUDGET);
+        let w = Writer::spawn(Stuck, WRITER_BUDGET).unwrap();
         let (rd, mut peer) = tokio::io::duplex(4096);
         let (mut t, sup) = transport(rd, w, short(8));
         peer.write_all(&ping(1)).await.unwrap();
@@ -947,7 +1025,7 @@ mod tests {
     /// CONTRACT: a rejection reply that cannot be written also ends the session instead of blocking `receive` forever.
     #[tokio::test]
     async fn a_rejection_reply_to_a_stuck_stdout_ends_the_session() {
-        let w = Writer::spawn(Stuck, WRITER_BUDGET);
+        let w = Writer::spawn(Stuck, WRITER_BUDGET).unwrap();
         let (rd, mut peer) = tokio::io::duplex(4096);
         let (mut t, _sup) = transport(rd, w, short(8));
         peer.write_all(DUP_PING).await.unwrap();
@@ -960,7 +1038,7 @@ mod tests {
     async fn close_flushes_the_queue() {
         let open = Arc::new(AtomicBool::new(false));
         let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
-        let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET);
+        let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET).unwrap();
         let probe = w.clone();
         let (rd, mut peer) = tokio::io::duplex(4096);
         let (mut t, _sup) = transport(rd, w, Limits { close_deadline: Duration::from_secs(5), ..short(8) });
@@ -1004,7 +1082,7 @@ mod tests {
     #[tokio::test]
     async fn queue_time_does_not_count_against_the_write_deadline() {
         let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
-        let w = Writer::spawn(Slow(Arc::clone(&bytes)), WRITER_BUDGET);
+        let w = Writer::spawn(Slow(Arc::clone(&bytes)), WRITER_BUDGET).unwrap();
         let (rd, mut peer) = tokio::io::duplex(4096);
         let (mut t, sup) = transport(rd, w, short(8));
         for id in 1..=4 {
@@ -1059,22 +1137,126 @@ mod tests {
         assert!(replies(&out).is_empty(), "no wire response for a cancelled request");
     }
 
-    /// CONTRACT: a cancel for an unknown or already finished id is ignored (MAY ignore) and never sticks to a later request.
+    /// CONTRACT: a cancel for an unknown id is ignored and never sticks to a later request (the cancel arrives, the request comes later).
     #[tokio::test]
-    async fn cancel_of_unknown_or_finished_ids_is_ignored_and_never_sticks() {
+    async fn a_cancel_that_arrives_before_its_request_is_ignored_and_does_not_stick() {
         let (w, out) = sink_writer();
         let (rd, mut peer) = tokio::io::duplex(4096);
         let (mut t, _sup) = transport(rd, w, short(8));
-        peer.write_all(&cancel(7)).await.unwrap(); // before the request exists
+        peer.write_all(&cancel(7)).await.unwrap();
+        nothing_arrives(&mut t).await; // the cancel is fully read and dropped BEFORE the request exists
         peer.write_all(&ping(7)).await.unwrap();
         assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(7));
         t.send(answer(7)).await.unwrap();
         assert_eq!(replies(&out).len(), 1, "the early cancel did not suppress the later request");
-        peer.write_all(&cancel(7)).await.unwrap(); // late: already answered
-        peer.write_all(&ping(7)).await.unwrap(); // the id is reused
+    }
+
+    /// CONTRACT (S3): a cancel for a request that is already ANSWERED is ignored. It is read and handled in its own step, apart from the
+    /// arrival of any later request, and it neither sticks to a later request nor re-opens the id.
+    #[tokio::test]
+    async fn a_late_cancel_of_an_answered_request_is_ignored_in_its_own_step() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, sup) = transport(rd, w, short(8));
+        peer.write_all(&ping(7)).await.unwrap();
         assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(7));
         t.send(answer(7)).await.unwrap();
-        assert_eq!(replies(&out).len(), 2, "a late cancel never sticks to a later use of the id");
+        assert!(!sup.is_active(&RequestId::Number(7)));
+        peer.write_all(&cancel(7)).await.unwrap(); // late, alone
+        nothing_arrives(&mut t).await; // read and ignored; no later request exists yet
+        peer.write_all(&ping(8)).await.unwrap(); // a later request, a fresh id
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(8));
+        t.send(answer(8)).await.unwrap();
+        assert_eq!(replies(&out).len(), 2, "both answers were written; the late cancel stuck to nothing");
+    }
+
+    /// CONTRACT (S1, reported failure mechanism A): ping 3 is cancelled and retired; a malformed frame that reuses id 3 gets NO rejection (the
+    /// old code wrote a -32600 reply for it). The reuse of a spent id ends the session.
+    #[tokio::test]
+    async fn a_malformed_frame_with_a_cancelled_and_retired_id_gets_no_reply_and_ends_the_session() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, _sup) = transport(rd, w, short(8));
+        peer.write_all(&ping(3)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(3));
+        peer.write_all(&cancel(3)).await.unwrap();
+        nothing_arrives(&mut t).await;
+        t.send(answer(3)).await.unwrap(); // retired, answer suppressed
+        peer.write_all(br#"{"jsonrpc":"2.0","id":3,"method":"ping","method":"ping"}"#).await.unwrap();
+        peer.write_all(b"\n").await.unwrap();
+        assert!(t.receive().await.is_none(), "the session ends");
+        assert!(replies(&out).is_empty(), "no rejection for the spent id: {:?}", replies(&out));
+    }
+
+    /// CONTRACT (S1, mechanism B): id 1 was answered; a malformed duplicate-key frame for id 1 gets no second terminal message.
+    #[tokio::test]
+    async fn a_malformed_frame_with_an_answered_id_gets_no_second_terminal_message() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, _sup) = transport(rd, w, short(8));
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        t.send(answer(1)).await.unwrap();
+        peer.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"ping","method":"ping"}"#).await.unwrap();
+        peer.write_all(b"\n").await.unwrap();
+        assert!(t.receive().await.is_none());
+        assert_eq!(replies(&out).iter().filter(|v| v["id"] == 1).count(), 1, "one terminal message for id 1");
+    }
+
+    /// CONTRACT (S1, mechanism C): an id that was parked and then cancelled is spent. A later malformed frame for it gets no reply, and a later
+    /// valid request with it is not admitted (a cancelled admission is never resurrected).
+    #[tokio::test]
+    async fn a_parked_then_cancelled_id_is_spent() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, _sup) = transport(rd, w, short(1));
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        peer.write_all(&ping(2)).await.unwrap(); // parked
+        peer.write_all(&cancel(2)).await.unwrap(); // removed from the parking lot
+        nothing_arrives(&mut t).await;
+        assert_eq!(t.parked.len(), 0);
+        peer.write_all(&ping(2)).await.unwrap(); // reuse of the cancelled id
+        assert!(t.receive().await.is_none(), "not admitted; the session ends");
+        assert!(replies(&out).is_empty(), "no reply of any kind for id 2: {:?}", replies(&out));
+    }
+
+    /// CONTRACT (S1): the memory of used ids is bounded. After more than `USED_IDS_MAX` distinct ids the table size stays at the cap, and the
+    /// oldest id is no longer recognised (the stated limit).
+    #[test]
+    fn the_used_id_memory_is_bounded_and_forgets_the_oldest() {
+        let mut u = UsedIds::new(USED_IDS_MAX);
+        for i in 0..(USED_IDS_MAX as i64 * 3) {
+            u.insert(&RequestId::Number(i));
+            assert!(u.set.len() <= USED_IDS_MAX && u.order.len() <= USED_IDS_MAX);
+        }
+        assert_eq!(u.set.len(), USED_IDS_MAX);
+        assert!(u.contains(&RequestId::Number(USED_IDS_MAX as i64 * 3 - 1)));
+        assert!(!u.contains(&RequestId::Number(0)), "the oldest entry left the window");
+        let long = RequestId::String("x".repeat(15_000).into());
+        u.insert(&long);
+        assert!(u.contains(&long), "a long id costs one entry");
+    }
+
+    /// CONTRACT (S2): a cancel that names a PARKED `initialize` is ignored: the request is not dropped and is answered when it is admitted.
+    #[tokio::test]
+    async fn a_cancel_of_a_parked_initialize_is_ignored() {
+        let (w, _out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(4096);
+        let (mut t, sup) = transport(rd, w, short(1));
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        let init = br#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+        peer.write_all(init).await.unwrap();
+        peer.write_all(b"\n").await.unwrap();
+        nothing_arrives(&mut t).await; // parked: the only slot is taken
+        assert_eq!(t.parked.len(), 1);
+        peer.write_all(&cancel(2)).await.unwrap();
+        nothing_arrives(&mut t).await;
+        assert_eq!(t.parked.len(), 1, "the cancel of a parked initialize is ignored");
+        t.send(answer(1)).await.unwrap();
+        assert!(!sup.is_active(&RequestId::Number(1)));
+        assert_eq!(request_id(tokio::time::timeout(Duration::from_secs(2), t.receive()).await.unwrap().unwrap()), RequestId::Number(2));
     }
 
     /// CONTRACT: a cancel that arrives while every slot is taken is still read and honored (the table being full does not hide it).
@@ -1217,7 +1399,7 @@ mod tests {
     async fn cancel_while_the_answer_waits_in_the_writer_queue_suppresses_it() {
         let open = Arc::new(AtomicBool::new(false));
         let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
-        let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET);
+        let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET).unwrap();
         let (rd, mut peer) = tokio::io::duplex(4096);
         let (mut t, sup) = transport(rd, w, Limits::DEFAULT);
         peer.write_all(&ping(1)).await.unwrap();
@@ -1246,7 +1428,7 @@ mod tests {
     async fn cancel_after_the_write_started_does_not_stop_that_answer() {
         let open = Arc::new(AtomicBool::new(false));
         let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
-        let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET);
+        let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET).unwrap();
         let (rd, mut peer) = tokio::io::duplex(4096);
         let (mut t, sup) = transport(rd, w, Limits::DEFAULT);
         peer.write_all(&ping(1)).await.unwrap();
@@ -1261,10 +1443,10 @@ mod tests {
         open.store(true, Ordering::SeqCst);
         send.await.unwrap().unwrap();
         assert_eq!(bytes.lock().unwrap().iter().filter(|b| **b == b'\n').count(), 1, "the started write completes");
-        // The late cancel must not stick to a later use of the id.
-        peer.write_all(&ping(1)).await.unwrap();
-        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
-        t.send(answer(1)).await.unwrap();
-        assert_eq!(bytes.lock().unwrap().iter().filter(|b| **b == b'\n').count(), 2, "the reused id is answered");
+        // The late cancel must not stick to a LATER request (a fresh id, S1).
+        peer.write_all(&ping(2)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(2));
+        t.send(answer(2)).await.unwrap();
+        assert_eq!(bytes.lock().unwrap().iter().filter(|b| **b == b'\n').count(), 2, "the next request is answered");
     }
 }

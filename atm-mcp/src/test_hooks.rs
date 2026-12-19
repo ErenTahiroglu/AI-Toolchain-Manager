@@ -25,6 +25,11 @@ pub fn watchdog_start_fails() -> bool {
     std::env::var("ATM_TEST_WATCHDOG_FAIL").is_ok_and(|v| v == "1")
 }
 
+/// S5: makes the start of the writer thread fail, so the process must refuse to serve.
+pub fn writer_start_fails() -> bool {
+    std::env::var("ATM_TEST_WRITER_FAIL").is_ok_and(|v| v == "1")
+}
+
 pub fn bounds(mut b: Bounds) -> Bounds {
     if let Some(d) = ms("ATM_TEST_WORKER_DEADLINE_MS") {
         b.worker_deadline = d;

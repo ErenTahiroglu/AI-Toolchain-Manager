@@ -52,7 +52,17 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn spawn<W: Write + Send + 'static>(mut out: W, budget: usize) -> Writer {
+    /// Starts the writer thread. S5 (round 3.1): a thread that cannot start is an ERROR, not a silent dead writer. The caller must not serve.
+    pub fn spawn<W: Write + Send + 'static>(out: W, budget: usize) -> io::Result<Writer> {
+        Self::spawn_with(out, budget, |body| std::thread::Builder::new().name("atm-mcp-writer".into()).spawn(body).map(|_| ()))
+    }
+
+    /// Like [`Writer::spawn`], with an injectable thread start (tests and the failure-injection hook).
+    pub fn spawn_with<W: Write + Send + 'static>(
+        mut out: W,
+        budget: usize,
+        start: impl FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
+    ) -> io::Result<Writer> {
         let shared = Arc::new(Shared {
             budget,
             queued: AtomicUsize::new(0),
@@ -62,8 +72,7 @@ impl Writer {
         });
         let (tx, rx) = channel::<Job>();
         let worker = Arc::clone(&shared);
-        // If the thread cannot start, every submit fails closed: the receiver is dropped with this closure, so `send` errors.
-        let _ = std::thread::Builder::new().name("atm-mcp-writer".into()).spawn(move || {
+        start(Box::new(move || {
             while let Ok(job) = rx.recv() {
                 let Job { line, on_dequeue, ack } = job;
                 let len = line.len();
@@ -84,8 +93,8 @@ impl Writer {
                 worker.queued.fetch_sub(len, Ordering::SeqCst);
                 let _ = ack.send(result);
             }
-        });
-        Writer { shared, tx }
+        }))?;
+        Ok(Writer { shared, tx })
     }
 
     /// Queues one complete line (the caller includes the final `\n`). An empty `line` is a flush marker.
@@ -172,10 +181,17 @@ mod tests {
     }
 
     /// CONTRACT: lines are written in order, each followed by a flush, and the ack arrives after the flush.
+    /// S5: a writer thread that cannot start is an error that the caller sees. No writer exists that could look alive.
+    #[test]
+    fn a_writer_thread_that_cannot_start_is_an_error() {
+        let r = Writer::spawn_with(Vec::<u8>::new(), 1024, |_body| Err(io::Error::other("no thread")));
+        assert!(r.is_err());
+    }
+
     #[test]
     fn lines_are_written_in_order_and_flushed_before_the_ack() {
         let (out, log, bytes) = recording();
-        let w = Writer::spawn(out, 1024);
+        let w = Writer::spawn(out, 1024).unwrap();
         let a = w.submit(b"one\n".to_vec(), None).unwrap();
         let b = w.submit(b"two\n".to_vec(), None).unwrap();
         a.blocking_recv().unwrap().unwrap();
@@ -189,7 +205,7 @@ mod tests {
     #[test]
     fn on_dequeue_runs_before_the_write() {
         let (out, log, _) = recording();
-        let w = Writer::spawn(out, 1024);
+        let w = Writer::spawn(out, 1024).unwrap();
         let l = log.clone();
         let ack = w
             .submit(
@@ -229,7 +245,7 @@ mod tests {
     #[test]
     fn a_partial_write_makes_the_writer_terminal_and_nothing_follows() {
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        let w = Writer::spawn(PartialThenFail { ok_bytes: 3, bytes: Arc::clone(&bytes) }, 1024);
+        let w = Writer::spawn(PartialThenFail { ok_bytes: 3, bytes: Arc::clone(&bytes) }, 1024).unwrap();
         let first = w.submit(b"hello\n".to_vec(), None).unwrap();
         let second = w.submit(b"world\n".to_vec(), None); // may already be queued behind the first
         assert!(first.blocking_recv().unwrap().is_err());
@@ -264,7 +280,7 @@ mod tests {
     fn the_byte_budget_bounds_queued_bytes_and_overflow_is_terminal() {
         let (gate_tx, gate) = mpsc::channel();
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        let w = Writer::spawn(Gated { gate, bytes: Arc::clone(&bytes) }, 100);
+        let w = Writer::spawn(Gated { gate, bytes: Arc::clone(&bytes) }, 100).unwrap();
         let mut accepted = 0usize;
         let mut refused = None;
         for _ in 0..20 {
@@ -289,7 +305,7 @@ mod tests {
     #[test]
     fn a_flush_marker_completes_after_earlier_lines() {
         let (out, _, bytes) = recording();
-        let w = Writer::spawn(out, 1024);
+        let w = Writer::spawn(out, 1024).unwrap();
         let _first = w.submit(b"a\n".to_vec(), None).unwrap();
         let marker = w.submit(Vec::new(), None).unwrap();
         marker.blocking_recv().unwrap().unwrap();
@@ -301,7 +317,7 @@ mod tests {
     fn writing_since_tracks_a_blocked_write() {
         let (gate_tx, gate) = mpsc::channel();
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        let w = Writer::spawn(Gated { gate, bytes }, 100);
+        let w = Writer::spawn(Gated { gate, bytes }, 100).unwrap();
         let ack = w.submit(b"z\n".to_vec(), None).unwrap();
         let start = Instant::now();
         while w.writing_since().is_none() && start.elapsed() < Duration::from_secs(2) {

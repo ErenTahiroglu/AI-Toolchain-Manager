@@ -54,7 +54,20 @@ fn main() {
     let code = runtime.block_on({
         let sup = std::sync::Arc::clone(&sup);
         async move {
-            let writer = Writer::spawn(std::io::stdout(), WRITER_BUDGET);
+            // S5: a writer that cannot start ends the process before any request is read. One fixed line, exit code 1, no protocol byte.
+            #[cfg(feature = "supervised-tests")]
+            let writer_fails = atm_mcp::test_hooks::writer_start_fails();
+            #[cfg(not(feature = "supervised-tests"))]
+            let writer_fails = false;
+            let writer = if writer_fails {
+                Err(std::io::Error::other("writer start refused"))
+            } else {
+                Writer::spawn(std::io::stdout(), WRITER_BUDGET)
+            };
+            let Ok(writer) = writer else {
+                fixed_stderr("atm-mcp: writer start failed");
+                return 1;
+            };
             let transport = GuardedTransport::new(tokio::io::stdin(), writer, std::sync::Arc::clone(&sup));
             match AtmMcp::new(std::sync::Arc::clone(&sup)).serve(transport).await {
                 Ok(running) => match running.waiting().await {
