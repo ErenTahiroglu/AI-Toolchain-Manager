@@ -68,8 +68,16 @@ jobs:
           git log --oneline "$C1A..HEAD"
           echo "---- paths changed since C1a ----"
           git -c core.quotePath=true diff --no-renames --name-status "$C1A" HEAD | tee "$RUNNER_TEMP/paths.txt"
-          if grep -E '	(\.github/workflows/(license-check|atm-gov-02-ci-pilot|jq-pilot-[^/]*)\.yml|src-tauri/src/(jq_pilot|pilot_allowance|pilot_allowance_tests|pilot_supply)\.rs|tools/action_pins_allowlist\.json|tools/check_action_pins\.py)$' "$RUNNER_TEMP/paths.txt"; then
+          if grep -E '	(\.github/workflows/(license-check|jq-pilot-[^/]*)\.yml|src-tauri/src/(jq_pilot|pilot_allowance|pilot_allowance_tests|pilot_supply)\.rs|tools/action_pins_allowlist\.json|tools/check_action_pins\.py)$' "$RUNNER_TEMP/paths.txt"; then
             fail "a protected path changed"
+          fi
+          # Round 3.1 (C1): the owner ordered the development-push trigger and the commit-message marker removed from the gov pilot workflow. That
+          # ONE file may change, and only in that direction: it must keep `workflow_dispatch` and must not regain a push trigger or the marker.
+          gov=.github/workflows/atm-gov-02-ci-pilot.yml
+          if grep -qF "$gov" "$RUNNER_TEMP/paths.txt"; then
+            grep -qE '^  workflow_dispatch:' "$gov" || fail "the gov pilot workflow lost workflow_dispatch"
+            ! grep -qE '^  (push|pull_request|pull_request_target|schedule|workflow_run):' "$gov" || fail "the gov pilot workflow regained an automatic trigger"
+            [ "$(grep -v '^[[:space:]]*#' "$gov" | grep -cF 'pilot-opt-in' || true)" = "0" ] || fail "the gov pilot workflow still uses the commit-message marker"
           fi
           # Remediation Phase 8: the two historical one-run workflows may only be DELETED (history keeps them), never edited.
           if grep -E '^[^D]	\.github/workflows/(mcp60-s1-windows-once|mcp60-c1a-dual-os-once)\.yml$' "$RUNNER_TEMP/paths.txt"; then
