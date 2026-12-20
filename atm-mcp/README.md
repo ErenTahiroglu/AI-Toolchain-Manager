@@ -163,7 +163,9 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
     answer). A frame, valid or malformed, that reuses the id of a request the client CANCELLED (its answer is suppressed, so the client never got a
     response) is not admitted and gets no reply: the process ends with the fixed stderr line `atm-mcp: request id reused after cancellation; session
     ended` and exit code 1, and work still in flight is dropped without an answer. The cancelled ids are kept in a bounded set of exactly 1024 keyed
-    64-bit hashes (`CANCELLED_IDS_MAX`, allocated once, oldest forgotten first); a cancelled id older than that window is served as a new request.
+    64-bit hashes (`CANCELLED_IDS_MAX`, allocated once, oldest forgotten first); a cancelled id older than that window is served as a new request. That is a protocol-tolerance limit and not a response-ownership defect: the cancel mark and the
+    suppression live and die with the ADMISSION of that id (`Supervisor::retire` removes both under one lock), and an id that is still admitted is never admitted again,
+    whatever the window holds. A forgotten id therefore starts a new request with its own single, unsuppressed answer (two unit tests).
     An id that was answered is served again if it is sent again (under the two older versions that is a client violation that the guard does not
     police; each admission still gets one answer). `initialize` is marked when it is read, so a cancel of a parked `initialize` is ignored. All other notifications (progress, roots, unknown) and duplicate `initialized` are dropped. The guard keeps reading while
     the table is full (up to 8 requests wait), so cancels and EOF stay visible.

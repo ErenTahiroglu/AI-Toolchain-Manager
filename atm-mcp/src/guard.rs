@@ -28,7 +28,9 @@
 //!     resurrected), and the process ends: one fixed stderr line, exit code 1. Work still in flight is dropped without an answer;
 //!   * the ids of cancelled requests are kept in a BOUNDED set (`CancelledIds`: a keyed 64-bit hash per id, exactly `CANCELLED_IDS_MAX` entries,
 //!     oldest forgotten first, allocated once). A cancelled id older than that window is no longer recognised and is served as a new request. That
-//!     is a stated limit, not a guarantee;
+//!     is a stated limit, not a guarantee. It is a tolerance limit, NOT an ownership defect: the cancel mark and the suppression belong to the
+//!     ADMISSION of the id and end when it is retired, and an id that is still admitted is dropped (never admitted twice) whatever the window
+//!     holds, so a forgotten id starts a new request with its own one answer;
 //!   * an id that was answered is served again if a client sends it again. Under the two older versions that is a client violation that the guard
 //!     does not detect; each admission still gets exactly one answer, so no reply is attributed to another request.
 //!
@@ -1289,6 +1291,75 @@ mod tests {
         let long = RequestId::String("x".repeat(15_000).into());
         u.insert(&long);
         assert!(u.contains(&long), "a long id costs one entry");
+    }
+
+    /// Cancels and retires the requests `ids` one after the other (each answer is suppressed), then retires one more id that stays unanswered
+    /// by name `SENTINEL` so that the last cancel is read. After it returns, every id of `ids` was cancelled and never got a response.
+    async fn cancel_and_retire_all<R: AsyncRead + Unpin + Send>(
+        t: &mut GuardedTransport<R>,
+        peer: &mut tokio::io::DuplexStream,
+        ids: std::ops::Range<i64>,
+    ) {
+        const SENTINEL: i64 = 9_000_000;
+        let mut prev: Option<i64> = None;
+        for i in ids.chain(std::iter::once(SENTINEL)) {
+            peer.write_all(&ping(i)).await.unwrap();
+            assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(i));
+            if let Some(p) = prev {
+                t.send(answer(p)).await.unwrap(); // the cancel of `p` was read by the receive above: its answer is suppressed
+            }
+            if i != SENTINEL {
+                peer.write_all(&cancel(i)).await.unwrap();
+            }
+            prev = Some(i);
+        }
+        t.send(answer(SENTINEL)).await.unwrap();
+    }
+
+    /// CONTRACT (S1 final reconciliation, response ownership): when the window has passed, a forgotten cancelled id is served as a NEW request. It
+    /// gets exactly one answer, written under its own id. The old cancellation does not stick to the new request (its answer is NOT suppressed).
+    /// The ids that are still inside the window stay a violation.
+    #[tokio::test]
+    async fn a_forgotten_cancelled_id_is_a_new_request_with_its_own_single_answer() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(64 * 1024);
+        let (mut t, sup) = transport(rd, w, short(8));
+        cancel_and_retire_all(&mut t, &mut peer, 0..(CANCELLED_IDS_MAX as i64 + 1)).await; // ids 0..=1024: id 0 left the window
+        assert!(replies(&out).iter().all(|v| v["id"] == 9_000_000), "every cancelled answer was suppressed");
+        peer.write_all(&ping(0)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(0), "the forgotten id is a new request");
+        assert!(!sup.id_violation());
+        t.send(answer(0)).await.unwrap();
+        assert_eq!(replies(&out).iter().filter(|v| v["id"] == 0).count(), 1, "exactly one answer, under its own id, not suppressed");
+        // an id inside the window is still a violation
+        peer.write_all(&ping(CANCELLED_IDS_MAX as i64)).await.unwrap();
+        assert!(t.receive().await.is_none());
+        assert!(sup.id_violation());
+    }
+
+    /// CONTRACT (S1 final reconciliation, response ownership): an id that is cancelled but still ADMITTED is never admitted again, however many
+    /// later cancellations pushed it out of the window. The first request keeps its one (suppressed) answer; the frame that reuses the id is
+    /// dropped without a reply. After the id is retired, a new request with it is served on its own, with no leftover cancel mark.
+    #[tokio::test]
+    async fn eviction_never_lets_a_pending_cancelled_id_be_admitted_twice() {
+        let (w, out) = sink_writer();
+        let (rd, mut peer) = tokio::io::duplex(64 * 1024);
+        let (mut t, sup) = transport(rd, w, short(8));
+        peer.write_all(&ping(7)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(7));
+        peer.write_all(&cancel(7)).await.unwrap(); // cancelled, still admitted (its answer is not taken yet)
+        cancel_and_retire_all(&mut t, &mut peer, 100..(100 + CANCELLED_IDS_MAX as i64 + 50)).await; // id 7 is pushed out of the window
+        assert!(sup.is_active(&RequestId::Number(7)), "the pending admission is untouched by the eviction");
+        peer.write_all(&ping(7)).await.unwrap(); // the reuse while the first is pending
+        nothing_arrives(&mut t).await;
+        assert!(!sup.id_violation(), "the active id is dropped, not a violation");
+        assert!(replies(&out).iter().all(|v| v["id"] != 7), "no reply for 7 yet");
+        t.send(answer(7)).await.unwrap(); // the answer of the FIRST request: still cancelled, so suppressed
+        assert!(replies(&out).iter().all(|v| v["id"] != 7), "the first request's answer stays suppressed");
+        peer.write_all(&ping(7)).await.unwrap(); // now retired and forgotten: a new request
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(7));
+        t.send(answer(7)).await.unwrap();
+        assert_eq!(replies(&out).iter().filter(|v| v["id"] == 7).count(), 1, "the new request gets exactly one answer");
     }
 
     /// CONTRACT (S2): a cancel that names a PARKED `initialize` is ignored: the request is not dropped and is answered when it is admitted.

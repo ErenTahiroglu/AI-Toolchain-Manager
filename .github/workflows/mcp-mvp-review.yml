@@ -31,11 +31,13 @@ jobs:
             target: x86_64-pc-windows-msvc
             arch: X64
             exe: ai-toolchain-manager.exe
+            permanent_name: windows-x64
           - name: macos-arm64
             os: macos-15
             target: aarch64-apple-darwin
             arch: ARM64
             exe: ai-toolchain-manager
+            permanent_name: macos-arm64
     defaults:
       run:
         shell: bash
@@ -261,10 +263,93 @@ jobs:
           python -m unittest discover -s tests 2>&1 | tee "$RUNNER_TEMP/python.log"
           grep -E 'skipped' "$RUNNER_TEMP/python.log" || echo "no skipped Python test line"
 
+      # ROUND 3.1 FINAL VERIFICATION: the steps below are the permanent-only stages of ci.yml, copied unchanged (tests/test_ci_permanent_parity.py
+      # compares them with ci.yml). They are EQUIVALENT-STAGE evidence. They are NOT a run of the permanent ci.yml. No upload, no cache, no artifact.
+      # CONFIG-02C (Issue #40): machine-visible evidence per case and per operating system. Every Rust and vitest case prints one
+      # `CONFIG02C_RESULT|<id>|<os>|<status>|<reason>` line; tools/config02c_results_check.py fails this step when an id has no line (NOT RUN),
+      # has FAIL/BLOCKED, or is SKIPPED for a reason the manifest does not allow. A skipped case is listed as SKIPPED and is never counted as a pass.
+      # Fixtures are made by the tests under the runner's temporary directory; no real project file is read.
+      - name: CONFIG-02C evidence (result lines per case; the gate fails on a missing id)
+        run: |
+          OUT="${{ runner.temp }}/config02c-${{ matrix.permanent_name }}"
+          mkdir -p "$OUT"
+          OSNAME=windows
+          if [ "${{ matrix.permanent_name }}" = "macos-arm64" ]; then OSNAME=macos; fi
+          RC=0
+          (cd src-tauri && CONFIG02C_RESULTS="$OUT/rust-results.txt" cargo test --locked --target ${{ matrix.target }} config02c -- --nocapture --test-threads=1) 2>&1 | tee "$OUT/rust.log" || RC=1
+          npx vitest run src/FileSnapshot.test.tsx --reporter=verbose 2>&1 | tee "$OUT/vitest.log" || RC=1
+          python tools/config02c_results_check.py --os "$OSNAME" --manifest tests/config02c_expected_results.json --results "$OUT/rust-results.txt" "$OUT/vitest.log" --summary "$OUT/summary.txt" || RC=1
+          exit $RC
+
+      # Phase 3D-2: the SYNTHETIC pilot supply (made-up tools and bytes, acting adapter constructor) is compiled only with this non-default
+      # feature. This step lints and tests that configuration; the release build below never enables it.
+      - name: Synthetic-pilot feature configuration (lint and tests; never part of the release build)
+        working-directory: src-tauri
+        run: |
+          cargo clippy --locked --target ${{ matrix.target }} --all-targets --features synthetic-pilot -- -D warnings
+          cargo test --locked --target ${{ matrix.target }} --features synthetic-pilot
+
+      # Phase 3D-4 (B2): the jq pilot configuration. The feature is Windows-only (a compile error elsewhere), off by default and never part of the
+      # release build below. Even where it compiles, the real jq bytes stay locked; the tests use synthetic bytes only. CI-generated, SUPPORTING evidence.
+      - name: jq-pilot feature configuration (Windows only; lint and tests; never part of the release build)
+        if: matrix.permanent_name == 'windows-x64'
+        working-directory: src-tauri
+        run: |
+          cargo clippy --locked --target ${{ matrix.target }} --all-targets --features jq-pilot -- -D warnings
+          cargo test --locked --target ${{ matrix.target }} --features jq-pilot
+
+      - name: jq-pilot feature is refused on macOS at compile time (the default build there stays unable to install jq)
+        if: matrix.permanent_name == 'macos-arm64'
+        working-directory: src-tauri
+        run: |
+          if cargo check --locked --target ${{ matrix.target }} --features jq-pilot > "${{ runner.temp }}/jq-pilot-macos.txt" 2>&1; then
+            echo "the jq-pilot feature compiled on macOS: it must not"; exit 1
+          fi
+          grep -q "Windows-only" "${{ runner.temp }}/jq-pilot-macos.txt"
+          echo "refused as intended:"; grep -m1 "Windows-only" "${{ runner.temp }}/jq-pilot-macos.txt"
+
+      - name: B2 staging reproduction (synthetic bytes; supporting evidence)
+        run: python tools/run_staging.py --manifest docs/phase-3d4/b2-staging-manifest.json --skip-frontend --report "${{ runner.temp }}/b2-staging-report-${{ matrix.permanent_name }}.json"
+
+      # Phase 3D-5 (Issue #24): the one-installation allowance, on synthetic bytes only. CI-generated, SUPPORTING evidence of this commit.
+      - name: B3 one-installation staging reproduction (synthetic bytes; supporting evidence)
+        run: python tools/run_staging.py --manifest docs/phase-3d5/b3-staging-manifest.json --skip-frontend --report "${{ runner.temp }}/b3-staging-report-${{ matrix.permanent_name }}.json"
+
+      # Phase 3D-3B: runs EXACTLY the identifiers of docs/phase-3d3b/staging-manifest.json on the synthetic fixture. CI-generated, SUPPORTING evidence of
+      # this commit only (exit status 0 = every named check passed); the developer-authored assertions do not become independent by running here.
+      - name: Staging reproduction of the jq review package (synthetic fixture; supporting evidence)
+        run: python tools/run_staging.py --skip-frontend --report "${{ runner.temp }}/staging-report-${{ matrix.permanent_name }}.json"
+
       - name: Desktop release build (Tauri, no bundle, no signing)
         run: |
           npx tauri build --no-bundle --target "$TARGET" -- --locked
           ls -l "src-tauri/target/$TARGET/release/$EXE"
+
+      # Permanent-only stages after the build (copied unchanged; the two upload steps of ci.yml are omitted on purpose).
+      - name: Verify the built binary's architecture
+        run: |
+          BIN="src-tauri/target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          ls -l "$BIN"
+          if [ "${{ matrix.permanent_name }}" = "macos-arm64" ]; then file "$BIN" | tee /dev/stderr | grep -q arm64; fi
+
+      - name: Headless self-check of the built binary + cross-language audit contract
+        env:
+          ATM_DATA_DIR: ${{ runner.temp }}/atm-selfcheck-data
+        run: |
+          BIN="src-tauri/target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          OUT="${{ runner.temp }}/selfcheck-${{ matrix.permanent_name }}.json"
+          "$BIN" --self-check "$OUT"
+          head -c 1500 "$OUT"; echo   # no pipe: with pipefail, `cat | head` fails (SIGPIPE) once the file exceeds the pipe buffer
+          ATM_SELFCHECK_JSON="$OUT" python -m unittest discover -s tests -v
+
+      # For real-device acceptance only (docs/phase-3d0/DEVICE-TEST-PLAN.md): the UNSIGNED, un-notarised binary of this exact SHA,
+      # with its SHA-256. In this review workflow the copy stays on the runner and is NOT uploaded. It is run only with --self-check and an isolated ATM_DATA_DIR. It is not a release.
+      - name: Record the SHA-256 of the unsigned device-test binary
+        run: |
+          BIN="src-tauri/target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          mkdir -p "${{ runner.temp }}/device-test"
+          cp "$BIN" "${{ runner.temp }}/device-test/${{ matrix.exe }}"
+          (cd "${{ runner.temp }}/device-test" && (sha256sum "${{ matrix.exe }}" 2>/dev/null || shasum -a 256 "${{ matrix.exe }}") > SHA256.txt && echo "commit ${{ github.sha }}" >> SHA256.txt && cat SHA256.txt)
 
       - name: Whole-tree integrity and final verdict [shared stage]
         run: |
