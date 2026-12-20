@@ -72,14 +72,19 @@ Both call the same `tools/ci_verify.sh` stages: preflight, advisory, desktop, mc
 mcp-release, msrv, integrity. Steps that exist ONLY in `ci.yml` and are NOT verified by the review-branch run, because `ci.yml` triggers
 only for `development` and `main`:
 
-- CONFIG-02C result gate and its (now manual-only) upload.
-- jq-pilot feature lint and test (Windows) and the macOS refusal check.
+Round 3.1 final verification: these `ci.yml`-only steps are now REPEATED, with unchanged `run:` text, in `mcp-mvp-review.yml` (no upload, no cache, no new
+permission; `tests/test_ci_permanent_parity.py` compares the text). They passed on both OS in runs 50607747605 (`60d89a3`) and 50612805969 (`f0bf5cf`). That is EQUIVALENT-STAGE evidence. It is NOT
+an actual run of `ci.yml`:
+
+- CONFIG-02C result gate (without its manual-only upload).
+- Synthetic-pilot lint and test; jq-pilot lint and synthetic test (Windows); the macOS jq-pilot refusal check.
 - B2, B3 and jq review package staging reproductions.
-- Headless `--self-check` of the built binary and the cross-language audit contract.
-- The device-test binary hash step.
+- Architecture check, headless `--self-check` with the cross-language audit contract, and the local SHA-256 (without upload).
+
+Still NOT run: the `actions/cache` step, the upload steps, the actual `ci.yml` (workflow_dispatch not authorized), PR merge-tree CI, post-merge CI.
 
 Steps that exist only in `mcp-mvp-review.yml`: the MSIX prototype probe (Windows). The Python contract run and the frontend steps exist in both.
-Status of the permanent-only list: NOT hosted-verified on this branch. The permanent `ci.yml` is verified only after a PR or push event reaches
+Status of the permanent-only list: equivalent stages hosted-verified (run 50607747605); the permanent `ci.yml` itself is NOT. The permanent `ci.yml` is verified only after a PR or push event reaches
 `development` or `main`, which the order forbids.
 
 ### Can the exact permanent `ci.yml` be run on the review branch without a PR? (round 3.1 research, nothing was dispatched)
@@ -97,8 +102,6 @@ kind of action, a manual workflow run, and it was not authorized for this round.
 review-branch SHA with `publish_artifacts=false`, then read the run. Until the owner says yes, the distinction stays as follows:
 
 - shared-stage verification: DONE on every push (`tools/ci_verify.sh` stages, identical text for both workflows);
-- equivalent individual checks: the CONFIG-02C gate, the jq-pilot lint and test, the staging reproductions, the headless self-check and the
-  hash step each have a command in `ci.yml`; none is run by the review workflow. Running them one by one in the review workflow would copy
-  them out of the permanent file and would no longer be that file. NOT done;
+- equivalent individual checks: DONE in runs 50607747605 and 50612805969 (copied steps, parity test). They are copies and do not prove that `ci.yml` itself runs;
 - actual permanent workflow execution: NOT done;
 - actual PR merge-tree CI: NOT done (no PR may be opened).

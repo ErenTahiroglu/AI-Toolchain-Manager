@@ -5,7 +5,7 @@ Verified candidate: `647af0e725f4302a82e36a1929953df6d8e41564`. Hosted run 50543
 Protected refs checked unchanged after the push: main `ecf4cea4`, development `0fa04d8d`. Nothing was merged. No pull request was opened. No issue was changed.
 A documentation-only commit follows this file. Its own run is recorded in `RUN_LOG.md` only if it finishes green. Do not read it as a change of the candidate.
 
-> UPDATE (Round 3.1): read `ROUND_3_1_RECONCILIATION.md` first. It supersedes the open items below and the candidate SHA above.
+> UPDATE (Round 3.1 and final verification): read `ROUND_3_1_RECONCILIATION.md` first (section 7 is the final addendum; final code candidate `f0bf5cf50c40403df15bcec298a9d1f4ba0e3063`, run 50612805969). It supersedes the open items below and the candidate SHA above.
 
 ## 1. Executive summary
 
