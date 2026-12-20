@@ -87,6 +87,8 @@ pub enum ExportOutcome {
     Replaced,
     /// macOS only: the replacement happened, and the displaced old file is still in the folder under a temporary name.
     ReplacedOldKept,
+    /// R3.2 (Windows): replaced and verified; the displaced old record could not be removed and its state under the temporary name is NOT confirmed.
+    ReplacedOldUnconfirmed,
     /// R3.1: a file with exactly these bytes was already in the evidence folder. Nothing was written, moved or left behind.
     Unchanged,
 }
@@ -238,6 +240,7 @@ pub fn result_of(written: Written, recorded_at_unix: i64) -> Result<ExportResult
         WriteOutcome::Created => ExportOutcome::Created,
         WriteOutcome::Replaced => ExportOutcome::Replaced,
         WriteOutcome::ReplacedOldKept => ExportOutcome::ReplacedOldKept,
+        WriteOutcome::ReplacedOldUnconfirmed => ExportOutcome::ReplacedOldUnconfirmed,
         WriteOutcome::Unchanged => ExportOutcome::Unchanged,
     };
     Ok(ExportResult {

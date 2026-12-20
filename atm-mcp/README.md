@@ -145,8 +145,8 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
   needs a hard cap later, that is a functional change.
 - Session bounds (RT-04, rewritten for CR-01; `src/guard.rs`, `src/writer.rs`, `src/supervisor.rs`, `src/main.rs`):
   - **Admission.** At most 8 requests are handed to the SDK at a time (stdin is not read while all 8 are open, so the pipe pushes back on
-    the client). A request stays charged until ITS OWN answer is taken by the writer thread. There is no time-based release. The id is freed
-    right before that write starts, so a client that has read an answer can reuse the id. A request whose id is still open is dropped without
+    the client). A request stays charged until ITS OWN answer is completely written (R31-02; before that, a cancel can still withdraw the answer, and a cancel after the first byte is ignored). There is no time-based release. The id stays reserved
+    until the write is complete or has failed. A request that reuses an id whose answer is being written is held in the parking lot and admitted after the write (not lost, not admitted early). A request whose id is otherwise still open is dropped without
     an answer, and no guard reply is sent for an open id (each admitted request gets exactly one answer).
   - **Notifications and cancellation.** `notifications/initialized` is forwarded once. `notifications/cancelled` is honored by the guard
     (MCP 2025-06-18, 2025-11-25 and 2026-07-28: a receiver SHOULD NOT answer a cancelled request and MAY ignore a cancel for an unknown,

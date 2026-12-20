@@ -32,6 +32,12 @@ REQUIRED_EVERY=(
   a_rejection_for_a_parked_id_is_suppressed
   cancel_while_the_answer_waits_in_the_writer_queue_suppresses_it
   cancel_after_the_write_started_does_not_stop_that_answer
+  an_id_stays_reserved_while_its_answer_is_being_written
+  a_malformed_frame_with_an_id_that_is_being_written_gets_no_reply
+  a_cancel_during_an_active_write_changes_nothing
+  a_complete_write_retires_the_admission_and_a_failed_write_ends_the_session
+  the_id_stays_reserved_while_the_line_is_written_and_is_freed_after_the_complete_write
+  on_done_runs_after_the_write_for_written_failed_and_withdrawn_lines
   a_watchdog_that_cannot_start_is_reported
   status_v2_states_the_one_file_read_and_nothing_else
   a_malformed_frame_with_a_cancelled_and_retired_id_gets_no_reply_and_ends_the_session
@@ -71,7 +77,7 @@ REQUIRED_SUP=(
   cancellation_while_admission_is_full_is_honored_without_wire_responses
   native_workers_are_bounded_by_the_permit_count
 )
-# The ONLY tests that may be ignored, per feature set (exact names, sorted). Any other ignored test, or a missing one, is a failure.
+# The ONLY tests that may be ignored, per feature set (exact names WITH multiplicity). Any other ignored test, a repeated one, or a missing one, is a failure.
 IGNORED_DEFAULT="e2e_v2_reports_the_desktop_export t25_repository_boundary_is_checked_outside_cargo"
 IGNORED_SYNTH="e2e_chain_1_propose e2e_chain_3_status e2e_v2_reports_the_desktop_export t25_repository_boundary_is_checked_outside_cargo"
 REQUIRED_FULL=(
@@ -98,9 +104,16 @@ REQUIRED_FULL=(
 DESK_REQUIRED_ALL=(
   cr04_this_host_refuses_without_a_disposable_root
   a_fresh_root_below_the_runner_temp_passes
-  r2_04_the_app_folder_is_created_owner_only_and_a_second_call_accepts_it
+  r3_2_the_happy_path_binds_checks_and_creates_through_the_verified_handle
+  r3_2_a_replaced_root_is_refused_before_any_write
+  r3_2_an_identity_mismatch_before_the_desktop_write_creates_nothing
+  r3_2_a_mismatch_between_stages_is_refused_and_earlier_files_are_preserved
+  r3_2_a_redirected_ancestor_is_refused
+  r3_2_a_root_that_is_not_the_direct_child_of_the_runner_temp_is_refused
+  r3_2_bind_refuses_a_used_root_an_existing_pin_and_a_pin_inside_the_root
+  r3_2_unrelated_descendants_are_preserved
+  r3_2_there_is_no_application_directed_removal
   r2_04_a_link_at_the_app_folder_name_is_refused_and_its_target_is_untouched
-  r2_04_a_redirected_root_is_refused_and_its_target_is_untouched
   r2_04_the_creation_is_bound_to_the_root_handle
   r2_03_at_the_retained_limit_a_new_export_is_refused_and_nothing_is_deleted
   r2_03_below_the_retained_limit_an_export_works
@@ -111,6 +124,12 @@ DESK_REQUIRED_ALL=(
 DESK_REQUIRED_WINDOWS=(
   r2_08_a_published_file_that_fails_the_owner_dacl_check_is_not_a_success
   r2_08_the_final_file_of_a_normal_export_has_the_owner_only_dacl
+  r3_2_a_successful_restoration_move_is_not_reported_as_restored_when_the_name_changed
+  r3_2_a_missing_aside_file_is_uncertain_not_kept
+  r3_2_a_taken_name_at_step_4b_keeps_the_previous_record_aside_and_says_so_after_checking
+  r3_2_step_4b_failure_with_a_missing_aside_file_is_uncertain
+  r3_2_step_4b_failure_says_not_published_only_when_the_old_file_is_back
+  r3_2_a_failed_removal_is_described_by_what_the_aside_name_holds
 )
 DESK_REQUIRED_NOT_WINDOWS=(
   r2_03_a_replacement_keeps_the_displaced_record_and_deletes_nothing
@@ -119,7 +138,7 @@ DESK_REQUIRED_MACOS=(
   r2_03_a_second_change_before_the_rollback_of_a_create_is_uncertain_and_moves_nothing
   cr03_a_second_substitution_before_the_rollback_is_uncertain_and_deletes_nothing
 )
-DESK_IGNORED_E2E="e2e_export_writes_the_snapshot_for_the_mcp_reader rt07_e2e_chain_2_desktop"
+DESK_IGNORED_E2E="e2e_bind_disposable_root e2e_export_writes_the_snapshot_for_the_mcp_reader e2e_root_is_still_the_bound_root rt07_e2e_chain_2_desktop"
 DESK_IGNORED_HELPER="child_abort_during_consume generate_synthetic_v4_fixture"
 
 require_ok() { # <log> <name>...
@@ -131,22 +150,19 @@ require_ok() { # <log> <name>...
   done
 }
 
-# Like expect_ignored, but keeps multiplicity (no `sort -u`): a name that is ignored twice, or a duplicate hidden by uniqueness, is a failure.
-expect_ignored_exact() { # <log> <label> <space separated exact names, sorted>
-  local got n
+# R31-05: the ONE ignored-test gate, for the desktop crate and for every atm-mcp feature set. It keeps MULTIPLICITY (no `sort -u`): a name that is
+# ignored twice, a duplicate hidden by uniqueness, a missing expected name and a different name are all failures. The expected list is
+# sorted here with the same `sort` as the observed list, so the order of the list in this file does not matter.
+expect_ignored_exact() { # <log> <label> <space separated exact names (a name that is expected twice is written twice)>
+  local got want n
   got=$(strip_cr < "$1" | { grep -aE '^test .* \.\.\. ignored' || true; } | sed -E 's/^test (([A-Za-z0-9_]+::)*)//; s/ \.\.\. ignored.*$//' | sort | tr '\n' ' ' | sed 's/ $//')
+  want=$(printf '%s\n' $3 | sort | tr '\n' ' ' | sed 's/ $//')
   strip_cr < "$1" | { grep -aE '^test .* \.\.\. ignored' || true; }
-  [ "$got" = "$3" ] || fail "ignored tests ($2): expected [$3] but found [$got]"
-  n=$(printf '%s\n' "$3" | wc -w | tr -d ' ')
-  echo "DESKTOP_IGNORED_EXACT label=$2 count=$n"
+  [ "$got" = "$want" ] || fail "ignored tests ($2): expected [$want] but found [$got]"
+  n=$(printf '%s\n' $3 | wc -w | tr -d ' ')
+  echo "IGNORED_EXACT label=$2 count=$n"
 }
 
-expect_ignored() { # <log> <label> <space separated exact names>
-  local got
-  got=$(strip_cr < "$1" | { grep -aE '^test .* \.\.\. ignored' || true; } | sed -E 's/^test (([A-Za-z0-9_]+::)*)//; s/ \.\.\. ignored.*$//' | sort -u | tr '\n' ' ' | sed 's/ $//')
-  strip_cr < "$1" | { grep -aE '^test .* \.\.\. ignored' || true; }
-  [ "$got" = "$3" ] || fail "ignored tests ($2): expected [$3] but found [$got]"
-}
 suite_total() { # <log> <label>
   strip_cr < "$1" | { grep -E '^test result:' || true; } | awk -v l="$2" '{p+=$4; f+=$6; i+=$8; x+=$12; n+=1} END {printf "%s binaries=%d passed=%d failed=%d ignored=%d filtered=%d\n", l, n, p, f, i, x}'
   local failed
@@ -220,7 +236,7 @@ stage_mcp() {
       default | supervised-tests) ignored_list="$IGNORED_DEFAULT" ;;
       *) ignored_list="$IGNORED_SYNTH" ;;
     esac
-    expect_ignored "$log" "$label" "$ignored_list"
+    expect_ignored_exact "$log" "mcp:$label" "$ignored_list"
     # the "six tools, no status tool" tests exist only where the status surface is absent (no synthetic-e2e)
     case "$label" in
       default) require_ok "$log" "${REQUIRED_DEFAULT[@]}" ;;
@@ -261,26 +277,36 @@ stage_e2e() {
   local root="$RUNNER_TEMP/atm-e2e-$GITHUB_RUN_ID"
   case "$root" in "$RUNNER_TEMP"/atm-e2e-[0-9]*) ;; *) fail "unexpected disposable root name" ;; esac
   [ ! -e "$root" ] || fail "the disposable root already exists"
-  mkdir "$root"
-  # R2-04: the cleanup removes only the object that this stage created. Its identity (the inode / file index) is recorded now and compared
-  # before the removal; a different object at the name (replaced or redirected) is PRESERVED, reported, and fails the stage.
-  local root_id; root_id="$(stat -c '%d:%i' "$root" 2>/dev/null || stat -f '%d:%i' "$root" 2>/dev/null || ls -di "$root" | awk '{print $1}')"
-  [ -n "$root_id" ] || fail "cannot read the identity of the disposable root"
-  if command -v cygpath >/dev/null 2>&1; then ATM_E2E_DISPOSABLE_ROOT="$(cygpath -w "$root")"; else ATM_E2E_DISPOSABLE_ROOT="$root"; fi
-  export ATM_E2E_DISPOSABLE_ROOT
+  mkdir "$root"   # the RUNNER creates the root (this script runs on the runner); the application only binds to it and never removes it
   local out="$LOG/e2e"; mkdir -p "$out"
+  local pin="$out/root.pin"
+  if command -v cygpath >/dev/null 2>&1; then
+    ATM_E2E_DISPOSABLE_ROOT="$(cygpath -w "$root")"; ATM_E2E_ROOT_PIN="$(cygpath -w "$pin")"
+  else
+    ATM_E2E_DISPOSABLE_ROOT="$root"; ATM_E2E_ROOT_PIN="$pin"
+  fi
+  export ATM_E2E_DISPOSABLE_ROOT ATM_E2E_ROOT_PIN
+  [ ! -e "$pin" ] || fail "the root pin already exists"
+  # R3.2 (R31-01), step 0: the NATIVE identity of the runner-created root is captured by the test binary from the folder it actually opened
+  # (handle walk, empty root, direct child of RUNNER_TEMP, same volume) and written to a pin OUTSIDE the root. Every later step compares
+  # with it before it writes. A shell `stat` inode is NOT used: it is not a native object identity.
+  (cd "$ROOT/src-tauri" && cargo test --locked --target "$TARGET" --lib e2e_bind_disposable_root -- --ignored --show-output) 2>&1 | tee "$out/bind.log"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || fail "the disposable root could not be bound"
+  strip_cr < "$out/bind.log" | grep -E '^E2E_ROOT_BOUND created_by=runner identity=native identity_captured=true writes_into_root=none$' || fail "no root-bound marker"
+  [ -s "$pin" ] || fail "the root identity was not recorded"
   local rc=0
   e2e_chain "$out" || rc=$?
-  local now_id; now_id="$(stat -c '%d:%i' "$root" 2>/dev/null || stat -f '%d:%i' "$root" 2>/dev/null || ls -di "$root" 2>/dev/null | awk '{print $1}')"
-  if [ -d "$root" ] && [ ! -L "$root" ] && [ "$now_id" = "$root_id" ]; then
-    rm -rf "$root"
-    [ ! -e "$root" ] || fail "the disposable root was not removed"
-  else
-    echo "E2E_ROOT_PRESERVED reason=identity-changed-or-missing"
-    fail "the disposable root is not the object this stage created; nothing was removed"
+  # The root is judged again after the chain. It is NEVER removed here: the application does no recursive cleanup, the hosted runner disposes of the
+  # root. Nothing is reported as removed.
+  local rc2=0
+  (cd "$ROOT/src-tauri" && cargo test --locked --target "$TARGET" --lib e2e_root_is_still_the_bound_root -- --ignored --show-output) 2>&1 | tee "$out/still-bound.log" || rc2=$?
+  strip_cr < "$out/still-bound.log" | grep -E '^E2E_ROOT_STILL_BOUND identity=unchanged retained_for_runner_disposal=true application_directed_deletion=none$' || rc2=1
+  if [ "$rc2" -ne 0 ]; then
+    echo "E2E_ROOT_NOT_STILL_BOUND root=retained"
+    fail "the disposable root is not the object that was bound; nothing was removed"
   fi
   [ "$rc" -eq 0 ] || fail "the end-to-end chain failed (status $rc)"
-  echo "E2E_CHAIN_OK target=$TARGET root=disposable removed=true"
+  echo "E2E_CHAIN_OK target=$TARGET root=disposable created_by=runner identity_captured=true writes_completed=true retained_for_runner_disposal=true application_directed_recursive_deletion=none"
 }
 
 e2e_chain() { # <log dir>; runs in a subshell-free function so that `return 1` reaches the caller, which then fails the stage

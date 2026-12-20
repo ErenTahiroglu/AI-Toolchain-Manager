@@ -25,7 +25,7 @@ pub struct Facts<'a> {
 }
 
 /// Component list with a case fold on Windows, so `starts_with` is a component test and not a text prefix test.
-fn parts(p: &Path) -> Vec<String> {
+pub(crate) fn parts(p: &Path) -> Vec<String> {
     p.components()
         .map(|c| {
             let s = c.as_os_str().to_string_lossy().into_owned();

@@ -111,7 +111,7 @@ acceptance.
 
 ### 3.3 Export result (closed)
 
-Success: `{ schema: "atm.ci-export.v1", outcome: "CREATED" | "REPLACED" | "REPLACED_OLD_KEPT" | "UNCHANGED" (R3.1: the same bytes were already there), directoryFlushed: bool, recordedAt, validUntil }`
+Success: `{ schema: "atm.ci-export.v1", outcome: "CREATED" | "REPLACED" | "REPLACED_OLD_KEPT" | "REPLACED_OLD_UNCONFIRMED" (R3.2: Windows, old record state not confirmed) | "UNCHANGED" (R3.1: the same bytes were already there), directoryFlushed: bool, recordedAt, validUntil }`
 (UTC `YYYY-MM-DDTHH:MM:SSZ`, `validUntil = recordedAt + 3600 s`). No path.
 
 Write failures map to closed `AppError` codes with Turkish text and no OS text or path. RT-03: a failure carries the publication state

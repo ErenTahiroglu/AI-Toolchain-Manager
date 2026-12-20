@@ -39,8 +39,9 @@
 //!
 //! SESSION BOUNDS (RT-04, CR-01).
 //!   5. ADMISSION: at most `Limits::max_in_flight` requests are handed to the SDK at a time. While the limit is reached, stdin is NOT read
-//!      (the OS pipe applies back-pressure to the client). A request stays charged until ITS OWN answer is taken by the writer thread
-//!      (the id is freed right before the write starts, so a client that has read the answer can reuse the id). There is NO time-based
+//!      (the OS pipe applies back-pressure to the client). A request stays charged until ITS OWN answer is COMPLETELY WRITTEN (R31-02: the
+//!      writer thread decides at the dequeue point whether a cancelled answer is withdrawn; after that the id stays reserved until the write is
+//!      complete or has failed; a frame that reuses it meanwhile is held in the parking lot, not admitted early and not lost). There is NO time-based
 //!      release: work that does not finish is bounded by the watchdog (`supervisor`), which ends the process.
 //!   6. ACTIVE IDS: a request whose id is still active is dropped without an answer, and no guard reply is sent for an active id, so every
 //!      admitted request gets exactly one answer.
@@ -152,12 +153,21 @@ impl Session {
         self.freed.notify_one();
     }
 
-    /// The writer took the answer for `id`: retire the id, and say whether the answer may be written. False when the client cancelled
-    /// `id` before this point (R2-01): the answer is then withdrawn, nothing goes on the wire, and the id is still retired here, once.
-    fn retire_for_write(&self, id: &RequestId) -> bool {
-        let cancelled = self.sup.retire(id);
+    /// The writer took the answer for `id`: say whether the answer may be written. False when the client cancelled `id` before this point
+    /// (R2-01): the answer is then withdrawn, nothing goes on the wire, and the id is retired here, once. True: the write starts and the id STAYS
+    /// reserved (R31-02) until `finish_write` runs after the complete write or the failure.
+    fn begin_write(&self, id: &RequestId) -> bool {
+        let write = self.sup.begin_write(id);
+        if !write {
+            self.freed.notify_one();
+        }
+        write
+    }
+
+    /// The write of the answer for `id` is over (complete, or failed): retire the id and free its slot.
+    fn finish_write(&self, id: &RequestId) {
+        self.sup.retire(id);
         self.freed.notify_one();
-        !cancelled
     }
 
     /// The session is over and nothing more is written.
@@ -173,7 +183,7 @@ impl Session {
     }
 }
 
-/// Frees an admitted id unless the line was queued (then the writer's dequeue hook frees it). It also covers a send future that is
+/// Frees an admitted id unless the line was queued (then the writer's two callbacks own it: the dequeue hook decides, the end of the write retires). It also covers a send future that is
 /// dropped before its first poll, and every early return before the queue.
 struct ReleaseGuard {
     session: Arc<Session>,
@@ -362,8 +372,8 @@ where
         }
     }
 
-    /// One line through the writer thread. `release` frees the id of the answered request, and ONLY through the writer's dequeue hook
-    /// (exactly once, right before the write starts), or directly when the line was never queued (including a future that is dropped
+    /// One line through the writer thread. `release` retires the id of the answered request, and ONLY through the writer's two callbacks
+    /// (the dequeue hook decides whether the line is written; the end of the write retires the id, exactly once), or directly when the line was never queued (including a future that is dropped
     /// before its first poll: `ReleaseGuard`). Rejection replies never release.
     ///
     /// The write deadline counts from the START of the write, as published by the writer thread (`Writer::writing_since`), never from the
@@ -393,18 +403,34 @@ where
             };
             // The cancellation decision is made by the writer thread when it takes the line (`retire_for_write`): that is the last point
             // before the first byte, so a cancel that arrives while the answer waits in the queue still withdraws it.
+            // R31-02: the id stays reserved while the line is written. `wrote` tells the completion callback whether THIS line started a write, so a
+            // withdrawn (cancelled) line never retires an admission that a later request may already hold.
+            let wrote = Arc::new(AtomicBool::new(false));
             let hook: Option<Box<dyn FnOnce() -> bool + Send>> = id.clone().map(|id| {
                 let s = Arc::clone(&session);
-                Box::new(move || s.retire_for_write(&id)) as Box<dyn FnOnce() -> bool + Send>
+                let wrote = Arc::clone(&wrote);
+                Box::new(move || {
+                    let write = s.begin_write(&id);
+                    wrote.store(write, Ordering::SeqCst);
+                    write
+                }) as Box<dyn FnOnce() -> bool + Send>
             });
-            let mut ack = match session.writer.submit(line, hook) {
+            let done: Option<Box<dyn FnOnce() + Send>> = id.clone().map(|id| {
+                let s = Arc::clone(&session);
+                Box::new(move || {
+                    if wrote.load(Ordering::SeqCst) {
+                        s.finish_write(&id);
+                    }
+                }) as Box<dyn FnOnce() + Send>
+            });
+            let mut ack = match session.writer.submit_with_done(line, hook, done) {
                 Ok(ack) => ack,
                 Err(_) => {
                     session.fail();
                     return Err(io_err(std::io::ErrorKind::BrokenPipe, "atm-mcp: writer ended"));
                 }
             };
-            // Queued: from here the dequeue hook owns the release.
+            // Queued: from here the writer's two callbacks own the reservation (dequeue decides, the end of the write retires).
             guard.disarm();
             loop {
                 match tokio::time::timeout(Duration::from_millis(50), &mut ack).await {
@@ -524,7 +550,9 @@ where
                 continue;
             }
             // Parked requests are admitted first, in arrival order, as slots free up.
-            if !self.session.full() {
+            let front_waits_for_a_write =
+                matches!(self.parked.front(), Some(JsonRpcMessage::Request(r)) if self.session.sup.is_writing(&r.id));
+            if !self.session.full() && !front_waits_for_a_write {
                 if let Some(parked) = self.parked.pop_front() {
                     if let JsonRpcMessage::Request(request) = parked {
                         if self.session.sup.admit(&request.id, Instant::now()) {
@@ -598,7 +626,17 @@ where
                 // A request with an id that is still active or waiting is dropped; the first request keeps its one answer.
                 Ok(JsonRpcMessage::Request(request)) => {
                     let waiting = self.parked.iter().any(|m| matches!(m, JsonRpcMessage::Request(r) if r.id == request.id));
-                    if waiting || self.session.sup.is_active(&request.id) {
+                    if waiting {
+                        continue;
+                    }
+                    // R31-02: the answer of that id is being written right now. The id is still reserved, so the request is NOT admitted yet and the
+                    // frame is not lost: it waits in the parking lot and is admitted when the write is over (a client that has read a whole answer
+                    // may legally send the id again under 2026-07-28).
+                    if self.session.sup.is_writing(&request.id) {
+                        self.parked.push_back(JsonRpcMessage::Request(request));
+                        continue;
+                    }
+                    if self.session.sup.is_active(&request.id) {
                         continue;
                     }
                     // S1: the id of a cancelled request that never got a response. No reply, no admission, and the process ends.
@@ -975,10 +1013,10 @@ mod tests {
         assert!(replies(&out).is_empty(), "no second terminal message for the active id 5");
     }
 
-    /// CONTRACT (CR-01 id reuse): the id is free BEFORE the first answer byte can reach the client, so a client that reads the answer can
-    /// reuse the id at once. Staged with a blocked writer: the bytes are not out yet, the id is already free.
+    /// CONTRACT (R31-02, replaces the CR-01 rule): the id stays reserved while the answer is written and is freed only after the complete write.
+    /// Staged with a blocked writer: the write has started, the bytes are not out, and the id is still reserved.
     #[tokio::test]
-    async fn the_id_is_freed_when_the_writer_takes_the_line_not_after_the_write() {
+    async fn the_id_stays_reserved_while_the_line_is_written_and_is_freed_after_the_complete_write() {
         let open = Arc::new(AtomicBool::new(false));
         let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
         let w = Writer::spawn(Gated { open: Arc::clone(&open), bytes: Arc::clone(&bytes) }, WRITER_BUDGET).unwrap();
@@ -988,13 +1026,15 @@ mod tests {
         assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
         let send = tokio::spawn(t.send(answer(1)));
         let start = Instant::now();
-        while sup.is_active(&RequestId::Number(1)) && start.elapsed() < Duration::from_secs(2) {
+        while !sup.is_writing(&RequestId::Number(1)) && start.elapsed() < Duration::from_secs(2) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(!sup.is_active(&RequestId::Number(1)), "id freed at dequeue");
+        assert!(sup.is_writing(&RequestId::Number(1)), "the write has started");
+        assert!(sup.is_active(&RequestId::Number(1)), "R31-02: the id is NOT freed at dequeue");
         assert!(bytes.lock().unwrap().is_empty(), "the answer bytes are still blocked in the writer");
         open.store(true, Ordering::SeqCst);
         send.await.unwrap().unwrap();
+        assert!(!sup.is_active(&RequestId::Number(1)), "freed after the complete write");
         assert_eq!(bytes.lock().unwrap().iter().filter(|b| **b == b'\n').count(), 1);
     }
 
@@ -1360,6 +1400,134 @@ mod tests {
         assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(7));
         t.send(answer(7)).await.unwrap();
         assert_eq!(replies(&out).iter().filter(|v| v["id"] == 7).count(), 1, "the new request gets exactly one answer");
+    }
+
+    /// A stdout that blocks inside `write` until the test lets it go, and can then fail. It makes an ACTIVE write observable (R31-02).
+    struct Gate {
+        bytes: Bytes,
+        go: Arc<Mutex<std::sync::mpsc::Receiver<bool>>>,
+    }
+    impl Write for Gate {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let keep_going = self.go.lock().unwrap().recv().unwrap_or(false);
+            if !keep_going {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "test: the host went away"));
+            }
+            self.bytes.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    type GateTransport =
+        (GuardedTransport<tokio::io::DuplexStream>, Arc<Supervisor>, tokio::io::DuplexStream, Writer, std::sync::mpsc::Sender<bool>, Bytes);
+
+    fn gated() -> GateTransport {
+        let bytes: Bytes = Arc::new(Mutex::new(Vec::new()));
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<bool>();
+        let w = Writer::spawn(Gate { bytes: Arc::clone(&bytes), go: Arc::new(Mutex::new(go_rx)) }, WRITER_BUDGET).unwrap();
+        let (rd, peer) = tokio::io::duplex(64 * 1024);
+        let limits = Limits { max_in_flight: 8, write_deadline: Duration::from_secs(5), close_deadline: Duration::from_millis(300) };
+        let (t, sup) = transport(rd, w.clone(), limits);
+        (t, sup, peer, w, go_tx, bytes)
+    }
+
+    /// Admits request 1, starts its answer and returns once the writer is INSIDE the write of that answer.
+    async fn start_active_write(
+        t: &mut GuardedTransport<tokio::io::DuplexStream>,
+        peer: &mut tokio::io::DuplexStream,
+        w: &Writer,
+    ) -> tokio::task::JoinHandle<std::io::Result<()>> {
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
+        let send = tokio::spawn(t.send(answer(1)));
+        for _ in 0..400 {
+            if w.writing_since().is_some() {
+                return send;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the write never started");
+    }
+
+    /// CONTRACT (R31-02): the id of an answer that is being WRITTEN stays reserved to its admission until the write is complete. A new request with
+    /// that id is not admitted meanwhile. It is served once, after the answer is complete (a client that has read a whole answer may legally reuse the
+    /// id under 2026-07-28, so the frame is held, not lost).
+    #[tokio::test]
+    async fn an_id_stays_reserved_while_its_answer_is_being_written() {
+        let (mut t, sup, mut peer, w, go, bytes) = gated();
+        let send = start_active_write(&mut t, &mut peer, &w).await;
+        assert!(sup.is_active(&RequestId::Number(1)), "the admission lives until the write is complete");
+        peer.write_all(&ping(1)).await.unwrap();
+        nothing_arrives(&mut t).await;
+        assert!(bytes.lock().unwrap().is_empty(), "the write is still blocked");
+        go.send(true).unwrap();
+        send.await.unwrap().unwrap();
+        assert_eq!(
+            request_id(tokio::time::timeout(Duration::from_secs(2), t.receive()).await.unwrap().unwrap()),
+            RequestId::Number(1),
+            "served after completion"
+        );
+        let lines = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert_eq!(lines.lines().count(), 1, "one complete answer so far");
+        assert!(!sup.id_violation());
+    }
+
+    /// CONTRACT (R31-02): a MALFORMED frame with the id of an answer that is being written gets no rejection. Two terminal messages for one id
+    /// are never written.
+    #[tokio::test]
+    async fn a_malformed_frame_with_an_id_that_is_being_written_gets_no_reply() {
+        let (mut t, sup, mut peer, w, go, bytes) = gated();
+        let send = start_active_write(&mut t, &mut peer, &w).await;
+        peer.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"ping","method":"ping"}"#).await.unwrap();
+        peer.write_all(b"\n").await.unwrap();
+        nothing_arrives(&mut t).await;
+        go.send(true).unwrap();
+        go.send(true).unwrap(); // a second permit: a rejection reply, if one were (wrongly) queued, must not stay blocked
+        send.await.unwrap().unwrap();
+        nothing_arrives(&mut t).await;
+        let out = replies(&bytes);
+        assert_eq!(out.iter().filter(|v| v["id"] == 1).count(), 1, "exactly one terminal message for id 1: {out:?}");
+        assert!(!sup.id_violation());
+    }
+
+    /// CONTRACT (R31-02): a cancel that arrives once the first byte is out is ignored. The line is complete, and the cancel leaves no mark that would
+    /// turn a later request with the id into a violation.
+    #[tokio::test]
+    async fn a_cancel_during_an_active_write_changes_nothing() {
+        let (mut t, sup, mut peer, w, go, bytes) = gated();
+        let send = start_active_write(&mut t, &mut peer, &w).await;
+        peer.write_all(&cancel(1)).await.unwrap();
+        nothing_arrives(&mut t).await; // the cancel is read here
+        go.send(true).unwrap();
+        send.await.unwrap().unwrap();
+        assert_eq!(replies(&bytes).iter().filter(|v| v["id"] == 1).count(), 1, "the answer was written whole");
+        assert!(!sup.is_active(&RequestId::Number(1)), "retired after the complete write");
+        peer.write_all(&ping(1)).await.unwrap();
+        assert_eq!(request_id(tokio::time::timeout(Duration::from_secs(2), t.receive()).await.unwrap().unwrap()), RequestId::Number(1));
+        assert!(!sup.id_violation(), "the ignored cancel is not remembered");
+    }
+
+    /// CONTRACT (R31-02): a complete write retires the admission (charge freed, id reusable). A failed write ends the session and retires it too.
+    #[tokio::test]
+    async fn a_complete_write_retires_the_admission_and_a_failed_write_ends_the_session() {
+        let (mut t, sup, mut peer, w, go, _bytes) = gated();
+        let send = start_active_write(&mut t, &mut peer, &w).await;
+        assert_eq!(sup.admitted_count(), 1);
+        go.send(true).unwrap();
+        send.await.unwrap().unwrap();
+        assert_eq!(sup.admitted_count(), 0, "charge released after the complete write");
+        // second admission: the host goes away during the write
+        peer.write_all(&ping(2)).await.unwrap();
+        assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(2));
+        let send = tokio::spawn(t.send(answer(2)));
+        go.send(false).unwrap();
+        assert!(send.await.unwrap().is_err(), "the failed write is reported");
+        assert!(sup.is_terminal());
+        assert!(!sup.is_active(&RequestId::Number(2)), "retired on the failure too");
+        assert!(t.receive().await.is_none(), "nothing is served after a failed write");
     }
 
     /// CONTRACT (S2): a cancel that names a PARKED `initialize` is ignored: the request is not dropped and is answered when it is admitted.

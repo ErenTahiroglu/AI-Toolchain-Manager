@@ -6,8 +6,10 @@
 //!   * A failed or partial write makes the writer TERMINAL: that line is acknowledged with the error, and no later line is ever written.
 //!     (The stream may hold a partial line; nothing may follow it.)
 //!   * Queued bytes are counted and capped by `budget`. A submit that would pass the budget makes the writer terminal.
-//!   * `on_dequeue` runs on the writer thread right before the write starts. The guard frees the request id there, so a client that has
-//!     read the answer can reuse the id (the id is already free before the first byte can reach the client).
+//!   * `on_dequeue` runs on the writer thread right before the write starts. It is the last point where a line can be withdrawn (a cancelled
+//!     request). The request id is NOT freed there (R31-02): it stays reserved while the line is written.
+//!   * `on_done` runs on the writer thread after the write is over (written and flushed, failed, or withdrawn), before the acknowledgement. The guard
+//!     retires the request id there, so the reservation ends at the complete-write boundary or at the failure, even if the sending future was dropped.
 //!   * `writing_since` tells a watchdog how long the current write has been running.
 //!
 //! Nothing here cancels an operating-system write that is blocked. The process-level watchdog bounds that case.
@@ -23,9 +25,13 @@ use tokio::sync::oneshot;
 /// as done and nothing is written). This is the last point where a line can still be withdrawn: once it returns true the write has started.
 type OnDequeue = Box<dyn FnOnce() -> bool + Send>;
 
+/// Runs on the writer thread after the write of the line is over (written and flushed, failed, or withdrawn), right before the acknowledgement.
+type OnDone = Box<dyn FnOnce() + Send>;
+
 struct Job {
     line: Vec<u8>,
     on_dequeue: Option<OnDequeue>,
+    on_done: Option<OnDone>,
     ack: oneshot::Sender<io::Result<()>>,
 }
 
@@ -74,7 +80,7 @@ impl Writer {
         let worker = Arc::clone(&shared);
         start(Box::new(move || {
             while let Ok(job) = rx.recv() {
-                let Job { line, on_dequeue, ack } = job;
+                let Job { line, on_dequeue, on_done, ack } = job;
                 let len = line.len();
                 let write_it = on_dequeue.is_none_or(|f| f());
                 let result = if worker.dead.load(Ordering::SeqCst) {
@@ -91,6 +97,9 @@ impl Writer {
                     r
                 };
                 worker.queued.fetch_sub(len, Ordering::SeqCst);
+                if let Some(done) = on_done {
+                    done();
+                }
                 let _ = ack.send(result);
             }
         }))?;
@@ -99,6 +108,16 @@ impl Writer {
 
     /// Queues one complete line (the caller includes the final `\n`). An empty `line` is a flush marker.
     pub fn submit(&self, line: Vec<u8>, on_dequeue: Option<OnDequeue>) -> Result<oneshot::Receiver<io::Result<()>>, SubmitError> {
+        self.submit_with_done(line, on_dequeue, None)
+    }
+
+    /// Like [`Writer::submit`], with a callback that runs on the writer thread when the write is over (R31-02: the guard retires the request id there).
+    pub fn submit_with_done(
+        &self,
+        line: Vec<u8>,
+        on_dequeue: Option<OnDequeue>,
+        on_done: Option<OnDone>,
+    ) -> Result<oneshot::Receiver<io::Result<()>>, SubmitError> {
         if self.shared.dead.load(Ordering::SeqCst) {
             return Err(SubmitError::Terminal);
         }
@@ -111,7 +130,7 @@ impl Writer {
         }
         self.shared.peak.fetch_max(now, Ordering::SeqCst);
         let (ack, rx) = oneshot::channel();
-        if self.tx.send(Job { line, on_dequeue, ack }).is_err() {
+        if self.tx.send(Job { line, on_dequeue, on_done, ack }).is_err() {
             self.shared.queued.fetch_sub(len, Ordering::SeqCst);
             self.shared.dead.store(true, Ordering::SeqCst);
             return Err(SubmitError::Terminal);
@@ -186,6 +205,32 @@ mod tests {
     fn a_writer_thread_that_cannot_start_is_an_error() {
         let r = Writer::spawn_with(Vec::<u8>::new(), 1024, |_body| Err(io::Error::other("no thread")));
         assert!(r.is_err());
+    }
+
+    /// CONTRACT (R31-02): `on_done` runs on the writer thread AFTER the write and the flush (and so after the dequeue hook), before the ack, for a
+    /// written line, for a failed write and for a withdrawn line.
+    #[test]
+    fn on_done_runs_after_the_write_for_written_failed_and_withdrawn_lines() {
+        let (out, log, _bytes) = recording();
+        let w = Writer::spawn(out, 1024).unwrap();
+        let (l1, l2) = (log.clone(), log.clone());
+        let a = w
+            .submit_with_done(
+                b"one\n".to_vec(),
+                Some(Box::new({
+                    let l = log.clone();
+                    move || {
+                        l.push("dequeue");
+                        true
+                    }
+                })),
+                Some(Box::new(move || l1.push("done"))),
+            )
+            .unwrap();
+        let b = w.submit_with_done(b"two\n".to_vec(), Some(Box::new(|| false)), Some(Box::new(move || l2.push("done-withdrawn")))).unwrap();
+        a.blocking_recv().unwrap().unwrap();
+        b.blocking_recv().unwrap().unwrap();
+        assert_eq!(log.all(), ["dequeue", "write", "flush", "done", "done-withdrawn"]);
     }
 
     #[test]

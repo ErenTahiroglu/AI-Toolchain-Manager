@@ -158,6 +158,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           function Invoke-Native { param([string]$Exe, [string[]]$Arguments) & $Exe @Arguments; if ($LASTEXITCODE -ne 0) { throw "native step failed: $LASTEXITCODE" } }
+          # R31-04: package ownership is decided by .github/msix-prototype/ownership.py (tested on its own), from the identity of the GENERATED package.
+          function Get-PackageFacts { param([string]$Name) @(Get-AppxPackage -Name $Name | ForEach-Object { [ordered]@{ Name = $_.Name; Publisher = $_.Publisher; Version = [string]$_.Version; Architecture = [string]$_.Architecture; ResourceId = [string]$_.ResourceId; PackageFullName = $_.PackageFullName } }) }
+          function Get-OwnershipVerdict {
+            param($Expected, $Pre, [bool]$Attempted, [bool]$InstallOk, $Installed)
+            $req = [ordered]@{ expected = $Expected; preExisting = @($Pre); attempted = $Attempted; installSucceeded = $InstallOk; installed = @($Installed) } | ConvertTo-Json -Depth 6 -Compress
+            $out = $req | python -I .github/msix-prototype/ownership.py classify
+            if ($LASTEXITCODE -ne 0) { throw 'the package ownership decision failed' }
+            return ($out | ConvertFrom-Json)
+          }
           Invoke-Native python @('-I', '.github/msix-prototype/probe.py', '--selftest')
           # Everything this step owns is created below $work or is named here, BEFORE anything is created, so the cleanup covers the whole lifecycle.
           # R2-10: a fresh folder name for this run (run id plus a random part). A folder that already exists is REFUSED and is never removed:
@@ -167,6 +176,10 @@ jobs:
           $preExisting = $false
           $fullName = $null
           $addAttempted = $false
+          $installOk = $false
+          $expected = $null
+          $expectedHash = $null
+          $pre = @()
           $pkg = Join-Path $work 'pkg'
           $msix = Join-Path $work 'atm-mcp-proto.msix'
           $pfx = Join-Path $work 'proto.pfx'
@@ -192,6 +205,13 @@ jobs:
             Copy-Item '.github/msix-prototype/AppxManifest.xml' $pkg
             Invoke-Native python @('-I', '.github/msix-prototype/probe.py', $pkg)
             Invoke-Native $makeappx.FullName @('pack', '/d', $pkg, '/p', $msix, '/o')
+            # R31-04: the expected package identity comes from the manifest INSIDE the generated package, before anything is installed
+            $expectedJson = python -I .github/msix-prototype/ownership.py expected $msix
+            if ($LASTEXITCODE -ne 0) { throw 'the identity of the generated package could not be read' }
+            $expected = $expectedJson | ConvertFrom-Json
+            if ($expected.Name -cne $identity -or $expected.Publisher -cne $subject) { throw 'the generated package does not carry the expected identity' }
+            $expectedHash = [ordered]@{ Name = $expected.Name; Publisher = $expected.Publisher; Version = $expected.Version; Architecture = $expected.Architecture }
+            Write-Output "MSIX_PROTOTYPE expected_identity=$($expected.Name)|$($expected.Version)|$($expected.Architecture)"
             $cert = New-SelfSignedCertificate -Type Custom -Subject $subject -KeyUsage DigitalSignature -FriendlyName 'ATM MCP prototype (CI only)' -CertStoreLocation 'Cert:\CurrentUser\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
             # the key container file that this certificate created (CNG): recorded now so the cleanup can verify that it is gone
             $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
@@ -207,16 +227,18 @@ jobs:
             Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
             $imported = $true
             # R2-10: refuse a package of this name that exists BEFORE this step installs anything. It is not ours: it is neither used nor removed.
-            if (Get-AppxPackage -Name $identity) { $preExisting = $true; throw 'a package with this name already exists; refusing to replace or remove it' }
+            $pre = Get-PackageFacts $expected.Name
+            if ((Get-OwnershipVerdict $expectedHash $pre $false $false @()).verdict -eq 'REFUSE_PRE_EXISTING') { $preExisting = $true; throw 'a package with this name already exists; refusing to replace or remove it' }
             $addAttempted = $true
             Add-AppxPackage -Path $msix
-            $installed = @(Get-AppxPackage -Name $identity)
-            Write-Output "MSIX_PROTOTYPE installed_count=$($installed.Count)"
-            if ($installed.Count -ne 1) { throw 'expected exactly one installed package of this name' }
-            # the exact package full name is recorded now; the cleanup removes THIS package only
-            $fullName = $installed[0].PackageFullName
-            Write-Output "MSIX_PROTOTYPE package_full_name_recorded=$([bool]$fullName) publisher_exact=$($installed[0].Publisher -eq $subject)"
-            if ($installed[0].Publisher -ne $subject) { throw 'installed package identity is not the expected one' }
+            $installOk = $true
+            $installed = Get-PackageFacts $expected.Name
+            $verdict = Get-OwnershipVerdict $expectedHash $pre $true $true $installed
+            Write-Output "MSIX_PROTOTYPE installed_count=$($installed.Count) ownership=$($verdict.verdict)"
+            # only an exact identity match is recorded. The cleanup removes THAT full name and nothing else.
+            if ($verdict.verdict -ne 'OURS') { throw "the installed package is not provably the one this step installed: $($verdict.reason)" }
+            $fullName = $verdict.remove
+            Write-Output "MSIX_PROTOTYPE package_full_name_recorded=$([bool]$fullName)"
             python -I .github/msix-prototype/probe.py --probe
             $probe = $LASTEXITCODE
           } catch {
@@ -228,9 +250,11 @@ jobs:
             try {
               # R2-10: remove only the package whose exact full name this step recorded after its own install. A package that existed before is never removed.
               if ($addAttempted -and -not $fullName) {
-                # the install may have succeeded although the record step did not run: the pre-check proved that none existed before, so a match now is ours
-                $late = @(Get-AppxPackage -Name $identity | Where-Object { $_.Publisher -eq $subject })
-                if ($late.Count -eq 1) { $fullName = $late[0].PackageFullName } elseif ($late.Count -gt 1) { $problems.Add('package_ambiguous_not_removed') }
+                # R31-04: ownership was NOT established by an exact identity match. A package that is present now is AMBIGUOUS: it is not removed, it stays on
+                # this disposable runner, and the cleanup gate fails. No late match of name and publisher is ever accepted as ownership.
+                $v2 = Get-OwnershipVerdict $expectedHash $pre $true $installOk (Get-PackageFacts $expected.Name)
+                Write-Output "MSIX_PROTOTYPE late_ownership=$($v2.verdict)"
+                if ($v2.verdict -ne 'NONE') { $problems.Add('package_ambiguous_not_removed') }
               }
               if ($fullName) { Remove-AppxPackage -Package $fullName -ErrorAction Stop }
             } catch { $problems.Add('package_remove') }

@@ -1348,6 +1348,191 @@ fn r3_1_a_destination_conflict_during_restoration_is_refused_and_nothing_is_over
     assert!(contents(&folder(&b)).contains(&payload_a()), "the previous record is kept under its temporary name");
 }
 
+// ---- R3.2 (R31-03): a recovery result is said only after the final state was read again (Windows; disposable folders only) --------------
+
+/// The path of the one moved-aside previous record in the evidence folder of `b` (test helper).
+#[cfg(windows)]
+fn aside_path(b: &Bed) -> PathBuf {
+    let found: Vec<_> = names(&folder(b)).into_iter().filter(|n| n.starts_with("previous-")).collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    folder(b).join(&found[0])
+}
+
+/// R31-03: the restoration MOVE succeeded, but the name is read again and no longer holds the previous record (another program swapped it right
+/// after). The result is `Uncertain`, not "restored". Nothing is deleted, and the foreign object is not touched.
+#[cfg(windows)]
+#[test]
+fn r3_2_a_successful_restoration_move_is_not_reported_as_restored_when_the_name_changed() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let dest = destination(&b);
+    let moved_away = folder(&b).join("moved-away.json");
+    hook::set(move |stage| {
+        if stage == "after-restore" {
+            fs::rename(&dest, &moved_away).unwrap(); // the restored previous record leaves the name
+            fs::write(&dest, b"another program's file").unwrap();
+        }
+    });
+    fault::arm(fault::Fault::FileNotOwnerOnly);
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    fault::clear();
+    hook::clear();
+    assert_eq!(f.publication, snap::Publication::Uncertain, "the name was read again and does not hold the previous record");
+    assert!(!f.displaced_kept, "nothing is claimed to be kept aside: the aside name is empty");
+    assert_eq!(fs::read(destination(&b)).unwrap(), b"another program's file", "the foreign object is untouched");
+    let all = contents(&folder(&b));
+    assert!(all.contains(&payload_a()) && all.contains(&payload_b()), "nothing was deleted");
+    assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_STATE_UNCERTAIN");
+}
+
+/// R31-03: the restoration fails and the aside file is gone too (moved away by another program). "The previous record is kept" would be false.
+#[cfg(windows)]
+#[test]
+fn r3_2_a_missing_aside_file_is_uncertain_not_kept() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let dir = folder(&b);
+    hook::set(move |stage| {
+        if stage == "before-restore" {
+            let aside = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("previous-"))
+                .unwrap();
+            fs::rename(&aside, dir.join("elsewhere.json")).unwrap();
+        }
+    });
+    fault::arm(fault::Fault::FileNotOwnerOnly);
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    fault::clear();
+    hook::clear();
+    assert_eq!(f.publication, snap::Publication::Uncertain);
+    assert!(!f.displaced_kept);
+    assert!(contents(&folder(&b)).contains(&payload_a()), "the previous record still exists (under the name the other program gave it)");
+    assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_STATE_UNCERTAIN");
+}
+
+/// R31-03, step 4b fails because another program took the name: the old file cannot go back (no clobber). It is "kept aside" only because the
+/// aside name was read again and holds exactly that file.
+#[cfg(windows)]
+#[test]
+fn r3_2_a_taken_name_at_step_4b_keeps_the_previous_record_aside_and_says_so_after_checking() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let dest = destination(&b);
+    hook::set(move |stage| {
+        if stage == "before-publish-move" {
+            fs::write(&dest, b"another program's file").unwrap();
+        }
+    });
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    hook::clear();
+    assert_eq!(f.publication, snap::Publication::PreviousDisplaced);
+    assert!(f.displaced_kept);
+    assert_eq!(fs::read(destination(&b)).unwrap(), b"another program's file");
+    assert_eq!(fs::read(aside_path(&b)).unwrap(), payload_a());
+}
+
+/// R31-03, step 4b fails and the aside file is gone before the move back: the result is `Uncertain`, with no claim that anything is kept.
+#[cfg(windows)]
+#[test]
+fn r3_2_step_4b_failure_with_a_missing_aside_file_is_uncertain() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let dest = destination(&b);
+    let dir = folder(&b);
+    hook::set(move |stage| {
+        if stage == "before-publish-move" {
+            fs::write(&dest, b"another program's file").unwrap();
+        }
+        if stage == "after-publish-failed" {
+            let aside = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("previous-"))
+                .unwrap();
+            fs::rename(&aside, dir.join("elsewhere.json")).unwrap();
+        }
+    });
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    hook::clear();
+    assert_eq!(f.publication, snap::Publication::Uncertain);
+    assert!(!f.displaced_kept);
+    assert_eq!(fs::read(destination(&b)).unwrap(), b"another program's file");
+}
+
+/// R31-03, step 4b fails, the name is free again and the old file moves back, but the name then holds a different object: `Uncertain`, not
+/// "not published". When the name really holds the old file, the answer is `NotPublished`.
+#[cfg(windows)]
+#[test]
+fn r3_2_step_4b_failure_says_not_published_only_when_the_old_file_is_back() {
+    for swap_after_restore in [false, true] {
+        let b = bed();
+        snap::write(&b.anchor, &payload_a()).unwrap();
+        let dest = destination(&b);
+        let moved_away = folder(&b).join("moved-away.json");
+        hook::set(move |stage| {
+            if stage == "before-publish-move" {
+                fs::write(&dest, b"another program's file").unwrap();
+            }
+            if stage == "after-publish-failed" {
+                fs::remove_file(&dest).unwrap(); // the foreign file leaves again: the old file can go back
+            }
+            if stage == "after-restore" && swap_after_restore {
+                fs::rename(&dest, &moved_away).unwrap();
+                fs::write(&dest, b"a second foreign file").unwrap();
+            }
+        });
+        let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+        hook::clear();
+        if swap_after_restore {
+            assert_eq!(f.publication, snap::Publication::Uncertain);
+            assert_eq!(fs::read(destination(&b)).unwrap(), b"a second foreign file");
+        } else {
+            assert_eq!(f.publication, snap::Publication::NotPublished);
+            assert_eq!(fs::read(destination(&b)).unwrap(), payload_a(), "the old file is back at the name");
+        }
+        assert!(!f.displaced_kept);
+    }
+}
+
+/// R31-03, step 4c: the old file cannot be removed. The three states of the aside name are told apart by reading it again:
+/// still the old file -> `ReplacedOldKept`; empty -> `Replaced`; a different object -> `ReplacedOldUnconfirmed` (nothing deleted, nothing claimed).
+#[cfg(windows)]
+#[test]
+fn r3_2_a_failed_removal_is_described_by_what_the_aside_name_holds() {
+    for case in ["old", "gone", "other"] {
+        let b = bed();
+        snap::write(&b.anchor, &payload_a()).unwrap();
+        let dir = folder(&b);
+        hook::set(move |stage| {
+            if stage == "after-remove-failed" && case != "old" {
+                let aside = fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("previous-"))
+                    .unwrap();
+                fs::rename(&aside, dir.join("elsewhere.json")).unwrap();
+                if case == "other" {
+                    fs::write(&aside, b"another program's file").unwrap();
+                }
+            }
+        });
+        hook::fail_once("remove-displaced");
+        let w = snap::write(&b.anchor, &payload_b()).unwrap();
+        hook::clear();
+        hook::clear_failures();
+        let expected = match case {
+            "old" => WriteOutcome::ReplacedOldKept,
+            "gone" => WriteOutcome::Replaced,
+            _ => WriteOutcome::ReplacedOldUnconfirmed,
+        };
+        assert_eq!(w.outcome, expected, "{case}");
+        assert_eq!(fs::read(destination(&b)).unwrap(), payload_b(), "{case}: the new record is in place");
+        assert!(contents(&folder(&b)).contains(&payload_a()), "{case}: nothing was deleted");
+    }
+}
+
 // ---- R3.1 (N2/N9): retention, identical evidence and foreign entries (both platforms; disposable folders only) ---------------------
 
 /// N2: the same evidence again is not a new record. A hundred identical exports add no file, and the file at the name stays the same object.

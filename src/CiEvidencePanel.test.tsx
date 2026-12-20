@@ -413,6 +413,16 @@ describe("S2-C1b: explicit export of the displayed result for the local MCP serv
     expect(t).toMatch(/klasör kaydı diske zorlanamadı/);
   });
 
+  it("REPLACED_OLD_UNCONFIRMED says that the old record could not be confirmed and is never described as kept", async () => {
+    await showGood();
+    await userEvent.click(exportButton()!);
+    await act(async () => exportCalls[0].resolve(okResult("REPLACED_OLD_UNCONFIRMED")));
+    const t = text(outcomeRegion());
+    expect(t).toMatch(/Eski kaydın durumu doğrulanamadı/);
+    expect(t).toMatch(/kalmış olabilir/);
+    expect(t).not.toMatch(/Eski kayıt silinemedi ve kanıt klasöründe geçici bir adla duruyor/);
+  });
+
   it("UNCHANGED says that the same record was already there and that nothing was written", async () => {
     await showGood();
     await userEvent.click(exportButton()!);

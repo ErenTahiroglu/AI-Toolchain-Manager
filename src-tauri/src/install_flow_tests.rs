@@ -1593,10 +1593,11 @@ fn rt07_a_failed_record_write_never_changes_the_answer() {
 #[test]
 #[ignore = "CI end-to-end step only: disposable root on a GitHub-hosted runner, see e2e_guard"]
 fn rt07_e2e_chain_2_desktop() {
+    // R3.2 (R31-01): the root must still be the one that step 0 bound (native identity); nothing is created before that check passes.
     let anchor = crate::e2e_guard::reopen_anchor_or_panic();
     let selector = std::env::var("ATM_E2E_SELECTOR").unwrap_or_default();
     assert!(crate::mcp_proposal::is_digest(&selector), "E2E_CHAIN_NO_SELECTOR");
-    crate::e2e_guard::ensure_app_folder(&anchor);
+    let _app = crate::e2e_guard::ensure_app_folder(&anchor);
     let file = anchor.join(crate::mcp_snapshot::SNAPSHOT_DIR).join(crate::mcp_snapshot::STATUS_FILE);
     assert!(!file.exists(), "E2E_GUARD_STATUS_ALREADY_PRESENT");
     let mut l = lab();
@@ -1605,6 +1606,8 @@ fn rt07_e2e_chain_2_desktop() {
     l.svc.mcp_status_target = Some(crate::mcp_status::Target { anchor, slot: crate::mcp_snapshot::Slot::CreateOnly });
     let p = l.try_mcp_preview(HELLO, Action::Install, &selector).expect("the desktop accepts the selector of the real MCP binary");
     let r = l.confirm(&p);
+    // the production writer opens the application folder again by its path text; the root is judged again right after that write
+    crate::e2e_guard::assert_root_still_bound();
     assert_eq!((r.outcome.as_str(), r.audit_recorded), ("completed", true), "{r:?}");
     let s = r.mcp_status.clone().expect("an MCP-bound confirmation");
     assert_eq!(s.write, crate::mcp_status::StatusWrite::Written, "the record was created");

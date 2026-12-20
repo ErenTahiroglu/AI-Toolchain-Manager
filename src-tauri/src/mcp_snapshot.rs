@@ -247,6 +247,10 @@ pub enum WriteOutcome {
     /// Replaced, but the displaced old file could not be removed. It is still in the folder under THIS CALL'S staging name. It is not
     /// deleted by this module and it is not restored.
     ReplacedOldKept,
+    /// R3.2 (R31-03, Windows): replaced and the new file was verified, but the displaced old file could not be removed and what is left under its
+    /// temporary name could NOT be confirmed afterwards (a different object, or an unreadable state). Nothing is claimed about it and nothing is deleted.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ReplacedOldUnconfirmed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -481,19 +485,29 @@ fn replace_checked(
     // 4a: exactly the checked old file leaves the name (a different file there now is refused, not moved)
     folder.move_file_tracked(name, folder, &aside, Some(old)).map_err(moved)?;
     // 4b: the new file takes the free name; the OS refuses atomically if anything appeared there meanwhile
+    crate::managed_fs::hook::fire("before-publish-move");
     if let Err(f) = folder.move_file_tracked(stage_name, folder, name, Some(staged)) {
         let failed = moved(f);
         if failed.publication == Publication::Uncertain {
             return Err(failed);
         }
-        // put exactly the old file back; if the name is taken now, keep it aside and say so
+        // put exactly the old file back; if the name is taken now, keep it aside. R3.2 (R31-03): neither claim comes from the move result alone.
+        // "Restored" is said only when the name was read again and holds exactly the old file. "Kept aside" is said only when the aside name
+        // was read again and holds exactly the old file. Anything else is Uncertain, and nothing is deleted or exchanged to improve the picture.
+        crate::managed_fs::hook::fire("after-publish-failed");
         let back = folder.move_file_tracked(&aside, folder, name, Some(old));
-        let restored = back.is_ok();
-        return Err(PublishFailure {
-            error: failed.error,
-            publication: if restored { Publication::NotPublished } else { Publication::PreviousDisplaced },
-            displaced_kept: !restored,
-        });
+        crate::managed_fs::hook::fire("after-restore");
+        let (publication, displaced_kept) = if back.is_ok() {
+            match holds(folder, name, old) {
+                Held::Old => (Publication::NotPublished, false),
+                _ => (Publication::Uncertain, holds(folder, &aside, old) == Held::Old),
+            }
+        } else if holds(folder, &aside, old) == Held::Old {
+            (Publication::PreviousDisplaced, true)
+        } else {
+            (Publication::Uncertain, false)
+        };
+        return Err(PublishFailure { error: failed.error, publication, displaced_kept });
     }
     // 4v: judge the file at the name BEFORE the previous record is touched again
     if let Err(error) = verify_published(folder, name, staged, bytes) {
@@ -503,9 +517,37 @@ fn replace_checked(
     // 4c: delete the moved-aside old file by its verified identity; if that fails it stays and the outcome says so
     let expect = Expect { identity: Some(old), size: None, sha256: None };
     if crate::managed_fs::hook::fails("remove-displaced") || folder.remove_file_verified(&aside, &expect).is_err() {
-        Ok(WriteOutcome::ReplacedOldKept)
+        // R3.2 (R31-03): "kept" is said only after the aside name was read again and holds exactly the old file. An empty aside name means that nothing
+        // is kept. Anything else (a different object, an unreadable state) is reported as unconfirmed, not as kept.
+        crate::managed_fs::hook::fire("after-remove-failed");
+        Ok(match holds(folder, &aside, old) {
+            Held::Old => WriteOutcome::ReplacedOldKept,
+            Held::Nothing => WriteOutcome::Replaced,
+            Held::Other | Held::Unknown => WriteOutcome::ReplacedOldUnconfirmed,
+        })
     } else {
         Ok(WriteOutcome::Replaced)
+    }
+}
+
+/// R3.2 (R31-03): what a name holds NOW, judged against the previous record `old`. A claim that the previous record is restored or kept is made
+/// only for `Old`: the same plain file object, seen by a fresh read of the name.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Old,
+    Nothing,
+    Other,
+    Unknown,
+}
+
+#[cfg(windows)]
+fn holds(folder: &Dir, name: &str, old: Identity) -> Held {
+    match folder.stat(name) {
+        Ok(Some(s)) if s.kind == Kind::File && s.identity == old => Held::Old,
+        Ok(None) => Held::Nothing,
+        Ok(Some(_)) => Held::Other,
+        Err(_) => Held::Unknown,
     }
 }
 
@@ -552,8 +594,14 @@ fn roll_back(folder: &Dir, stage_name: &str, staged: Identity, name: &str, previ
         // The new file could not be taken out of the name. Read what is at the name now.
         return match folder.stat(name) {
             Ok(Some(s)) if s.identity == staged => Undo { publication: Publication::Published, displaced_kept: kept },
-            Ok(_) if kept => Undo { publication: Publication::PreviousDisplaced, displaced_kept: true },
-            _ => Undo { publication: Publication::Uncertain, displaced_kept: kept },
+            // R3.2: "kept aside" only when the aside name was read again and holds exactly the previous record
+            Ok(_) if kept => match previous {
+                Some((aside, old)) if holds(folder, aside, old) == Held::Old => {
+                    Undo { publication: Publication::PreviousDisplaced, displaced_kept: true }
+                }
+                _ => Undo { publication: Publication::Uncertain, displaced_kept: false },
+            },
+            _ => Undo { publication: Publication::Uncertain, displaced_kept: false },
         };
     }
     let Some((aside, old)) = previous else {
@@ -566,11 +614,19 @@ fn roll_back(folder: &Dir, stage_name: &str, staged: Identity, name: &str, previ
     // R2
     crate::managed_fs::hook::fire("before-restore");
     if crate::managed_fs::hook::fails("restore-previous") || folder.move_file_tracked(aside, folder, name, Some(old)).is_err() {
-        return Undo { publication: Publication::PreviousDisplaced, displaced_kept: true };
+        // R3.2: the restoration did not happen; the previous record is "kept aside" only if the aside name still holds exactly that file
+        return if holds(folder, aside, old) == Held::Old {
+            Undo { publication: Publication::PreviousDisplaced, displaced_kept: true }
+        } else {
+            Undo { publication: Publication::Uncertain, displaced_kept: false }
+        };
     }
-    match folder.stat(name) {
-        Ok(Some(s)) if s.kind == Kind::File && s.identity == old => Undo { publication: Publication::NotPublished, displaced_kept: false },
-        _ => Undo { publication: Publication::Uncertain, displaced_kept: true },
+    crate::managed_fs::hook::fire("after-restore");
+    // R3.2: "restored" only after the name was read again and holds exactly the previous record. Otherwise: Uncertain, and the previous record is
+    // reported as kept only if the aside name still holds it (after a successful move it normally does not).
+    match holds(folder, name, old) {
+        Held::Old => Undo { publication: Publication::NotPublished, displaced_kept: false },
+        _ => Undo { publication: Publication::Uncertain, displaced_kept: holds(folder, aside, old) == Held::Old },
     }
 }
 

@@ -86,9 +86,63 @@ class McpGates(unittest.TestCase):
 
     def test_the_mcp_ignored_lists_equal_the_ignored_tests_of_the_source(self):
         ignored = {n for n, attr_list in definitions(mcp_rust()).items() for a in attr_list if is_ignored(a)}
-        default, synth = set(string("IGNORED_DEFAULT")), set(string("IGNORED_SYNTH"))
-        self.assertTrue(default <= synth, "the default list is a subset of the synthetic list")
-        self.assertEqual(synth, ignored, "the longest list is exactly the ignored tests that exist in the source")
+        default, synth = string("IGNORED_DEFAULT"), string("IGNORED_SYNTH")
+        self.assertEqual(len(default), len(set(default)), "a repeated name in the default list")
+        self.assertEqual(len(synth), len(set(synth)), "a repeated name in the synthetic list")
+        self.assertTrue(set(default) <= set(synth), "the default list is a subset of the synthetic list")
+        self.assertEqual(synth and set(synth), ignored, "the longest list is exactly the ignored tests that exist in the source")
+        # R31-05: the source has each of them ONCE (multiplicity), so one execution per feature set is what the gate expects
+        found = [n for n, attr_list in definitions(mcp_rust()).items() for a in attr_list if is_ignored(a)]
+        self.assertEqual(sorted(found), sorted(synth))
+        self.assertIn("expect_ignored_exact", SCRIPT[SCRIPT.index("stage_mcp()"):SCRIPT.index("stage_mcp_evidence()")])
+        self.assertNotIn("expect_ignored ", SCRIPT.replace("expect_ignored_exact", ""), "the unique-name gate is gone")
+
+
+def run_gate(log_lines, expected):
+    """R31-05: runs the REAL `expect_ignored_exact` of tools/ci_verify.sh in bash against a fake test log. Returns (exit code, stderr)."""
+    import shutil
+    import subprocess
+    import tempfile
+    bash = shutil.which("bash")
+    if not bash:
+        raise unittest.SkipTest("bash is not available")
+    start = SCRIPT.index("fail() {")
+    fns = SCRIPT[start:SCRIPT.index("# Features that the MCP crate")] + SCRIPT[SCRIPT.index("expect_ignored_exact() {"):SCRIPT.index("suite_total() {")]
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "t.log"
+        log.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+        script = "set -euo pipefail\n" + fns + f'expect_ignored_exact "{log.as_posix()}" test "{expected}"\n'
+        p = subprocess.run([bash, "-c", script], capture_output=True, text=True)
+        return p.returncode, p.stderr
+
+
+def ign(name, reason="x"):
+    return f"test {name} ... ignored, {reason}"
+
+
+class IgnoredGateBehavior(unittest.TestCase):
+    """R31-05: negative and positive controls of the exact ignored-test accounting (the gate the four MCP feature sets and the desktop crate use)."""
+
+    OK = ["test a ... ok", ign("alpha"), ign("module::beta")]
+
+    def test_the_correct_multiset_passes_in_any_order(self):
+        self.assertEqual(run_gate(self.OK, "beta alpha")[0], 0)
+
+    def test_an_unexpected_duplicate_is_rejected(self):
+        self.assertNotEqual(run_gate(self.OK + [ign("alpha")], "alpha beta")[0], 0)
+
+    def test_a_missing_expected_ignored_test_is_rejected(self):
+        self.assertNotEqual(run_gate([ign("alpha")], "alpha beta")[0], 0)
+
+    def test_a_different_ignored_test_is_rejected(self):
+        self.assertNotEqual(run_gate([ign("alpha"), ign("gamma")], "alpha beta")[0], 0)
+
+    def test_a_name_that_is_expected_twice_must_run_twice(self):
+        self.assertEqual(run_gate([ign("alpha"), ign("alpha")], "alpha alpha")[0], 0)
+        self.assertNotEqual(run_gate([ign("alpha")], "alpha alpha")[0], 0)
+
+    def test_no_ignored_test_at_all_is_accepted_only_for_an_empty_list(self):
+        self.assertNotEqual(run_gate(["test a ... ok"], "alpha")[0], 0)
 
 
 class DesktopGates(unittest.TestCase):
@@ -122,7 +176,7 @@ class DesktopGates(unittest.TestCase):
         found = [n for n, attr_list in definitions(all_rust()).items() for a in attr_list if is_ignored(a)]
         listed = string("DESK_IGNORED_E2E") + string("DESK_IGNORED_HELPER")
         self.assertEqual(sorted(found), sorted(listed))
-        self.assertEqual(len(found), 4, "the count is exact, with multiplicity")
+        self.assertEqual(len(found), 6, "the count is exact, with multiplicity")
 
     def test_the_attribute_parser_sees_the_forms_it_is_meant_to_see(self):
         sample = {
@@ -142,7 +196,7 @@ class DesktopGates(unittest.TestCase):
         self.assertFalse(is_test(d["five"][0]))
 
     def test_the_e2e_class_is_run_by_the_e2e_stage_and_the_helper_class_is_not(self):
-        e2e_part = SCRIPT[SCRIPT.index("e2e_chain()"):]
+        e2e_part = SCRIPT[SCRIPT.index("stage_e2e()"):]
         for n in string("DESK_IGNORED_E2E"):
             self.assertIn(n, e2e_part, f"{n} is an E2E test: the e2e stage must run it")
         for n in string("DESK_IGNORED_HELPER"):
@@ -151,11 +205,39 @@ class DesktopGates(unittest.TestCase):
             body = next(b for b in all_rust().values() if f"fn {n}(" in b)
             self.assertIn("CI end-to-end step only", body[body.index(f"fn {n}(") - 300:body.index(f"fn {n}(")])
 
+    def test_r31_01_the_e2e_stage_binds_the_runner_root_and_never_removes_it(self):
+        """R3.2 (R31-01): the lifecycle is bound to the native identity captured by the test binary; the script has no recursive cleanup."""
+        stage = SCRIPT[SCRIPT.index("stage_e2e() {"):SCRIPT.index("e2e_chain() {")]
+        for banned in ("rm -rf", "rm -r ", "rm -fr", "removed=true", "Remove-Item", "root_id", "stat -c", "stat -f", "ls -di"):
+            self.assertNotIn(banned, stage, f"the stage must not contain `{banned}` (no recursive cleanup, no inode-only identity)")
+        # step 0 runs the bind test BEFORE the chain, and the final check runs AFTER it; the pin lives outside the root
+        self.assertLess(stage.index("e2e_bind_disposable_root"), stage.index("e2e_chain "))
+        self.assertLess(stage.index("e2e_chain "), stage.index("e2e_root_is_still_the_bound_root"))
+        self.assertIn('local pin="$out/root.pin"', stage)
+        self.assertIn("ATM_E2E_ROOT_PIN", stage)
+        # the honest report: created, identity captured, writes completed, retained for the runner, no application-directed deletion
+        final = [l for l in stage.splitlines() if l.strip().startswith('echo "E2E_CHAIN_OK')]
+        self.assertEqual(len(final), 1)
+        for token in ("created_by=runner", "identity_captured=true", "writes_completed=true", "retained_for_runner_disposal=true",
+                      "application_directed_recursive_deletion=none"):
+            self.assertIn(token, final[0])
+        self.assertNotIn("removed", final[0])
+        # a failed final check fails the stage and the root stays
+        self.assertIn("E2E_ROOT_NOT_STILL_BOUND root=retained", stage)
+
+    def test_r31_01_the_bind_and_final_tests_print_the_exact_markers_the_stage_requires(self):
+        src = "\n".join(all_rust().values())
+        stage = SCRIPT[SCRIPT.index("stage_e2e() {"):SCRIPT.index("e2e_chain() {")]
+        for marker in ("E2E_ROOT_BOUND created_by=runner identity=native identity_captured=true writes_into_root=none",
+                       "E2E_ROOT_STILL_BOUND identity=unchanged retained_for_runner_disposal=true application_directed_deletion=none"):
+            self.assertIn(marker, src, "the test prints the marker")
+            self.assertIn(marker, stage, "the stage requires the marker")
+
     def test_the_desktop_stage_calls_the_gates(self):
         stage = SCRIPT[SCRIPT.index("stage_desktop()"):SCRIPT.index("stage_mcp()")]
         for needle in ('require_ok "$LOG/desktop-tests.log" "${DESK_REQUIRED_ALL[@]}"', "expect_ignored_exact", "DESKTOP_CRITICAL_TESTS_OK"):
             self.assertIn(needle, stage)
-        exact = SCRIPT[SCRIPT.index("expect_ignored_exact() {"):SCRIPT.index("expect_ignored() {")]
+        exact = SCRIPT[SCRIPT.index("expect_ignored_exact() {"):SCRIPT.index("suite_total() {")]
         self.assertNotIn("sort -u", exact, "the exact check keeps multiplicity")
 
     def test_both_workflows_use_the_one_desktop_stage_and_pass_locked_to_the_tauri_runner(self):

@@ -62,3 +62,37 @@ A source pin (`source_scan::cr04_...`) keeps `debug_assertions` out of the build
   (b) injected readers: the positive snapshot and status reads use `read_under` / `read_file_under` with the disposable base (the production
   native reader core, a test entry point, not the production base selection); (c) pure decisions: `e2e_disposable` (std only).
 
+## Round 3.2 (R31-01): the lifecycle is bound to the native identity of the runner-created root; no application-directed cleanup
+
+This section REPLACES the "identity-bound cleanup" bullet and the `disposable_anchor_or_panic` description above. The R3.1 text that says the
+stage removes the root, prints `E2E_ROOT_PRESERVED` or prints `removed=true` is withdrawn: nothing in the application or in the shared stage
+removes the root now.
+
+- **Who creates, who disposes.** The runner (the `stage_e2e` shell step) creates `$RUNNER_TEMP/atm-e2e-<run id>`. The hosted runner disposes
+  of it when the job ends. The application does no recursive removal. The shared stage has no `rm -rf` and prints nothing about removal.
+- **Native identity, captured from the opened object.** Step 0 is the ignored test `e2e_bind_disposable_root` (`e2e_guard::bind_root`). It opens
+  the root through `Dir::open_anchor` (handle walk from the volume root, a link or junction in any ancestor is refused) and reads
+  `Dir::identity()` (volume serial and file index on Windows, device and inode on macOS) from that handle. A shell `stat` inode is not used:
+  it is not a native object identity. The test also requires the root to be EMPTY (measured through the handle, no longer supplied as `true`)
+  and to be the DIRECT child `<RUNNER_TEMP>/<name>`: the child of the already opened `RUNNER_TEMP` folder with that name must be the same
+  object, on the same volume (ancestor and volume constraints, proved with handles, not with text).
+- **Pin outside the root.** The identity is written create-only to `$LOG/e2e/root.pin` (`ATM_E2E_ROOT_PIN`). A pin inside the root is refused.
+  Nothing is written into the root by step 0.
+- **Every later step compares before it writes.** `reopen_anchor_or_panic`, `ensure_app_folder` and `assert_root_still_bound` open the root
+  again, repeat the ancestor proof and compare the identity with the pin. A different plain directory under the same name (replaced root), a
+  changed ancestor, a redirected ancestor, a missing or damaged pin: refused with a fixed reason, before the application folder is created.
+  The application folder is created RELATIVE TO THE VERIFIED ROOT HANDLE, and the desktop export writes through the handle of that folder.
+- **Final step.** `e2e_root_is_still_the_bound_root` runs after the chain. A failed final check fails the stage and the root stays.
+- **Report.** `E2E_CHAIN_OK ... created_by=runner identity_captured=true writes_completed=true retained_for_runner_disposal=true
+  application_directed_recursive_deletion=none`. `removed=true` is never printed.
+- **Tests (disposable fixtures, hosted CI):** `r3_2_the_happy_path_binds_checks_and_creates_through_the_verified_handle`,
+  `r3_2_a_replaced_root_is_refused_before_any_write`, `r3_2_an_identity_mismatch_before_the_desktop_write_creates_nothing`,
+  `r3_2_a_mismatch_between_stages_is_refused_and_earlier_files_are_preserved`, `r3_2_a_redirected_ancestor_is_refused`,
+  `r3_2_a_root_that_is_not_the_direct_child_of_the_runner_temp_is_refused`,
+  `r3_2_bind_refuses_a_used_root_an_existing_pin_and_a_pin_inside_the_root`, `r3_2_unrelated_descendants_are_preserved`,
+  `r3_2_there_is_no_application_directed_removal` (source scan of the guard and of the stage). Python: `tests/test_ci_desktop_gates.py`.
+- **Limits (stated).** (1) The root is empty and created by the runner BEFORE step 0 captures its identity; the capture window is the time
+  between `mkdir` and the next command. (2) The pin, the environment variables and the runner markers are scheduling safeguards, not
+  attestation: a program with the runner's rights can edit them. (3) The production writer of the chain-2 status record opens the application
+  folder again by its path text; the guard checks the root before and after that call and cannot make the production reopen handle-bound.
+  (4) Disposal is the runner's, so a failed job leaves the root until the runner is recycled.

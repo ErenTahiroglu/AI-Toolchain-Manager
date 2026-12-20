@@ -58,16 +58,35 @@ class MsixProbeContract(unittest.TestCase):
 
     def test_r2_10_a_pre_existing_package_is_refused_and_only_the_recorded_full_name_is_removed(self):
         step = self._step()
-        self.assertIn("Get-AppxPackage -Name $identity", step)
+        self.assertIn("Get-PackageFacts $expected.Name", step)
         before = step[:step.index("Add-AppxPackage -Path $msix")]
         self.assertIn("a package with this name already exists", before)
         self.assertIn("$preExisting", before)
-        self.assertIn("$fullName = ", step)
+        self.assertIn("$fullName = $verdict.remove", step)
         self.assertIn("PackageFullName", step)
         self.assertIn("Remove-AppxPackage -Package $fullName", step)
         cleanup = step[step.index("} finally {"):]
         self.assertNotIn("$owned | Remove-AppxPackage", cleanup, "no removal by the broad name filter")
         self.assertIn("package_present_by_full_name", cleanup)
+
+    def test_r31_04_ownership_comes_from_the_generated_package_and_never_from_a_late_name_and_publisher_match(self):
+        step = self._step()
+        # the expected identity is read from the generated package BEFORE the certificate is imported and before the install
+        self.assertLess(step.index("ownership.py expected $msix"), step.index("Add-AppxPackage -Path $msix"))
+        self.assertLess(step.index("ownership.py expected $msix"), step.index("Import-Certificate"))
+        self.assertLess(step.index("$pre = Get-PackageFacts"), step.index("Add-AppxPackage -Path $msix"))
+        # the removable full name exists only after an OURS verdict
+        self.assertIn("if ($verdict.verdict -ne 'OURS') { throw", step)
+        self.assertLess(step.index("if ($verdict.verdict -ne 'OURS')"), step.index("$fullName = $verdict.remove"))
+        # the old late match is gone, and an unproven package is reported, not removed
+        self.assertNotIn("$late", step)
+        self.assertNotIn("Where-Object { $_.Publisher -eq $subject }", step)
+        cleanup = step[step.index("} finally {"):]
+        self.assertIn("package_ambiguous_not_removed", cleanup)
+        self.assertLess(cleanup.index("package_ambiguous_not_removed"), cleanup.index("Remove-AppxPackage -Package $fullName"))
+        # a partial install must carry installSucceeded=false into the verdict
+        self.assertIn("$installOk = $true", step)
+        self.assertLess(step.index("Add-AppxPackage -Path $msix"), step.index("$installOk = $true"))
 
     def test_r2_10_the_post_kill_wait_is_bounded_and_the_lifecycle_states_are_distinct(self):
         text = PROBE.read_text(encoding="utf-8")

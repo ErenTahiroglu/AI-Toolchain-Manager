@@ -278,6 +278,7 @@ fn written_outcomes_map_one_to_one_and_times_are_exact_utc() {
         (WriteOutcome::Created, ExportOutcome::Created),
         (WriteOutcome::Replaced, ExportOutcome::Replaced),
         (WriteOutcome::ReplacedOldKept, ExportOutcome::ReplacedOldKept),
+        (WriteOutcome::ReplacedOldUnconfirmed, ExportOutcome::ReplacedOldUnconfirmed),
         (WriteOutcome::Unchanged, ExportOutcome::Unchanged),
     ] {
         let r = result_of(Written { outcome: w, directory_flushed: false }, T0).unwrap();
@@ -407,25 +408,47 @@ fn the_assessment_and_the_export_share_one_single_flight_token() {
 // absent before and created (never replaced) by this step.
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// R3.2 (R31-01), step 0 of the chain: the runner created the disposable root; this step opens it through the native boundary, requires it to
+/// be empty and a direct child of the runner temp folder, and records its NATIVE identity in the pin file (outside the root). It writes
+/// nothing into the root. Every later step compares against this identity before it writes.
+#[test]
+#[ignore = "CI end-to-end step only: disposable root on a GitHub-hosted runner, see e2e_guard"]
+fn e2e_bind_disposable_root() {
+    let anchor = crate::e2e_guard::bind_root_or_panic();
+    assert_eq!(anchor.file_name().and_then(|n| n.to_str()), Some(crate::e2e_guard::APP_IDENTIFIER));
+    println!("E2E_ROOT_BOUND created_by=runner identity=native identity_captured=true writes_into_root=none");
+}
+
+/// R3.2 (R31-01), the last step of the chain: the root is still the object that step 0 recorded. The application never removes the root; the
+/// hosted runner disposes of it.
+#[test]
+#[ignore = "CI end-to-end step only: disposable root on a GitHub-hosted runner, see e2e_guard"]
+fn e2e_root_is_still_the_bound_root() {
+    crate::e2e_guard::assert_root_still_bound();
+    println!("E2E_ROOT_STILL_BOUND identity=unchanged retained_for_runner_disposal=true application_directed_deletion=none");
+}
+
 #[test]
 #[ignore = "CI end-to-end step only: disposable root on a GitHub-hosted runner, see e2e_guard"]
 fn e2e_export_writes_the_snapshot_for_the_mcp_reader() {
-    let anchor = crate::e2e_guard::disposable_anchor_or_panic();
-    crate::e2e_guard::ensure_app_folder(&anchor);
+    // R3.2 (R31-01): the root is the one that step 0 bound (native identity, checked BEFORE anything is written); the application folder is
+    // created through that verified handle and the snapshot is written through the handle of that folder.
+    let anchor = crate::e2e_guard::reopen_anchor_or_panic();
+    let app = crate::e2e_guard::ensure_app_folder(&anchor);
     assert!(!anchor.join(SNAPSHOT_DIR).join(SNAPSHOT_FILE).exists(), "E2E_GUARD_SNAPSHOT_ALREADY_PRESENT");
     let now = chrono::Utc::now().timestamp();
     let s = ExportService::new(Some(anchor));
     let id = s.recorder().record(request(), passed(), now);
     let p = s.prepare(&shown(&id), now).unwrap();
     // review MINOR 3: the real serializer output, written CREATE-ONLY (an entry that appears after the check is refused, never replaced)
-    let dir = Dir::open_anchor(s.anchor().unwrap()).expect("the application folder inside the disposable root");
     let written = crate::mcp_snapshot::write_file(
-        &dir,
+        &app,
         crate::mcp_snapshot::EvidenceFile::CheckpointSnapshot,
         crate::mcp_snapshot::Slot::CreateOnly,
         &p.bytes,
     )
     .expect("export into the disposable root");
+    crate::e2e_guard::assert_root_still_bound();
     let r = result_of(written, p.recorded_at_unix).unwrap();
     assert_eq!(r.outcome, ExportOutcome::Created, "the step creates the snapshot; it never replaces one");
     println!(

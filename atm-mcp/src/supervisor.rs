@@ -69,6 +69,8 @@ pub struct Supervisor {
     admitted: Mutex<HashMap<RequestId, Instant>>,
     /// Admitted requests whose client cancelled them: the answer is retired internally and NOT written (see `guard.rs`).
     cancelled: Mutex<HashSet<RequestId>>,
+    /// Admitted requests whose answer is being WRITTEN right now (R31-02): the first byte may be out, so a cancel is ignored and the id stays reserved.
+    writing: Mutex<HashSet<RequestId>>,
     workers: Mutex<HashMap<u64, Instant>>,
     next_worker: AtomicU64,
     ended_at: Mutex<Option<Instant>>,
@@ -88,6 +90,7 @@ impl Supervisor {
             bounds,
             admitted: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
+            writing: Mutex::new(HashSet::new()),
             workers: Mutex::new(HashMap::new()),
             next_worker: AtomicU64::new(0),
             ended_at: Mutex::new(None),
@@ -120,21 +123,46 @@ impl Supervisor {
         self.retire(id);
     }
 
-    /// Retires `id` and reports whether it had been cancelled. The admission and the cancel mark change under ONE lock order
-    /// (admitted, then cancelled), so a cancel can never be recorded for an id that is already retired, and a mark never outlives its
+    /// Retires `id` and reports whether it had been cancelled. The admission, the cancel mark and the write mark change under ONE lock order
+    /// (admitted, then cancelled, then writing), so a cancel can never be recorded for an id that is already retired, and a mark never outlives its
     /// admission. Retiring an id that is not admitted changes nothing and reports false.
     pub fn retire(&self, id: &RequestId) -> bool {
         let mut admitted = lock(&self.admitted);
         if admitted.remove(id).is_none() {
             return false;
         }
-        lock(&self.cancelled).remove(id)
+        let cancelled = lock(&self.cancelled).remove(id);
+        lock(&self.writing).remove(id);
+        cancelled
     }
 
-    /// The client cancelled `id`. Marks it only when it is admitted now (unknown and finished ids are ignored). True when marked.
+    /// R31-02. The writer thread took the answer for `id` and decides now whether the line is written. False: the client cancelled before this
+    /// point, the answer is withdrawn and the id is retired here. True: the write starts. The id then STAYS admitted (and charged) until
+    /// [`Supervisor::retire`] runs after the complete write or the failure, and a cancel is ignored from now on. An id that is not admitted
+    /// (an answer that never had an admission) is written and holds nothing.
+    pub fn begin_write(&self, id: &RequestId) -> bool {
+        let mut admitted = lock(&self.admitted);
+        if !admitted.contains_key(id) {
+            return true;
+        }
+        if lock(&self.cancelled).remove(id) {
+            admitted.remove(id);
+            return false;
+        }
+        lock(&self.writing).insert(id.clone());
+        true
+    }
+
+    /// True while the answer of `id` is being written.
+    pub fn is_writing(&self, id: &RequestId) -> bool {
+        lock(&self.writing).contains(id)
+    }
+
+    /// The client cancelled `id`. Marks it only when it is admitted now and its answer is not being written yet (unknown, finished and
+    /// already-writing ids are ignored). True when marked.
     pub fn cancel(&self, id: &RequestId) -> bool {
         let admitted = lock(&self.admitted);
-        if admitted.contains_key(id) {
+        if admitted.contains_key(id) && !lock(&self.writing).contains(id) {
             lock(&self.cancelled).insert(id.clone());
             true
         } else {
