@@ -155,7 +155,7 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
     the same step whether the id was cancelled. A cancel that arrives while the answer waits in the writer queue therefore still withdraws it.
     A cancel that arrives after the writer took the answer is ignored (that write has started). The admission slot is charged until the SDK
     answer reaches that point, and a native worker keeps its permit until its read really returns (a native read cannot be interrupted), so
-    accounting is never released early. A guard rejection is never sent for an id that is admitted, parked or already used. A cancel for an unknown or finished id is ignored and never sticks to
+    accounting is never released early. A guard rejection is never sent for an id that is admitted, parked, or cancelled and unanswered (S1). A new malformed frame that reuses an already ANSWERED id is rejected once, as the answer of that frame. A cancel for an unknown or finished id is ignored and never sticks to
     anything.
   - **Request identity (round 3.1, S1).** The id rule differs by version (public "basic" page of each): 2025-06-18 and 2025-11-25 say the id MUST NOT
     have been previously used in the session; 2026-07-28 says it MUST NOT match another request that has not yet received a response. The guard

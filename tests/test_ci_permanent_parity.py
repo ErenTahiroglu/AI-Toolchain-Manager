@@ -28,7 +28,7 @@ PERMANENT_ONLY = [
     "Headless self-check of the built binary + cross-language audit contract",
     "Record the SHA-256 of the unsigned device-test binary",
 ]
-# Steps of ci.yml that are deliberately NOT repeated, with the reason (a test keeps this list honest).
+# Steps of ci.yml that are deliberately NOT repeated, with the reason (documentation only; the build step is checked by its own test).
 NOT_REPEATED = {
     "actions/cache": "cache publication is not added for verification (ordered)",
     "upload-artifact": "no artifact is published (ordered)",
@@ -82,6 +82,16 @@ def by_name(text):
     return table
 
 
+def code_lines(chunk):
+    """The step text without comment-only lines, blank lines and trailing blanks (comments are the only allowed difference)."""
+    out = []
+    for l in chunk.split("\n"):
+        if l.strip().startswith("#") or not l.strip():
+            continue
+        out.append(re.sub(r"[ \t]+$", "", l))
+    return "\n".join(out)
+
+
 def norm(s):
     return None if s is None else s.replace("matrix.permanent_name", "matrix.name")
 
@@ -91,6 +101,8 @@ class PermanentParityTests(unittest.TestCase):
     def setUpClass(cls):
         cls.ci = by_name(read(CI))
         cls.rv = by_name(read(REVIEW))
+        cls.ci_names = list(cls.ci)
+        cls.rv_names = list(cls.rv)
 
     def test_every_listed_step_exists_in_both_workflows(self):
         for name in PERMANENT_ONLY:
@@ -103,6 +115,22 @@ class PermanentParityTests(unittest.TestCase):
             for f in ("run", "working-directory", "if"):
                 self.assertEqual(field(a, f), norm(field(b, f)), f"{name!r}: field {f} differs between ci.yml and the review workflow")
             self.assertEqual(env_block(a), norm(env_block(b)), f"{name!r}: env differs")
+            # EGM: every other key counts too (continue-on-error, shell, timeout-minutes, id, ...). Whole step text, comments removed.
+            self.assertEqual(code_lines(a), norm(code_lines(b)), f"{name!r}: the step differs (a key such as continue-on-error, shell or id?)")
+
+    def test_the_copied_steps_keep_the_order_of_ci_yml_and_the_build_comes_first(self):
+        ci_order = [n for n in self.ci_names if n in PERMANENT_ONLY]
+        rv_order = [n for n in self.rv_names if n in PERMANENT_ONLY]
+        self.assertEqual(ci_order, rv_order, "the permanent-only steps run in a different order")
+        build = "Desktop release build (Tauri, no bundle, no signing)"
+        self.assertIn(build, self.rv_names)
+        for n in ("Verify the built binary's architecture", "Headless self-check of the built binary + cross-language audit contract", "Record the SHA-256 of the unsigned device-test binary"):
+            self.assertLess(self.rv_names.index(build), self.rv_names.index(n), f"{n!r} must run after the build")
+
+    def test_the_review_build_step_keeps_the_locked_flag(self):
+        """The review workflow has its own build step (same command, `$TARGET` instead of the matrix expression). `--locked` must stay."""
+        self.assertIn("npx tauri build --no-bundle --target \"$TARGET\" -- --locked", field(self.rv["Desktop release build (Tauri, no bundle, no signing)"], "run"))
+        self.assertIn("npx tauri build --no-bundle --target ${{ matrix.target }} -- --locked", field(self.ci["Build Tauri app (no bundle, no signing; locked)"], "run"))
 
     def test_the_copy_adds_no_publication(self):
         text = read(REVIEW)
@@ -110,7 +138,9 @@ class PermanentParityTests(unittest.TestCase):
         self.assertNotIn("actions/cache", text)
         self.assertNotIn("cache/save", text)
         self.assertRegex(text, r"(?m)^permissions:\n  contents: read\n")
-        self.assertNotRegex(text, r"(?m)^\s+(contents|actions|packages|id-token|attestations):\s*write")
+        self.assertNotRegex(text, r"(?m)^\s+[a-z-]+:\s*write(-all)?\s*$")
+        self.assertNotRegex(text, r"(?m)^\s+cache(-dependency-path)?:")
+        self.assertNotRegex(text, r"(?m)^permissions:\s*write-all")
 
     def test_the_ci_steps_that_are_not_listed_are_known(self):
         """A new permanent step must be added to PERMANENT_ONLY or to the shared stages: it must never be forgotten silently."""
@@ -128,6 +158,7 @@ class PermanentParityTests(unittest.TestCase):
 
     def test_the_review_workflow_does_not_run_the_experimental_jq_executable_build(self):
         text = read(REVIEW)
+        self.assertNotRegex(text, r"(tauri|cargo)\s+(build|run|install)[^\n]*--features[ =][^\n]*jq-pilot")
         self.assertNotRegex(text, r"tauri\s+build[^\n]*--features")
         self.assertNotRegex(text, r"(?m)^\s*(?:run:\s*)?.*\bjq(?:\.exe)?\b\s+--version")
 

@@ -12,8 +12,9 @@
 //!   4. sends every line through the ONE `writer::Writer` thread (same bytes as rmcp's codec: compact JSON plus `\n`).
 //!
 //! It does not implement JSON-RPC semantics. Rejections are answered with a fixed `-32600` error that carries the request id when the frame
-//! has exactly one readable `id` and that id is neither admitted NOR parked (waiting for a slot) NOR already used; otherwise the frame is
-//! dropped. An id that is admitted or parked already has its one answer coming (R2-01).
+//! has exactly one readable `id` and that id is neither admitted NOR parked (waiting for a slot) NOR cancelled-and-unanswered (S1); otherwise the frame is
+//! dropped (the last case also ends the process). An id that is admitted or parked already has its one answer coming (R2-01). An id that was
+//! ANSWERED earlier is answered again by a rejection of the new frame (one reply per frame, see the S1 text below).
 //!
 //! REQUEST IDENTITY (round 3.1, S1). The request-id rule is NOT the same in every supported version (checked on the public "basic" page of each):
 //!   * 2025-06-18: "The request ID MUST NOT have been previously used by the requestor within the same session."
@@ -1293,8 +1294,7 @@ mod tests {
         assert!(u.contains(&long), "a long id costs one entry");
     }
 
-    /// Cancels and retires the requests `ids` one after the other (each answer is suppressed), then retires one more id that stays unanswered
-    /// by name `SENTINEL` so that the last cancel is read. After it returns, every id of `ids` was cancelled and never got a response.
+    /// Cancels and retires the requests `ids` one after the other (each answer is suppressed), then runs one extra request (id `SENTINEL`) so that the last cancel is read, and answers it. After it returns, every id of `ids` was cancelled and never got a response.
     async fn cancel_and_retire_all<R: AsyncRead + Unpin + Send>(
         t: &mut GuardedTransport<R>,
         peer: &mut tokio::io::DuplexStream,
