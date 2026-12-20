@@ -39,7 +39,11 @@ A source pin (`source_scan::cr04_...`) keeps `debug_assertions` out of the build
 - Creation. `e2e_guard::ensure_app_folder` no longer calls `create_dir` on a path text after a separate check. It opens the disposable
   root with `Dir::open_anchor` (the production native walk: from the volume root, handle by handle, refusing a link, junction or other
   redirection in ANY ancestor) and creates `com.erentahiroglu.aitoolchainmanager` RELATIVE TO THAT OPEN HANDLE with
-  `create_owner_only_child` (create-only, owner-only, read back). A folder that already exists (an earlier step of the same chain) is
+  `create_owner_only_child` (create-only, owner-only, read back). The CREATION itself uses no path text. R3.1 (N6): the path text of the
+  root is nevertheless resolved TWICE overall (the pure `disposable_root` decision is lexical, and its `root_is_plain_dir` and
+  `root_is_empty` facts are passed as `true` by `disposable_anchor_or_panic`, not measured; then `open_anchor` walks the text again). A
+  plain directory swapped in at that path between the two steps is not detected, a link is. Earlier text that said "no second lookup" was
+  too strong and is withdrawn. A folder that already exists (an earlier step of the same chain) is
   accepted only if it opens without following a link and is owner-only for this user. It is never replaced or deleted.
 - Tests (desktop crate, hosted CI): `r2_04_the_app_folder_is_created_owner_only_and_a_second_call_accepts_it`,
   `r2_04_a_link_at_the_app_folder_name_is_refused_and_its_target_is_untouched`,

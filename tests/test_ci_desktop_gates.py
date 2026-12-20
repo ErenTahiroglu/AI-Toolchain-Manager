@@ -35,48 +35,111 @@ def all_rust():
     return {p: text(p) for p in SRC.rglob("*.rs")}
 
 
+def mcp_rust():
+    return {p: text(p) for p in (ROOT / "atm-mcp").rglob("*.rs") if "target" not in p.parts}
+
+
+FN_WITH_ATTRS = re.compile(r"((?:[ \t]*#\[[^\n]*\][ \t]*\n|[ \t]*//[^\n]*\n)*)[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn (\w+)\(")
+
+
+def definitions(sources):
+    """C9: every `fn name(` with its contiguous attribute block (comment lines between attributes are allowed). {name: [attrs, ...]}"""
+    found = {}
+    for body in sources.values():
+        for m in FN_WITH_ATTRS.finditer(body):
+            attrs = "\n".join(l.strip() for l in m.group(1).splitlines() if l.strip().startswith("#["))
+            found.setdefault(m.group(2), []).append(attrs)
+    return found
+
+
+def is_test(attrs):
+    return re.search(r"#\[(?:\w+::)*test\b", attrs) is not None
+
+
+def is_ignored(attrs):
+    return re.search(r"#\[ignore\b", attrs) is not None or re.search(r"cfg_attr\([^\]]*\bignore\b", attrs) is not None
+
+
+def os_specific(attrs):
+    return re.search(r"cfg(?:_attr)?\([^\]]*\b(?:windows|unix|macos|target_os|target_family)\b", attrs) is not None
+
+
 class McpGates(unittest.TestCase):
     def test_every_round_3_mcp_test_name_is_defined_in_the_source(self):
-        sources = "\n".join(text(p) for p in (ROOT / "atm-mcp").rglob("*.rs") if "target" not in p.parts)
+        defs = definitions(mcp_rust())
         for group in ("REQUIRED_EVERY", "REQUIRED_WINDOWS", "REQUIRED_SUP"):
-            for n in array(group):
-                self.assertRegex(sources, rf"\bfn {n}\(", f"{group}: no test named {n}")
+            names = array(group)
+            self.assertEqual(len(names), len(set(names)), f"{group} has a duplicate")
+            for n in names:
+                self.assertIn(n, defs, f"{group}: no function named {n}")
+                # C9 (round 3.1): the name must be a real test (a helper or a comment with that name would not run), defined once
+                self.assertEqual(len(defs[n]), 1, f"{group}: {n} is defined {len(defs[n])} times")
+                self.assertTrue(is_test(defs[n][0]), f"{group}: {n} is not marked #[test]")
+                self.assertFalse(is_ignored(defs[n][0]), f"{group}: {n} is ignored, so the gate could never see it pass")
+
+    def test_the_os_specific_mcp_names_are_gated_and_the_every_list_is_not(self):
+        defs = definitions(mcp_rust())
+        for n in array("REQUIRED_EVERY"):
+            self.assertFalse(os_specific(defs[n][0]), f"{n} is listed for every OS but has an OS-specific cfg")
+        for n in array("REQUIRED_WINDOWS"):
+            self.assertIn("#[cfg(windows)]", defs[n][0], f"{n} is listed for Windows only but is not behind cfg(windows)")
+
+    def test_the_mcp_ignored_lists_equal_the_ignored_tests_of_the_source(self):
+        ignored = {n for n, attr_list in definitions(mcp_rust()).items() for a in attr_list if is_ignored(a)}
+        default, synth = set(string("IGNORED_DEFAULT")), set(string("IGNORED_SYNTH"))
+        self.assertTrue(default <= synth, "the default list is a subset of the synthetic list")
+        self.assertEqual(synth, ignored, "the longest list is exactly the ignored tests that exist in the source")
 
 
 class DesktopGates(unittest.TestCase):
     def test_every_required_desktop_test_is_defined_in_the_source(self):
-        sources = "\n".join(all_rust().values())
+        defs = definitions(all_rust())
         for group in ("DESK_REQUIRED_ALL", "DESK_REQUIRED_WINDOWS", "DESK_REQUIRED_NOT_WINDOWS", "DESK_REQUIRED_MACOS"):
             names = array(group)
             self.assertTrue(names, group)
             self.assertEqual(len(names), len(set(names)), f"{group} has a duplicate")
             for n in names:
-                self.assertRegex(sources, rf"\bfn {n}\(", f"{group}: no test named {n}")
+                self.assertIn(n, defs, f"{group}: no function named {n}")
+                # C9 (round 3.1): a real, non-ignored test, defined exactly once (a second definition could hide a cfg-gated copy)
+                self.assertEqual(len(defs[n]), 1, f"{group}: {n} is defined {len(defs[n])} times")
+                self.assertTrue(is_test(defs[n][0]), f"{group}: {n} is not marked #[test]")
+                self.assertFalse(is_ignored(defs[n][0]), f"{group}: {n} is ignored")
 
     def test_the_os_specific_names_sit_behind_the_matching_cfg(self):
-        def cfg_before(name):
-            for body in all_rust().values():
-                m = re.search(rf"((?:#\[[^\n]*\]\n)+)\s*fn {name}\(", body)
-                if m:
-                    return m.group(1)
-            return None
+        defs = definitions(all_rust())
         for n in array("DESK_REQUIRED_WINDOWS"):
-            self.assertIn("cfg(windows)", cfg_before(n) or "", n)
+            self.assertIn("cfg(windows)", defs[n][0], n)
         for n in array("DESK_REQUIRED_MACOS"):
-            self.assertIn('target_os = "macos"', cfg_before(n) or "", n)
+            self.assertIn('target_os = "macos"', defs[n][0], n)
         for n in array("DESK_REQUIRED_NOT_WINDOWS"):
-            self.assertIn("cfg(not(windows))", cfg_before(n) or "", n)
+            self.assertIn("cfg(not(windows))", defs[n][0], n)
         for n in array("DESK_REQUIRED_ALL"):
-            self.assertNotIn("cfg(windows)", cfg_before(n) or "", f"{n} is OS-specific but listed for all")
+            # C9: ANY OS condition on an all-OS name is wrong (windows, unix, macos, target_os, target_family), not only `cfg(windows)`
+            self.assertFalse(os_specific(defs[n][0]), f"{n} is OS-specific but listed for all")
 
     def test_the_ignored_tests_of_the_crate_are_exactly_the_two_listed_classes(self):
-        found = []
-        for body in all_rust().values():
-            for m in re.finditer(r"#\[ignore[^\]]*\]\n(?:\s*#\[[^\n]*\]\n)*\s*fn (\w+)\(", body):
-                found.append(m.group(1))
+        # C9: parsed from the attribute block of each function (`#[ignore]`, `#[ignore = ".."]`, `cfg_attr(.., ignore)`), in any order
+        found = [n for n, attr_list in definitions(all_rust()).items() for a in attr_list if is_ignored(a)]
         listed = string("DESK_IGNORED_E2E") + string("DESK_IGNORED_HELPER")
         self.assertEqual(sorted(found), sorted(listed))
         self.assertEqual(len(found), 4, "the count is exact, with multiplicity")
+
+    def test_the_attribute_parser_sees_the_forms_it_is_meant_to_see(self):
+        sample = {
+            Path("a.rs"): (
+                "#[test]\n#[ignore = \"x\"]\nfn one() {}\n"
+                "#[ignore]\n#[test]\nfn two() {}\n"
+                "#[cfg_attr(windows, ignore)]\n#[test]\nfn three() {}\n"
+                "// a comment\n#[test]\n#[cfg(windows)]\nfn four() {}\n"
+                "fn five() {}\n"
+            )
+        }
+        d = definitions(sample)
+        self.assertTrue(is_ignored(d["one"][0]) and is_test(d["one"][0]))
+        self.assertTrue(is_ignored(d["two"][0]) and is_test(d["two"][0]))
+        self.assertTrue(is_ignored(d["three"][0]) and os_specific(d["three"][0]))
+        self.assertTrue(is_test(d["four"][0]) and os_specific(d["four"][0]) and not is_ignored(d["four"][0]))
+        self.assertFalse(is_test(d["five"][0]))
 
     def test_the_e2e_class_is_run_by_the_e2e_stage_and_the_helper_class_is_not(self):
         e2e_part = SCRIPT[SCRIPT.index("e2e_chain()"):]

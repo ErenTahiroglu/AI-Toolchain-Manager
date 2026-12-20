@@ -87,6 +87,8 @@ pub enum ExportOutcome {
     Replaced,
     /// macOS only: the replacement happened, and the displaced old file is still in the folder under a temporary name.
     ReplacedOldKept,
+    /// R3.1: a file with exactly these bytes was already in the evidence folder. Nothing was written, moved or left behind.
+    Unchanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -236,6 +238,7 @@ pub fn result_of(written: Written, recorded_at_unix: i64) -> Result<ExportResult
         WriteOutcome::Created => ExportOutcome::Created,
         WriteOutcome::Replaced => ExportOutcome::Replaced,
         WriteOutcome::ReplacedOldKept => ExportOutcome::ReplacedOldKept,
+        WriteOutcome::Unchanged => ExportOutcome::Unchanged,
     };
     Ok(ExportResult {
         schema: RESULT_SCHEMA,
@@ -262,24 +265,33 @@ pub fn write_error(f: Failure) -> AppError {
             "CI_EXPORT_PREVIOUS_DISPLACED",
             "Yeni kayıt yerine konamadı ve önceki kayıt eski yerine geri konamadı. Kayıt yerinde değil ya da orada başka bir öğe var; yeniden dışa aktarın.",
         ),
+        // R3.1: after a Windows rollback that was CONFIRMED (the name was read again), the failure is a plain "not written".
+        (Publication::NotPublished, WriteError::PublishedUnreadable(_) | WriteError::PublishedMismatch | WriteError::PublishedFileNotOwnerOnly) => (
+            "CI_EXPORT_NOT_WRITTEN",
+            "Yeni kayıt yerine konduktan sonra doğrulanamadı ve yerinden alındı; varsa önceki kayıt aynı kimlikle yerine geri konduğu yeniden okunarak doğrulandı.",
+        ),
         (_, WriteError::PublishedUnreadable(_) | WriteError::PublishedMismatch | WriteError::PublishedFileNotOwnerOnly) => (
             "CI_EXPORT_PUBLISHED_UNVERIFIED",
-            "Yeni kayıt yerine kondu ancak geri okunarak doğrulanamadı. Geri alma yapılmadı; bu kayda güvenmeyin ve yeniden dışa aktarın.",
+            "Yeni kayıt yerine kondu ancak geri okunarak doğrulanamadı. Geri alma yapılmadı ya da tamamlanamadı; bu kayda güvenmeyin ve yeniden dışa aktarın.",
         ),
         (Publication::Published, _) => (
             "CI_EXPORT_PUBLISHED_UNVERIFIED",
-            "Yeni kayıt yerine kondu ancak sonraki bir adım başarısız oldu. Geri alma yapılmadı; bu kayda güvenmeyin ve yeniden dışa aktarın.",
+            "Yeni kayıt yerine kondu ancak sonraki bir adım başarısız oldu. Geri alma yapılmadı ya da tamamlanamadı; bu kayda güvenmeyin ve yeniden dışa aktarın.",
         ),
         (Publication::NotPublished, WriteError::Folder(_) | WriteError::FolderNotOwnerOnly) => (
             "CI_EXPORT_FOLDER_REFUSED",
             "Kanıt klasörü güvenli biçimde kullanılamıyor (bağlantı ya da yalnızca size ait olmayan izinler); hiçbir şey yazılmadı.",
         ),
-        (Publication::NotPublished, WriteError::Stage(_) | WriteError::StageMismatch | WriteError::Publish(_)) => {
+        (Publication::NotPublished, WriteError::Stage(_) | WriteError::StageMismatch | WriteError::StageNotOwnerOnly | WriteError::Publish(_)) => {
             ("CI_EXPORT_NOT_WRITTEN", "Kayıt yazılamadı; varsa önceki kayıt değiştirilmedi.")
         }
         (Publication::NotPublished, WriteError::RetainedLimit) => (
             "CI_EXPORT_NOT_WRITTEN",
-            "Kanıt klasöründe silinmeden saklanan çok sayıda eski geçici kayıt var; hiçbir şey yazılmadı. Kontrol ettiğiniz geçici kayıtları kendiniz silin.",
+            "Kanıt klasöründe ATM'nin ürettiği adlara sahip, silinmeden saklanan çok sayıda eski geçici dosya var (önceki kayıtlar ya da reddedilmiş yeni kayıtlar olabilir); hiçbir şey yazılmadı. Aynı kayıt yeniden dışa aktarılırsa dosya eklenmez. Dosyaları kontrol edip kendiniz silin; yeri ve adımlar belgelerde yazılıdır.",
+        ),
+        (Publication::NotPublished, WriteError::FolderTooManyEntries) => (
+            "CI_EXPORT_FOLDER_REFUSED",
+            "Kanıt klasöründe ATM'nin güvenle listeleyebileceğinden çok öğe var; hiçbir şey yazılmadı ve hiçbir şey silinmedi. Klasörde başka öğelerin ne olduğuna bir kişi bakmalıdır.",
         ),
         (Publication::NotPublished, WriteError::DestinationRefused(_)) => {
             ("CI_EXPORT_DESTINATION_REFUSED", "Hedefteki öğe tek bağlantılı düz bir dosya değil; dokunulmadı ve hiçbir şey yazılmadı.")

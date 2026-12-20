@@ -83,9 +83,15 @@ pub fn reopen_anchor_or_panic() -> PathBuf {
 /// Creates the application folder inside the (already checked) disposable root (R2-04). The same native boundary as the production
 /// writer is used: the root is opened as an anchor (the walk from the volume root, handle by handle, refuses a link, junction or other
 /// redirection in ANY ancestor), and the application folder is created RELATIVE TO THAT OPEN HANDLE, create-only and owner-only, then
-/// read back. There is no second lookup of the path text between the check and the creation. A folder that already exists (an earlier
-/// step of the same chain) is accepted only when it opens without following a link and is owner-only for this user; it is never replaced
-/// or deleted. Nothing outside the disposable root is touched.
+/// read back. The CREATION uses no path text: its parent is a handle and its name is one constant component.
+///
+/// LIMIT (R3.1, N6): the path text of the root IS resolved more than once overall. `disposable_anchor_or_panic` judges it lexically (pure
+/// text rules; its `root_is_plain_dir` and `root_is_empty` facts are supplied as `true` by this caller, they are not measured there), and
+/// `Dir::open_anchor` then walks the same text again. A plain directory that another program put at that path BETWEEN the two is not
+/// detected; a link is. The root is a fresh folder of an ephemeral hosted job, and nothing outside it is touched.
+///
+/// A folder that already exists (an earlier step of the same chain) is accepted only when it opens without following a link and is
+/// owner-only for this user; it is never replaced or deleted.
 pub fn ensure_app_folder(anchor: &Path) {
     let parent = anchor.parent().expect("E2E_GUARD_APP_FOLDER_NO_PARENT");
     assert_eq!(anchor.file_name().and_then(|n| n.to_str()), Some(APP_IDENTIFIER), "E2E_GUARD_APP_FOLDER_NAME");

@@ -4,7 +4,7 @@ Status of this file: written 2026-12-20 on the review branch. Nothing here is ho
 
 ## 1. Publication policy (R2-05)
 
-- SCOPE: `ci.yml` and `mcp-mvp-review.yml` only. For these two files, a pull request, a push to `development`, a push to `main` and a push
+- SCOPE: every TRACKED workflow (four files). For `ci.yml` and `mcp-mvp-review.yml`, a pull request, a push to `development`, a push to `main` and a push
   to a review branch run NO step that uploads an artifact, makes a release, deploys, or builds the experimental jq-pilot executable.
   Two other workflows are outside this scope and are listed below as exceptions (EGM finding, owner decision needed).
 - `ci.yml` has three upload steps (CONFIG-02C results, headless self-check output, the unsigned device-test binary with its SHA-256 file).
@@ -14,28 +14,38 @@ Status of this file: written 2026-12-20 on the review branch. Nothing here is ho
   built the executable and uploaded it as an artifact. The jq-pilot feature is still linted and tested on Windows and refused on macOS. The
   owner's separate exact-source workflow is untouched and untracked. The jq allowance and the unlock are untouched.
 - Required job names `windows-x64` and `macos-arm64` are unchanged. No ruleset is changed.
-- EXCEPTION 1: `atm-gov-02-ci-pilot.yml` (not part of #60) has one upload. It runs for a manual dispatch, or for a push to `development`
-  whose head commit message holds `[pilot-opt-in]`. It never runs for a pull request. The marker is text in a commit message, so a person who
-  can land a commit on `development` can start it. It was NOT changed here (it is another feature). OWNER DECISION: remove the push trigger, or
-  accept it. The matrix shows it as PUBLISHES for the marker event.
-- EXCEPTION 2: `jq-pilot-exact-source-build.yml` is the owner's untracked workflow. It uploads on a push to its own branch
-  `ci/next13-jqpilot-exact-8abe0e6` only, and is not on this branch. It is not scanned or changed here.
+- C1 (round 3.1, was EXCEPTION 1): `atm-gov-02-ci-pilot.yml` (not part of #60; the owner ordered this change) no longer has a push trigger
+  and no longer treats the text `[pilot-opt-in]` in a commit message as authority to run or to publish. Its only trigger is a manual
+  `workflow_dispatch`, and its one upload additionally needs the dispatch input `publish_assessment_artifact` set to `true` (default `false`).
+  The ECE assessment, the negative controls, the policy integrity checks and the pinned source verification are unchanged. The workflow was
+  not run. The review-branch preflight (`mcp-mvp-review.yml`) used to refuse ANY change to this file; it now allows only this direction
+  (must keep `workflow_dispatch`, must not regain `push`, `pull_request`, `pull_request_target`, `schedule` or `workflow_run`, must not use
+  the marker outside comments).
+- C2 (round 3.1, was EXCEPTION 2): `jq-pilot-exact-source-build.yml` is the owner's untracked workflow. It was not edited, renamed, moved,
+  deleted, staged, committed or run. It is absent from the index and from `HEAD` (`CommittedTreeTests`), so it is absent from the candidate
+  tree and from any tree that merges this branch. The scanner evaluates only the files that `git ls-files` lists (the committed tree) and
+  prints the untracked workflow on a separate `LOCAL WORKSPACE HAZARD` line. That is a local workspace fact. It is NOT a defect of the
+  product source, and this document does NOT call the workspace publication-free: the file uploads on a push to its own branch
+  `ci/next13-jqpilot-exact-8abe0e6` only, and a person who runs a workflow from the workspace must keep that in mind.
+- C7: besides `if:` conditions the scanner pins the tracked set of workflows (exactly four), forbids local actions and reusable workflows
+  (`uses: ./...`), and pins the cache side effects: `ci.yml` has one cache step, `atm-gov-02-ci-pilot.yml` one, the review workflow none, and
+  no cache permission is broadened. A cache write is a side effect that is NOT an artifact publication; it is listed, not hidden.
 - Evidence: `tests/test_ci_publication_free.py` reads the workflow files, evaluates every `if:` condition for each event, and prints the matrix
   (`python tests/test_ci_publication_free.py --matrix`). It is a source-backed model of the conditions. It is NOT a GitHub run. The first real
   proof is the hosted run of the exact SHA, which has no upload step.
 
-### Prospective side-effect matrix (from the evaluator)
+### Prospective side-effect matrix (from the evaluator, round 3.1)
 
 | Event | ci.yml | mcp-mvp-review.yml | atm-gov-02-ci-pilot.yml | license-check.yml |
 |---|---|---|---|---|
 | pull_request -> development (also a draft PR) | no publishing step | does not run | does not run | does not run |
-| push -> development | no publishing step | no publishing step | no publishing step | does not run |
+| push -> development | no publishing step | no publishing step | does not run | does not run |
 | pull_request -> main | no publishing step | does not run | does not run | does not run |
 | push -> main | no publishing step | no publishing step | does not run | no publishing step |
 | push -> review/mcp60-s1-windows-v3 | does not run | no publishing step | does not run | does not run |
-| push -> development with the marker [pilot-opt-in] | no publishing step | no publishing step | PUBLISHES: 1 step(s) | does not run |
-| workflow_dispatch, publish_artifacts=false (default) | no publishing step | does not run | PUBLISHES: 1 step(s) | does not run |
-| workflow_dispatch, publish_artifacts=true (manual) | PUBLISHES: 6 step(s) | does not run | PUBLISHES: 1 step(s) | does not run |
+| push -> development with the old marker [pilot-opt-in] in the message | no publishing step | no publishing step | does not run | does not run |
+| workflow_dispatch, publish_artifacts=false (default) | no publishing step | does not run | no publishing step | does not run |
+| workflow_dispatch, every publish input set to true (manual) | PUBLISHES: 6 step(s) | does not run | PUBLISHES: 1 step(s) | does not run |
 
 "does not run" means the workflow has no trigger for that event. "no publishing step" means that no upload, release, deploy or
 jq-pilot build step has a true condition.
@@ -70,4 +80,25 @@ only for `development` and `main`:
 
 Steps that exist only in `mcp-mvp-review.yml`: the MSIX prototype probe (Windows). The Python contract run and the frontend steps exist in both.
 Status of the permanent-only list: NOT hosted-verified on this branch. The permanent `ci.yml` is verified only after a PR or push event reaches
-`development` or `main`, which this order forbids. The owner decides whether a later dispatch run of `ci.yml` on the review branch is wanted.
+`development` or `main`, which the order forbids.
+
+### Can the exact permanent `ci.yml` be run on the review branch without a PR? (round 3.1 research, nothing was dispatched)
+
+Sources (GitHub Docs, "Events that trigger workflows", `workflow_dispatch`): "This event will only trigger a workflow run if the workflow
+file exists on the default branch." and "Once a workflow has run at least once, you can dispatch it against any branch or tag via the GitHub
+API or GitHub CLI."
+
+Facts from this repository (read with `git show`): `ci.yml` on `main` has NO `workflow_dispatch` trigger (its `on:` is `push` and
+`pull_request` only). `ci.yml` on the review branch declares `workflow_dispatch` (R2-05). The workflow `CI` was already run by earlier push
+and PR events on other branches, so GitHub knows it. Whether GitHub then accepts a dispatch of the review-branch version while the default
+branch version lacks the trigger is NOT verified (it needs a real dispatch, which is the only test). A dispatch would run the whole permanent
+workflow on the review branch: both hosted OS jobs, the one cache step, and no upload (`publish_artifacts` defaults to false). That is a new
+kind of action, a manual workflow run, and it was not authorized for this round. REQUEST FOR SEPARATE AUTHORIZATION: dispatch `ci.yml` on the
+review-branch SHA with `publish_artifacts=false`, then read the run. Until the owner says yes, the distinction stays as follows:
+
+- shared-stage verification: DONE on every push (`tools/ci_verify.sh` stages, identical text for both workflows);
+- equivalent individual checks: the CONFIG-02C gate, the jq-pilot lint and test, the staging reproductions, the headless self-check and the
+  hash step each have a command in `ci.yml`; none is run by the review workflow. Running them one by one in the review workflow would copy
+  them out of the permanent file and would no longer be that file. NOT done;
+- actual permanent workflow execution: NOT done;
+- actual PR merge-tree CI: NOT done (no PR may be opened).

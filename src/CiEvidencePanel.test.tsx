@@ -413,6 +413,15 @@ describe("S2-C1b: explicit export of the displayed result for the local MCP serv
     expect(t).toMatch(/klasör kaydı diske zorlanamadı/);
   });
 
+  it("UNCHANGED says that the same record was already there and that nothing was written", async () => {
+    await showGood();
+    await userEvent.click(exportButton()!);
+    await act(async () => exportCalls[0].resolve(okResult("UNCHANGED")));
+    const t = text(outcomeRegion());
+    expect(t).toMatch(/Aynı kayıt .* zaten vardı; hiçbir dosya yazılmadı/);
+    expect(t).not.toMatch(/Kayıt oluşturuldu|Kayıt değiştirildi/);
+  });
+
   it("a native refusal or an uncertain state is shown with its code and message, never as a success", async () => {
     for (const [i, code] of ["CI_EXPORT_EXPIRED", "CI_EXPORT_STATE_UNCERTAIN", "CI_EXPORT_PREVIOUS_DISPLACED", "CI_EXPORT_SUPERSEDED"].entries()) {
       if (i === 0) await showGood();

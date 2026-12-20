@@ -812,6 +812,8 @@ fn a_destination_that_appears_during_the_move_is_never_overwritten_by_a_first_wr
     assert_eq!(plain_names(&folder(&b)), [SNAPSHOT_FILE]);
 }
 
+/// macOS: after the move there is no rollback. (Windows has one since R3.1: see `r3_1_*`.)
+#[cfg(not(windows))]
 #[test]
 fn a_read_back_mismatch_after_the_move_is_reported_without_a_rollback_claim() {
     let b = bed();
@@ -841,6 +843,14 @@ fn contents(dir: &Path) -> Vec<Vec<u8>> {
     v
 }
 
+/// Like [`contents`], but skips folders (a test puts a folder at the evidence name).
+#[cfg(windows)]
+fn contents_of_files(dir: &Path) -> Vec<Vec<u8>> {
+    let mut v: Vec<Vec<u8>> = fs::read_dir(dir).unwrap().filter_map(|e| fs::read(e.unwrap().path()).ok()).collect();
+    v.sort();
+    v
+}
+
 #[test]
 fn rt03_a_failed_first_stat_of_the_staging_file_reports_it_as_left_behind() {
     let b = bed();
@@ -857,6 +867,8 @@ fn rt03_a_failed_first_stat_of_the_staging_file_reports_it_as_left_behind() {
     assert!(left[0].starts_with("stage-"));
 }
 
+/// macOS: after the move there is no rollback. (Windows has one since R3.1: see `r3_1_*`.)
+#[cfg(not(windows))]
 #[test]
 fn rt03_a_read_back_failure_after_publication_is_reported_as_published_and_unverified() {
     let b = bed();
@@ -884,17 +896,21 @@ fn rt03_a_kept_displaced_file_is_reported_and_survives_a_later_failure() {
         v.sort();
         v
     });
-    // failure path: the same, followed by a read-back failure: the warning is NOT lost
-    let b = bed();
-    snap::write(&b.anchor, &payload_a()).unwrap();
-    hook::fail_once("remove-displaced");
-    fault::arm(fault::Fault::ReadBack);
-    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
-    fault::clear();
-    hook::clear_failures();
-    assert_eq!(f.error, WriteError::PublishedUnreadable(FsError::Io));
-    assert_eq!(f.publication, snap::Publication::Published);
-    assert!(f.displaced_kept, "the kept old file is still reported");
+    // failure path (macOS): the same, followed by a read-back failure: the warning is NOT lost. On Windows the read-back runs BEFORE the
+    // displaced file is deleted (R3.1), so this combination cannot happen there.
+    #[cfg(not(windows))]
+    {
+        let b = bed();
+        snap::write(&b.anchor, &payload_a()).unwrap();
+        hook::fail_once("remove-displaced");
+        fault::arm(fault::Fault::ReadBack);
+        let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+        fault::clear();
+        hook::clear_failures();
+        assert_eq!(f.error, WriteError::PublishedUnreadable(FsError::Io));
+        assert_eq!(f.publication, snap::Publication::Published);
+        assert!(f.displaced_kept, "the kept old file is still reported");
+    }
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -1117,8 +1133,8 @@ fn r2_03_below_the_retained_limit_an_export_works() {
     assert_eq!(snap::write(&b.anchor, &payload_a()).unwrap().outcome, snap::WriteOutcome::Created);
 }
 
-/// R2-08 (Windows): the writer reads the owner and the DACL of the published file. A file that fails that check is reported as published and
-/// unverified (the reader would refuse it), never as a success.
+/// R2-08 (Windows): the writer reads the owner and the DACL of the published file. A file that fails that check is never a success. Since
+/// R3.1 it is also rolled back (here: the create path, so there is nothing to restore and the name must be read as empty).
 #[cfg(windows)]
 #[test]
 fn r2_08_a_published_file_that_fails_the_owner_dacl_check_is_not_a_success() {
@@ -1127,8 +1143,9 @@ fn r2_08_a_published_file_that_fails_the_owner_dacl_check_is_not_a_success() {
     let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
     fault::clear();
     assert_eq!(f.error, WriteError::PublishedFileNotOwnerOnly);
-    assert_eq!(f.publication, snap::Publication::Published);
-    assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_PUBLISHED_UNVERIFIED");
+    assert_eq!(f.publication, snap::Publication::NotPublished, "the rollback was confirmed: the name was read as empty");
+    assert!(!destination(&b).exists());
+    assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_NOT_WRITTEN");
 }
 
 /// R2-08 (Windows): every ordinary export passes the real owner and DACL check of its final file (the check itself, not a fault).
@@ -1141,6 +1158,300 @@ fn r2_08_the_final_file_of_a_normal_export_has_the_owner_only_dacl() {
     let folder = b.anchor.child(SNAPSHOT_DIR).unwrap();
     assert_eq!(folder.verify_file_owner_only(SNAPSHOT_FILE), Ok(()));
     assert!(folder.verify_file_owner_only("not-there.json").is_err());
+}
+
+// ---- R3.1 (N1/N5): Windows publication ordering, final-object verification and rollback ---------------------------------------------
+//
+// These tests run on Windows only (hosted CI is the judge). Each one checks the REAL state of the folder, not only the returned value.
+
+#[cfg(windows)]
+fn name_identity(b: &Bed) -> Option<crate::managed_fs::Identity> {
+    let dir = b.anchor.child(SNAPSHOT_DIR).unwrap();
+    dir.stat(SNAPSHOT_FILE).unwrap().map(|s| s.identity)
+}
+
+/// N1: a staged file whose owner or DACL is wrong is never published. The previous record stays where it is, untouched.
+#[cfg(windows)]
+#[test]
+fn r3_1_a_staged_file_with_bad_permissions_is_never_published() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let old = name_identity(&b);
+    fault::arm(fault::Fault::StageNotOwnerOnly);
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    fault::clear();
+    assert_eq!(f.error, WriteError::StageNotOwnerOnly);
+    assert_eq!(f.publication, snap::Publication::NotPublished);
+    assert!(!f.displaced_kept && !f.staging_left_behind);
+    assert_eq!(name_identity(&b), old, "the previous record is the same object");
+    assert_eq!(fs::read(destination(&b)).unwrap(), payload_a());
+    assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE], "the rejected staging file was removed by its identity");
+    assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_NOT_WRITTEN");
+}
+
+/// N1/N5: the final file fails its check (owner/DACL, read-back, content) AFTER the move. The new file is moved out again and the previous
+/// record is moved back by identity. The result says `NotPublished` only because the name was read again and holds the same object.
+#[cfg(windows)]
+#[test]
+fn r3_1_a_failed_final_verification_restores_the_previous_record_and_says_so_only_when_confirmed() {
+    for (point, error) in [
+        (fault::Fault::FileNotOwnerOnly, WriteError::PublishedFileNotOwnerOnly),
+        (fault::Fault::ReadBack, WriteError::PublishedUnreadable(FsError::Io)),
+        (fault::Fault::PublishedMismatch, WriteError::PublishedMismatch),
+    ] {
+        // replacement: the previous record must come back as the SAME object
+        let b = bed();
+        snap::write(&b.anchor, &payload_a()).unwrap();
+        let old = name_identity(&b);
+        fault::arm(point);
+        let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+        fault::clear();
+        assert_eq!(f.error, error, "{point:?}");
+        assert_eq!(f.publication, snap::Publication::NotPublished, "{point:?}");
+        assert!(!f.displaced_kept && !f.staging_left_behind, "{point:?}");
+        assert_eq!(name_identity(&b), old, "{point:?}: same object back at the name");
+        assert_eq!(fs::read(destination(&b)).unwrap(), payload_a(), "{point:?}");
+        assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE], "{point:?}: no leftover");
+        assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_NOT_WRITTEN", "{point:?}");
+        // create: nothing existed, so the name must be empty again
+        let b = bed();
+        fault::arm(point);
+        let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
+        fault::clear();
+        assert_eq!(f.publication, snap::Publication::NotPublished, "{point:?} (create)");
+        assert!(names(&folder(&b)).is_empty(), "{point:?} (create): {:?}", names(&folder(&b)));
+    }
+}
+
+/// N1: the previous record is deleted only AFTER the final verification. At the moment the final file is opened the previous record is still
+/// in the folder; after a good export it is gone.
+#[cfg(windows)]
+#[test]
+fn r3_1_the_previous_record_still_exists_when_the_final_file_is_verified() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen_in_hook = std::rc::Rc::clone(&seen);
+    let dir = folder(&b);
+    hook::set(move |stage| {
+        if stage == "before-verified-open" {
+            seen_in_hook.set(contents(&dir).contains(&payload_a()));
+        }
+    });
+    let w = snap::write(&b.anchor, &payload_b()).unwrap();
+    hook::clear();
+    assert!(seen.get(), "the previous record was still in the folder when the final file was judged");
+    assert_eq!(w.outcome, WriteOutcome::Replaced);
+    assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE]);
+    assert_eq!(fs::read(destination(&b)).unwrap(), payload_b());
+}
+
+/// N5: the object at the name is not the file that was published (a program swapped it after the move). The final check refuses it by
+/// identity. The rollback cannot move a foreign object, so it leaves everything in place, keeps the previous record aside, and says so.
+#[cfg(windows)]
+#[test]
+fn r3_1_a_substituted_final_object_is_refused_and_the_state_is_reported_truthfully() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let dest = destination(&b);
+    let moved_away = folder(&b).join("moved-away.json");
+    let mut fired = false;
+    hook::set(move |stage| {
+        if stage == "before-verified-open" && !fired {
+            fired = true;
+            fs::rename(&dest, &moved_away).unwrap(); // the NEW file leaves the name
+            fs::write(&dest, b"another program's file").unwrap();
+        }
+    });
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    hook::clear();
+    assert_eq!(f.error, WriteError::PublishedUnreadable(FsError::Changed), "the identity check refused the foreign object");
+    assert_eq!(f.publication, snap::Publication::PreviousDisplaced);
+    assert!(f.displaced_kept);
+    assert_eq!(fs::read(destination(&b)).unwrap(), b"another program's file", "the foreign object is untouched");
+    let all = contents(&folder(&b));
+    assert!(all.contains(&payload_a()), "the previous record is kept under its temporary name");
+    assert!(all.contains(&payload_b()), "the new file was not deleted");
+    assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_PREVIOUS_DISPLACED");
+}
+
+/// N5: the object at the name is a FOLDER by the time of the final check. Refused; nothing is deleted; the state is `PreviousDisplaced`.
+#[cfg(windows)]
+#[test]
+fn r3_1_a_final_object_of_the_wrong_type_is_refused() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let dest = destination(&b);
+    let moved_away = folder(&b).join("moved-away.json");
+    let mut fired = false;
+    hook::set(move |stage| {
+        if stage == "before-verified-open" && !fired {
+            fired = true;
+            fs::rename(&dest, &moved_away).unwrap();
+            fs::create_dir(&dest).unwrap();
+        }
+    });
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    hook::clear();
+    assert!(matches!(f.error, WriteError::PublishedUnreadable(_)), "{:?}", f.error);
+    assert_eq!(f.publication, snap::Publication::PreviousDisplaced);
+    assert!(destination(&b).is_dir(), "the folder is untouched");
+    assert!(contents_of_files(&folder(&b)).contains(&payload_a()), "the previous record still exists");
+}
+
+/// N1: the restoration of the previous record fails. The previous record stays under its temporary name and the failure says exactly that.
+#[cfg(windows)]
+#[test]
+fn r3_1_a_failed_restoration_keeps_the_previous_record_and_reports_it() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    fault::arm(fault::Fault::FileNotOwnerOnly);
+    hook::fail_once("restore-previous");
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    fault::clear();
+    hook::clear_failures();
+    assert_eq!(f.publication, snap::Publication::PreviousDisplaced);
+    assert!(f.displaced_kept);
+    assert!(!destination(&b).exists(), "the name is empty: the new file was taken out");
+    let left = names(&folder(&b));
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].starts_with("previous-"), "{left:?}");
+    assert_eq!(fs::read(folder(&b).join(&left[0])).unwrap(), payload_a(), "the previous record is intact");
+    assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_PREVIOUS_DISPLACED");
+}
+
+/// N1: another program puts a file at the name between taking the new file out and restoring the previous record. The restoration refuses to
+/// replace it. The foreign file is untouched and the previous record is kept aside.
+#[cfg(windows)]
+#[test]
+fn r3_1_a_destination_conflict_during_restoration_is_refused_and_nothing_is_overwritten() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    let dest = destination(&b);
+    hook::set(move |stage| {
+        if stage == "before-restore" {
+            fs::write(&dest, b"another program's file").unwrap();
+        }
+    });
+    fault::arm(fault::Fault::FileNotOwnerOnly);
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    fault::clear();
+    hook::clear();
+    assert_eq!(f.publication, snap::Publication::PreviousDisplaced);
+    assert!(f.displaced_kept);
+    assert_eq!(fs::read(destination(&b)).unwrap(), b"another program's file");
+    assert!(contents(&folder(&b)).contains(&payload_a()), "the previous record is kept under its temporary name");
+}
+
+// ---- R3.1 (N2/N9): retention, identical evidence and foreign entries (both platforms; disposable folders only) ---------------------
+
+/// N2: the same evidence again is not a new record. A hundred identical exports add no file, and the file at the name stays the same object.
+#[test]
+fn r3_1_the_same_evidence_again_adds_nothing() {
+    let b = bed();
+    assert_eq!(snap::write(&b.anchor, &payload_a()).unwrap().outcome, WriteOutcome::Created);
+    let dir = b.anchor.child(SNAPSHOT_DIR).unwrap();
+    let object = dir.stat(SNAPSHOT_FILE).unwrap().map(|s| s.identity);
+    for i in 0..100 {
+        assert_eq!(snap::write(&b.anchor, &payload_a()).unwrap().outcome, WriteOutcome::Unchanged, "export {i}");
+    }
+    assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE], "no staging or moved-aside file of any kind");
+    assert_eq!(dir.stat(SNAPSHOT_FILE).unwrap().map(|s| s.identity), object, "the very same file");
+}
+
+/// N2: changed evidence is still a replacement, and the next export of the OLD bytes is a replacement again (not skipped).
+#[test]
+fn r3_1_changed_evidence_is_replaced_and_unchanged_is_decided_by_the_bytes_at_the_name() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    assert!(matches!(snap::write(&b.anchor, &payload_b()).unwrap().outcome, WriteOutcome::Replaced | WriteOutcome::ReplacedOldKept));
+    assert_eq!(snap::write(&b.anchor, &payload_b()).unwrap().outcome, WriteOutcome::Unchanged);
+    assert!(matches!(snap::write(&b.anchor, &payload_a()).unwrap().outcome, WriteOutcome::Replaced | WriteOutcome::ReplacedOldKept));
+    assert_eq!(fs::read(destination(&b)).unwrap(), payload_a());
+}
+
+/// N2: at the retention limit identical evidence still succeeds (it needs no new file), and changed evidence is refused. Nothing is deleted.
+#[test]
+fn r3_1_at_the_retention_limit_identical_evidence_succeeds_and_changed_evidence_is_refused() {
+    let b = bed();
+    snap::write(&b.anchor, &payload_a()).unwrap();
+    for i in 0..snap::MAX_RETAINED {
+        fs::write(folder(&b).join(format!("stage-{i:032x}.tmp")), format!("left {i}")).unwrap();
+    }
+    let before = names(&folder(&b));
+    assert_eq!(snap::write(&b.anchor, &payload_a()).unwrap().outcome, WriteOutcome::Unchanged);
+    let f = snap::write(&b.anchor, &payload_b()).unwrap_err();
+    assert_eq!(f.error, WriteError::RetainedLimit);
+    assert_eq!(f.publication, snap::Publication::NotPublished);
+    assert_eq!(names(&folder(&b)), before, "nothing was created and nothing was deleted");
+    assert_eq!(fs::read(destination(&b)).unwrap(), payload_a());
+}
+
+/// N2: more than 32 ORDINARY exports of changing evidence. Windows deletes each displaced previous record by its verified identity, so the
+/// folder never grows. macOS keeps each displaced record (no object-bound deletion exists there), so the 34th changing export is refused
+/// with the retention error, and the 33 files are all still there. That limit is the documented macOS trade-off (see the recovery document).
+#[test]
+fn r3_1_more_than_thirty_two_ordinary_exports_of_changing_evidence() {
+    let b = bed();
+    let mut results = Vec::new();
+    for i in 0..40 {
+        let bytes = if i % 2 == 0 { payload_a() } else { payload_b() };
+        results.push(snap::write(&b.anchor, &bytes));
+    }
+    #[cfg(windows)]
+    {
+        assert!(results.iter().all(|r| r.is_ok()), "every export works on Windows");
+        assert_eq!(names(&folder(&b)), [SNAPSHOT_FILE], "and nothing accumulates");
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(results[..33].iter().all(|r| r.is_ok()), "the first 33 exports work");
+        for r in &results[33..] {
+            assert_eq!(r.as_ref().unwrap_err().error, WriteError::RetainedLimit);
+        }
+        assert_eq!(names(&folder(&b)).len(), 1 + snap::MAX_RETAINED, "the snapshot and 32 kept records; none was deleted");
+    }
+}
+
+/// N9: names that merely START like a leftover, folders and links with generated-looking names, and unrelated files are not counted against
+/// the retention budget, and they are never touched.
+#[test]
+fn r3_1_foreign_and_ambiguous_entries_are_not_counted_and_never_touched() {
+    let b = bed();
+    b.anchor.create_owner_only_child(SNAPSHOT_DIR).unwrap();
+    for i in 0..40 {
+        fs::write(folder(&b).join(format!("stage-other-{i}.tmp")), b"foreign").unwrap(); // wrong shape
+        fs::write(folder(&b).join(format!("previous-{i:031x}.tmp")), b"foreign").unwrap(); // 31 digits, not 32
+        fs::create_dir(folder(&b).join(format!("previous-{i:032x}.tmp"))).unwrap();
+        // right shape, but a folder
+    }
+    fs::write(folder(&b).join("notes.txt"), b"keep").unwrap();
+    let before = names(&folder(&b));
+    assert_eq!(snap::write(&b.anchor, &payload_a()).unwrap().outcome, WriteOutcome::Created);
+    let after = names(&folder(&b));
+    for n in &before {
+        assert!(after.contains(n), "{n} is still there");
+    }
+    assert_eq!(after.len(), before.len() + 1, "only the snapshot was added");
+    assert_eq!(fs::read(folder(&b).join("notes.txt")).unwrap(), b"keep");
+    assert_eq!(fs::read(folder(&b).join("stage-other-0.tmp")).unwrap(), b"foreign");
+}
+
+/// N9: a folder with more entries than the adapter lists is its OWN refusal, not a "staging" failure and not the retention error. Nothing is
+/// created or deleted.
+#[test]
+fn r3_1_a_folder_with_too_many_entries_has_its_own_error() {
+    let b = bed();
+    b.anchor.create_owner_only_child(SNAPSHOT_DIR).unwrap();
+    for i in 0..=crate::managed_fs::MAX_LIST_ENTRIES {
+        fs::write(folder(&b).join(format!("f{i}.bin")), b"x").unwrap();
+    }
+    let f = snap::write(&b.anchor, &payload_a()).unwrap_err();
+    assert_eq!(f.error, WriteError::FolderTooManyEntries);
+    assert_eq!(f.publication, snap::Publication::NotPublished);
+    assert!(!f.staging_left_behind);
+    assert_eq!(fs::read_dir(folder(&b)).unwrap().count(), crate::managed_fs::MAX_LIST_ENTRIES + 1, "nothing was created or deleted");
+    assert_eq!(crate::mcp_export::write_error(f).code, "CI_EXPORT_FOLDER_REFUSED");
 }
 
 // ---- refusals: links, hard links, folders, permissions --------------------------------------------------------------------------

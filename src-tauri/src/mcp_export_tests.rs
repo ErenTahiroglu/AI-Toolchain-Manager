@@ -228,6 +228,7 @@ fn every_write_failure_maps_to_a_closed_code_without_paths_or_os_text() {
         (WriteError::FolderNotOwnerOnly, "CI_EXPORT_FOLDER_REFUSED"),
         (WriteError::Stage(FsError::Io), "CI_EXPORT_NOT_WRITTEN"),
         (WriteError::StageMismatch, "CI_EXPORT_NOT_WRITTEN"),
+        (WriteError::StageNotOwnerOnly, "CI_EXPORT_NOT_WRITTEN"),
         (WriteError::Publish(FsError::Exists), "CI_EXPORT_NOT_WRITTEN"),
         (WriteError::DestinationRefused(FsError::NotFile), "CI_EXPORT_DESTINATION_REFUSED"),
         (WriteError::PublishedUnreadable(FsError::Io), "CI_EXPORT_PUBLISHED_UNVERIFIED"),
@@ -235,6 +236,7 @@ fn every_write_failure_maps_to_a_closed_code_without_paths_or_os_text() {
         (WriteError::PublishedFileNotOwnerOnly, "CI_EXPORT_PUBLISHED_UNVERIFIED"),
         (WriteError::InvalidInput, "CI_EXPORT_INTERNAL"),
         (WriteError::RetainedLimit, "CI_EXPORT_NOT_WRITTEN"),
+        (WriteError::FolderTooManyEntries, "CI_EXPORT_FOLDER_REFUSED"),
     ];
     for (error, code) in cases {
         // a published-after failure is never reported with the before-publication codes, and vice versa
@@ -255,12 +257,28 @@ fn every_write_failure_maps_to_a_closed_code_without_paths_or_os_text() {
     assert!(unverified.message.contains("Geri alma yapılmadı"), "never a rollback claim after publication");
 }
 
+/// R3.1 (N1/N5): a verified Windows rollback reports "not written"; the same error with an unconfirmed state is NEVER reported that way.
+#[test]
+fn a_confirmed_rollback_is_not_written_and_an_unconfirmed_one_never_is() {
+    for error in [WriteError::PublishedUnreadable(FsError::Io), WriteError::PublishedMismatch, WriteError::PublishedFileNotOwnerOnly] {
+        let f = |publication, displaced_kept| write_error(Failure { error, staging_left_behind: false, publication, displaced_kept });
+        let ok = f(Publication::NotPublished, false);
+        assert_eq!(ok.code, "CI_EXPORT_NOT_WRITTEN");
+        assert!(ok.message.contains("yeniden okunarak doğrulandı"), "{}", ok.message);
+        assert!(!ok.message.contains("Geri alma yapılmadı"));
+        assert_eq!(f(Publication::Published, true).code, "CI_EXPORT_PUBLISHED_UNVERIFIED");
+        assert_eq!(f(Publication::PreviousDisplaced, true).code, "CI_EXPORT_PREVIOUS_DISPLACED");
+        assert_eq!(f(Publication::Uncertain, true).code, "CI_EXPORT_STATE_UNCERTAIN");
+    }
+}
+
 #[test]
 fn written_outcomes_map_one_to_one_and_times_are_exact_utc() {
     for (w, o) in [
         (WriteOutcome::Created, ExportOutcome::Created),
         (WriteOutcome::Replaced, ExportOutcome::Replaced),
         (WriteOutcome::ReplacedOldKept, ExportOutcome::ReplacedOldKept),
+        (WriteOutcome::Unchanged, ExportOutcome::Unchanged),
     ] {
         let r = result_of(Written { outcome: w, directory_flushed: false }, T0).unwrap();
         assert_eq!(r.outcome, o);

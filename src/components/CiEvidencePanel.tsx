@@ -39,6 +39,7 @@ const EXPORT_OUTCOME_LABEL: Record<string, string> = {
   CREATED: "Kayıt oluşturuldu.",
   REPLACED: "Kayıt değiştirildi; önceki ATM kaydının yerini aldı.",
   REPLACED_OLD_KEPT: "Kayıt değiştirildi. Eski kayıt silinemedi ve kanıt klasöründe geçici bir adla duruyor; ATM onu silmez.",
+  UNCHANGED: "Aynı kayıt kanıt klasöründe zaten vardı; hiçbir dosya yazılmadı, değiştirilmedi ya da eklenmedi.",
 };
 const UTC_TEXT = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/;
 const ASSESSMENT_ID = /^[0-9a-f]{32}$/;

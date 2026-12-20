@@ -64,8 +64,14 @@ weakened for it and contain no case for it.
 - Measured on a Windows 11 account (author machine): a file created with an explicit owner descriptor inside a folder with
   `D:P(A;OICI;FA;;;OW)` reads back as `D:(A;ID;FA;;;OW)`. Hosted CI measures the writer's own files (NtCreateFile) in the same way: the
   writer reads the facts back after publication and reports `CI_EXPORT_PUBLISHED_UNVERIFIED` if they differ.
-- Reader: `snapshot_reader.rs` `is_owner_only_file` (owner + DACL on the open handle). Writer: `Dir::verify_file_owner_only`
-  (`managed_fs_windows.rs`), called after publication. The pair of texts is pinned equal by `parity.rs`.
+- Reader: `snapshot_reader.rs` `is_owner_only_file` (owner + DACL on the open handle). Writer: `FileH::verify_owner_only` on the staged file (before publication) and `Dir::read_published_verified` on the final file (R3.1;
+  the older name-based `Dir::verify_file_owner_only` remains for tests). The pair of texts is pinned equal by `parity.rs`.
+- N10 (R3.1), what the DACL check is and is not: it compares the SDDL text of the descriptor with TWO accepted strings. Those strings are the
+  forms that were MEASURED on the author's account (`D:(A;ID;FA;;;OW)`) and the same ACL with the auto-inherited flag. It is not a
+  semantic evaluation of effective access: it does not interpret group membership, deny entries, integrity labels or inheritance beyond the
+  string, and a differently rendered but equivalent descriptor is refused (fails closed). An environment that renders the owner-rights ACE
+  differently makes exports fail with a clear error; it never makes a wrong file accepted. Round 3.1 reads the staged file, the final
+  file and an identical existing file through ONE open handle each (`FileH::verify_owner_only`, `Dir::read_published_verified`).
 - Limits: same-user authenticity is not claimed (a program of the same user can rewrite the file and its ACL). The SDDL text is a string
   comparison of a measured form, not a full effective-access evaluation. macOS keeps the owner check for the file and the 0700, no-allow-ACL
   check for the folder; no stricter macOS file contract is claimed.

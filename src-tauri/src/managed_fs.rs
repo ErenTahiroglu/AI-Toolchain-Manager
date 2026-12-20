@@ -305,6 +305,17 @@ impl FileH {
         self.file.metadata().and_then(|m| m.modified()).map_err(|e| imp::map_io(&e))
     }
 
+    /// R3.1 (N1/N5, Windows): the kind, the link count, the owner and the DACL of the file behind THIS handle. The handle must have been
+    /// opened with READ_CONTROL (`Dir::create_file` and the verified open do that). No name is looked up again.
+    #[cfg(windows)]
+    pub fn verify_owner_only(&self) -> Result<(), FsError> {
+        let s = self.stat()?;
+        if s.kind != Kind::File || s.links != 1 {
+            return Err(FsError::Changed);
+        }
+        imp::verify_file_handle_owner_only(&self.file)
+    }
+
     /// Full flush to stable storage (`FlushFileBuffers` / `F_FULLFSYNC`).
     pub fn sync_all(&self) -> Result<(), FsError> {
         imp::sync_file(&self.file)
@@ -401,11 +412,35 @@ impl Dir {
     /// file DACL, read from the file as it is NOW. On macOS no equivalent contract is claimed for files: the folder is owner-only, and
     /// the reader checks the file's owner (see `docs/mcp60/LOCATION_AND_PRINCIPAL_RULES.md`).
     #[cfg(windows)]
+    #[cfg_attr(not(test), allow(dead_code))] // R3.1: the writer now judges the final file through `read_published_verified`; tests still use this
     pub fn verify_file_owner_only(&self, name: &str) -> Result<(), FsError> {
         if !valid_name(name) {
             return Err(FsError::InvalidName);
         }
         self.imp.verify_file_owner_only(name)
+    }
+
+    /// R3.1 (N5, Windows): the FINAL check of a published file through ONE handle. It opens `name` once (no link followed), then judges on that
+    /// handle: kind is a plain file, link count 1, identity is exactly `expect` (the file this call published), owner and DACL are owner-only.
+    /// Only then does it read the content, through the same handle. A wrong identity or kind is [`FsError::Changed`] / [`FsError::Link`] /
+    /// [`FsError::NotFile`]; an owner or DACL that is not owner-only is [`FsError::Denied`].
+    #[cfg(windows)]
+    pub fn read_published_verified(&self, name: &str, expect: Identity, limit: u64) -> Result<Vec<u8>, FsError> {
+        if !valid_name(name) {
+            return Err(FsError::InvalidName);
+        }
+        let mut f = FileH { file: self.imp.open_file_for_verification(name)? };
+        let s = f.stat()?;
+        match s.kind {
+            Kind::File => {}
+            Kind::Link => return Err(FsError::Link),
+            _ => return Err(FsError::NotFile),
+        }
+        if s.identity != expect || s.links != 1 {
+            return Err(FsError::Changed);
+        }
+        f.verify_owner_only()?;
+        f.read_bounded(limit)
     }
 
     pub fn create_file(&self, name: &str) -> Result<FileH, FsError> {

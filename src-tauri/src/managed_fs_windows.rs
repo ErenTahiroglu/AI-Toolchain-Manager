@@ -246,6 +246,12 @@ pub fn file_stat(f: &std::fs::File) -> Result<Stat, FsError> {
     handle_stat(f.as_raw_handle())
 }
 
+/// R3.1 (N1/N5): the owner and the DACL of an OPEN file, read from the handle itself (it must have been opened with READ_CONTROL). The same
+/// rule as the reader: the owner is this process's user and the DACL is one of [`OWNER_ONLY_FILE_SDDLS`].
+pub fn verify_file_handle_owner_only(f: &std::fs::File) -> Result<(), FsError> {
+    verify_owner_and_dacl(f.as_raw_handle(), &OWNER_ONLY_FILE_SDDLS)
+}
+
 pub fn sync_file(f: &std::fs::File) -> Result<(), FsError> {
     f.sync_all().map_err(|e| map_io(&e))
 }
@@ -564,7 +570,8 @@ impl DirImp {
         let h = nt_open(
             self.h,
             &wide(name),
-            SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+            // R3.1 (N1): READ_CONTROL so the owner and the DACL of the NEW file can be read through this very handle before it is published
+            SYNCHRONIZE | READ_CONTROL | FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
             SHARE_READ,
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
@@ -572,6 +579,24 @@ impl DirImp {
             sd.0 as *const c_void,
         )?;
         // SAFETY: the handle was just created and is owned by no one else; `File` takes ownership.
+        Ok(unsafe { std::fs::File::from_raw_handle(h) })
+    }
+
+    /// R3.1 (N5): ONE open of `name` that carries everything the final check needs (data, attributes and the security descriptor). No link is
+    /// followed. The caller judges identity, kind, link count, owner and DACL on this handle and reads the content from it.
+    pub fn open_file_for_verification(&self, name: &str) -> Result<std::fs::File, FsError> {
+        hook::fire("before-verified-open");
+        let h = nt_open(
+            self.h,
+            &wide(name),
+            SYNCHRONIZE | READ_CONTROL | FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            0,
+            null(),
+        )?;
+        // SAFETY: the handle was just opened and is owned by no one else; `File` closes it on drop.
         Ok(unsafe { std::fs::File::from_raw_handle(h) })
     }
 

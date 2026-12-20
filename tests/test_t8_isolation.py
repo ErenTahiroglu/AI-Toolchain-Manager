@@ -51,14 +51,28 @@ class GateClassification(unittest.TestCase):
     def test_the_policy_is_consulted_exactly_once_and_before_any_real_operation_path(self):
         prod = production(FLOW)
         self.assertEqual(prod.count("self.policy_gate("), 1)
+        # C8 (round 3.1): order by POSITION inside `confirm`: the gate call comes before the call that reaches the adapter and the operation
+        confirm = prod[prod.index("pub fn confirm("):prod.index("fn confirm_granted(")]
+        self.assertEqual(confirm.count("self.policy_gate("), 1)
+        self.assertEqual(confirm.count("self.confirm_granted("), 1)
+        self.assertLess(confirm.index("self.policy_gate("), confirm.index("self.confirm_granted("), "the gate comes before the work")
+        granted = prod[prod.index("fn confirm_granted("):]
+        self.assertNotIn("self.policy_gate(", granted[:granted.index("\n    }\n")], "the work part never decides the policy")
         self.assertIn('Err("production_adapter_not_enabled")', prod, "the real-operation closure still exists")
         self.assertIn('Mode::Production => Err(TxnError::Refused("production_adapter_not_enabled"))', text(SRC / "adapter.rs"))
 
     def test_no_other_production_file_uses_the_policy_engine(self):
-        for p in SRC.glob("*.rs"):
-            if p.name in ("install_flow.rs", "confirmation_policy.rs", "confirmation_policy_tests.rs", "install_flow_tests.rs", "lib.rs", "mcp_status.rs"):
+        # C8 (round 3.1): every Rust file below src, subfolders included (the earlier glob was not recursive). Any use of the engine, by a
+        # `use` path, an alias (`as cp`) or a `#[path]` attribute, contains the module name, so the name is the boundary.
+        allowed = ("install_flow.rs", "confirmation_policy.rs", "confirmation_policy_tests.rs", "install_flow_tests.rs", "lib.rs", "mcp_status.rs")
+        seen = 0
+        for p in SRC.rglob("*.rs"):
+            seen += 1
+            if p.name in allowed:
                 continue
-            self.assertNotIn("confirmation_policy", text(p), p.name)
+            body = text(p)
+            self.assertNotIn("confirmation_policy", body, str(p.relative_to(SRC)))
+        self.assertGreater(seen, 30, "the scan really looked at the source tree")
 
     def test_the_engine_still_refuses_a_real_operation_before_reading_the_policy(self):
         decide = ENGINE[ENGINE.index("pub fn decide("):ENGINE.index("pub fn serialize(")]
