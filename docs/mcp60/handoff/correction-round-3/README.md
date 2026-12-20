@@ -120,3 +120,7 @@ Status words:
 ## 14. Focused independent-review prompt
 
 See `CODEX_PROMPT.md` in this folder.
+
+## 15. Round 3.2
+
+See `ROUND_3_2_RECONCILIATION.md` (R31-01..R31-05, candidate `738d1ed`, run 50631736433). The prompt above is the Round 3.2 prompt.

@@ -165,3 +165,7 @@ nothing deletes or overwrites any entry on macOS.
 - The older shared Windows replacement primitive remains for other managed-file-system callers outside the snapshot path. They are unchanged
   by this round and were not re-reviewed here. This round does not arm or broaden the jq pilot.
 - No automatic cleanup of `previous-*.tmp` files exists. That is deliberate: deleting by guess is the failure this finding warns about.
+
+## Round 3.2 (R31-03): recovery claims need a fresh read
+
+On Windows, "restored" (`NotPublished` after a restoration) and "kept at the temporary name" (`PreviousDisplaced`, `ReplacedOldKept`) are said only after the final name or the aside name was read again and holds exactly the previous record (same plain file object). If that cannot be shown, the result is `Uncertain` (code `CI_EXPORT_STATE_UNCERTAIN`), or, after a verified replacement whose old record could not be removed and cannot be confirmed, the new outcome `REPLACED_OLD_UNCONFIRMED`. No-clobber is kept. No unrelated object is deleted or exchanged. The order 4a, 4b, 4v, 4c is unchanged. Tests: `r3_2_*` in `mcp_snapshot_tests.rs` (Windows, hosted).
