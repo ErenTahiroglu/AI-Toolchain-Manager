@@ -1255,10 +1255,13 @@ fn r3_1_a_substituted_final_object_is_refused_and_the_state_is_reported_truthful
     snap::write(&b.anchor, &payload_a()).unwrap();
     let dest = destination(&b);
     let moved_away = folder(&b).join("moved-away.json");
-    let mut fired = false;
+    // the hook also fires once in the "identical evidence?" pre-check of this call; the final check (4v) is the SECOND firing
+    let mut opens = 0;
     hook::set(move |stage| {
-        if stage == "before-verified-open" && !fired {
-            fired = true;
+        if stage == "before-verified-open" {
+            opens += 1;
+        }
+        if stage == "before-verified-open" && opens == 2 {
             fs::rename(&dest, &moved_away).unwrap(); // the NEW file leaves the name
             fs::write(&dest, b"another program's file").unwrap();
         }
@@ -1283,10 +1286,12 @@ fn r3_1_a_final_object_of_the_wrong_type_is_refused() {
     snap::write(&b.anchor, &payload_a()).unwrap();
     let dest = destination(&b);
     let moved_away = folder(&b).join("moved-away.json");
-    let mut fired = false;
+    let mut opens = 0; // the first firing is the "identical evidence?" pre-check; the second is the final check (4v)
     hook::set(move |stage| {
-        if stage == "before-verified-open" && !fired {
-            fired = true;
+        if stage == "before-verified-open" {
+            opens += 1;
+        }
+        if stage == "before-verified-open" && opens == 2 {
             fs::rename(&dest, &moved_away).unwrap();
             fs::create_dir(&dest).unwrap();
         }
@@ -1406,8 +1411,14 @@ fn r3_1_more_than_thirty_two_ordinary_exports_of_changing_evidence() {
     #[cfg(not(windows))]
     {
         assert!(results[..33].iter().all(|r| r.is_ok()), "the first 33 exports work");
+        // export 33 changes the evidence and is refused. The later ones alternate: a changed one is refused again, and the one whose bytes
+        // equal the file at the name is UNCHANGED (it needs no new file), so it works even at the limit.
+        assert_eq!(results[33].as_ref().unwrap_err().error, WriteError::RetainedLimit);
         for r in &results[33..] {
-            assert_eq!(r.as_ref().unwrap_err().error, WriteError::RetainedLimit);
+            match r {
+                Ok(w) => assert_eq!(w.outcome, WriteOutcome::Unchanged),
+                Err(f) => assert_eq!(f.error, WriteError::RetainedLimit),
+            }
         }
         assert_eq!(names(&folder(&b)).len(), 1 + snap::MAX_RETAINED, "the snapshot and 32 kept records; none was deleted");
     }
