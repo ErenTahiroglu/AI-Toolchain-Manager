@@ -3,7 +3,7 @@
 Written 2026-12-20. This file ADDS to the Round 3, 3.1 and 3.2 handoff. It does not rewrite them.
 
 Scope: R31-01 only. R31-02..R31-05 were not touched; their tests are unchanged and still required.
-Code candidate: commit `e204bc5` plus small follow-ups listed in section 6 (see the final SHA in section 7).
+Code candidate: `5d0ddd19636ef4edc6906d196c25a856012d2523` on `review/mcp60-s1-windows-v3` (path: `e204bc5` the correction -> `2bb5d9c` EGM follow-ups and docs -> `5d0ddd1` one fix, see section 7). Later commits are documentation only.
 No pull request, merge, dispatch, release, install, removal or jq allowance change was made. #59, #60, #61 stay OPEN. NEXT-13 stays PAUSED.
 
 ## 1. What was wrong (confirmed from source)
@@ -66,7 +66,13 @@ Graphify and Codebase Memory index `e204bc5`; the follow-up commit changes comme
 
 ## 7. Hosted verification
 
-See the final section of the answer and the private ledger for the run id, SHA, jobs and artifact count. It is recorded here after the run.
+* Run 50668916798 on `2bb5d9c`: FAILED on both OS. Cause: two crate-wide source-scan tests (`only_the_explicit_export_module_reaches_the_snapshot_module`, `rt07_the_status_write_exists_in_test_builds_only`) found the literals `mcp_snapshot` and `Target { anchor` inside the guard's own source text. 1171 (macOS) and 1173 (Windows) other tests passed, including all new `r3_3_*` tests. Fix in `5d0ddd1`: the literals are no longer in `e2e_guard.rs`. This is a real defect of `2bb5d9c`, found by hosted CI, not by a local run (EL-02).
+* Run **50671316500** on `5d0ddd1` (workflow "ATM MCP MVP review-branch verification", exact SHA): SUCCESS. Windows job `156355806187` SUCCESS. macOS job `156355805994` SUCCESS. Artifacts: **0**.
+* Desktop suite: Windows 1175 passed, 0 failed, 6 ignored. macOS 1173 passed, 0 failed, 6 ignored. `MCP_VERIFY_OK feature_sets=4` on both. `DESKTOP_CRITICAL_TESTS_OK` lists the four E2E-class ignored tests on both.
+* Executed E2E lines on both OS: `E2E_FIXTURE_CREATED created_by=native_test_setup create_only=true root_identity_captured=true app_identity_captured=true identity=native`, `E2E_EXPORT outcome=Created`, `E2E_MCP snapshotStatus=DESKTOP_REPORTED` (bound read), `E2E_CHAIN_STATUS statusState=DESKTOP_REPORTED ... planMatches=true operationMatches=true` (bound read), `E2E_FIXTURE_STILL_BOUND root_identity=unchanged app_identity=unchanged ...`, `E2E_CHAIN_OK ... created_by=native_test_setup identity_captured=true app_identity_captured=true bound_handles=true ... application_directed_recursive_deletion=none`. These lines are the executing evidence that the numeric identities of the desktop writer and of the MCP reader agree on both OS (EGM F2): both bound positive reads succeeded against a pin written by the desktop.
+* Reader substitution test after the identity check: macOS `SUBSTITUTION_EXERCISED` (the swap ran, the read stayed in the verified folder); Windows `PROTECTED_BY_OS` (the OS refused the rename; not claimed as run).
+* The output of passing desktop tests (the `r3_3_*` status-writer test prints `SUBSTITUTION_EXERCISED` or `PROTECTED_BY_OS`) is captured by the test harness and is not in the log; only the pass is recorded.
+* Protected refs after the pushes: `main` `ecf4cea4ad5db97f30b9fa89be787e6579274c55`, `development` `0fa04d8d30b2ce416ff5909f6d27af738c49326e` (unchanged). The 18 CRLF-only files and the owner's untracked files are untouched.
 
 ## 8. Next steps (owner)
 
