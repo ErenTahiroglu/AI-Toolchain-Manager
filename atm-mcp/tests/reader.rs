@@ -703,7 +703,7 @@ mod r33 {
             return;
         }
         let r = read_file_under_bound(&link, EvidenceFile::CheckpointSnapshot, &pin, &mut |_| {});
-        assert!(r.is_err(), "a read through a link must not succeed: {r:?}");
+        assert!(r.is_err() && r != Err(ReadFailure::Missing), "a read through a link must not succeed: {r:?}");
     }
 
     /// Case 4 (reader boundary): the application folder is swapped AFTER it was opened and verified. The reader holds the handle, so the

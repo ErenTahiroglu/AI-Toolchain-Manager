@@ -3,7 +3,7 @@
 //!
 //! Step 1 `e2e_chain_1_propose` (the real binary) prints the selector. Step 2 is the desktop test `rt07_e2e_chain_2_desktop` (src-tauri): it
 //! confirms a preview with that selector and creates the status record in the DISPOSABLE ROOT (CR-04: `ATM_E2E_DISPOSABLE_ROOT`, created by
-//! the workflow below the runner's temporary folder; the account's real application folder is never used). Step 3 `e2e_chain_3_status`
+//! the native test setup below the runner's temporary folder; the account's real application folder is never used). Step 3 `e2e_chain_3_status`
 //! reads the record from that root through the shared reader core, in process, and checks the binding; a different selector is a mismatch
 //! (the `mismatchReason` in the printed line comes from that deliberate second call with a wrong digest).
 //! The record is a synthetic desktop report in a throw-away folder: not an installation of anything real, not an authorization.

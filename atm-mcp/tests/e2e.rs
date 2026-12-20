@@ -1,6 +1,6 @@
 //! S2-C2 end to end, CI only (`#[ignore]`): the desktop test `e2e_export_writes_the_snapshot_for_the_mcp_reader` has just exported the
 //! synthetic `passed()` report for commit dd37b04f…, run 41217731446, attempt 1 into the DISPOSABLE ROOT (CR-04: `ATM_E2E_DISPOSABLE_ROOT`,
-//! created by the workflow below the runner's temporary folder). Here the shared native reader core reads it from that root, in this process,
+//! created by the native test setup below the runner's temporary folder). Here the shared native reader core reads it from that root, in this process,
 //! through `atm_checkpoint_summary_v2`. The account's real application folder is never read or written. The built binary's own location
 //! logic (OS identity, no override) is covered by the process tests; this test does not claim it.
 //! The runner is ephemeral; the exported report is a synthetic desktop test report, not an ECE verification.

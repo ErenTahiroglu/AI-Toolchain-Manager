@@ -403,7 +403,7 @@ fn the_assessment_and_the_export_share_one_single_flight_token() {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // CI-only end-to-end step (master order Phase 2.4). Run explicitly by exact name on a GitHub-hosted runner with ATM_E2E_RUN_ID set.
-// CR-04: the chain writes only inside a disposable root that the workflow creates under the runner's temporary folder
+// CR-04: the chain writes only inside a disposable root that the native test setup creates under the runner's temporary folder
 // (`ATM_E2E_DISPOSABLE_ROOT`, checked by `e2e_guard`). It never touches the account's real application folder. The snapshot must be
 // absent before and created (never replaced) by this step.
 // ---------------------------------------------------------------------------------------------------------------------

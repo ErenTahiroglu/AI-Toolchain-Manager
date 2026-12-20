@@ -1,16 +1,16 @@
-# Prompt for the targeted independent review of Round 3.2 (do not start it before the owner says so)
+# Short independent-review prompt: R31-01 only (Round 3.3)
 
-Scope: branch `feat/mcp60-s1-readonly-stdio`, review remote `review/mcp60-s1-windows-v3`, candidate `738d1ed7287bba5b3543666b54c2d955682828c3` (plus a later docs-only commit), hosted run 50631736433 (Windows job 156231834946, macOS job 156231835147, 0 artifacts).
-Read first: `docs/mcp60/handoff/correction-round-3/ROUND_3_2_RECONCILIATION.md`, then `ROUND_3_1_RECONCILIATION.md`, `README.md`, `EGM_FINDINGS_AND_DISPOSITION.md`.
+Reference date 2026-12-20. Repository `ErenTahiroglu/AI-Toolchain-Manager`, branch `review/mcp60-s1-windows-v3`. Review the exact source SHA named in `ROUND_3_3_RECONCILIATION.md`. Do not change anything. Do not open a pull request. Report in short, plain sentences.
 
-You MUST use all five tools and keep an honest ledger: Superpowers, EGM, Fastsh, Graphify, Codebase Memory MCP. Refresh Graphify and Codebase Memory against the exact commit. Do not claim a tool you did not use.
+Question: is finding R31-01 (disposable-fixture identity binding) closed? Judge only this finding and the regressions it touches. Do not review R31-02..R31-05 again.
 
-Task: check ONLY R31-01..R31-05 and the directly affected regression. Do not restart the architecture. Do not reopen accepted mechanisms without a regression.
-* R31-01 (P2): `src-tauri/src/e2e_guard.rs`, `tools/ci_verify.sh` `stage_e2e`, `mcp_export_tests.rs` E2E tests. Is the whole fixture lifecycle bound to the native identity of the runner-created root? Can a replaced root, a redirected ancestor or an identity mismatch (before the desktop write or between stages) still get a write? Is any application-directed recursive removal left? Is anything reported as removed?
-* R31-02 (P3): `atm-mcp/src/guard.rs`, `supervisor.rs`, `writer.rs`. Id reservation through the active write, parked requests, wakeups, cancellation around the boundary, completed-write retirement, transport failure, all bounds kept.
-* R31-03 (P3): `src-tauri/src/mcp_snapshot.rs` (Windows). Is every "restored" and "kept" claim preceded by a fresh read of the name? Is the order 4a->4b->4v->4c intact? Is `ReplacedOldUnconfirmed` handled in all consumers?
-* R31-04 (P3): `.github/workflows/mcp-mvp-review.yml` MSIX step and `.github/msix-prototype/ownership.py`. Ownership from the generated package and the pre-install state only; no late name-and-publisher ownership; an ambiguous package is never removed; no Store, SAC or positive-snapshot claim.
-* R31-05 (P3): `expect_ignored_exact` and the four feature sets. Multiplicity, negative controls, scoped parity claim.
-Check the limits in section 6 of the reconciliation and say if any of them blocks integration. Parity stays equivalent-stage evidence, not an actual `ci.yml` run.
-Forbidden: merge, push to main or development, open a pull request, dispatch a workflow, publish artifacts, real install or removal, change any OS security setting, send private data to an outside service.
-Verdict words: `ATM_MCP_ROUND3_2_INDEPENDENT_ACCEPTED`, `..._ACCEPTED_WITH_LIMITS`, or `..._CHANGES_REQUIRED`. Give a status for each of R31-01..R31-05.
+Check, from source:
+1. Creation is native and create-only. `src-tauri/src/e2e_guard.rs` `create_fixture`: an existing root is refused; the pinned identities are those of the created objects (note the stated macOS limit).
+2. Every fixture operation consumes a verified handle. Use the call-path table in `ROUND_3_3_RECONCILIATION.md`. Try to find any pathname reopen after the last verified handle: export write, MCP checkpoint read (`atm-mcp/tests/e2e.rs`), status write (`mcp_status::Target::bound`, `publish`), MCP status read (`atm-mcp/tests/e2e_chain.rs`), read-back, final check.
+3. Writer and reader identities are the same two numbers on Windows and on macOS (`managed_fs_windows.rs`, `managed_fs_unix.rs`, `atm-mcp/src/snapshot_reader.rs` `folder_id`).
+4. The reader entry point `read_file_under_bound` is not reachable by an ordinary MCP client; the default build gains no capability; six default tools and the withheld status tool are unchanged.
+5. The tests run the real write and read paths. A replaced application folder (root unchanged), a replaced root, a valid-looking replacement checkpoint and status record, bad pins, redirected ancestors, preserved descendants. A test that the OS refused is reported as `PROTECTED_BY_OS` or `NOT_RUN`, not as a run scenario.
+6. No application-directed recursive cleanup exists.
+7. Hosted run on both OS: required-test lists, the markers `E2E_FIXTURE_CREATED`, `E2E_FIXTURE_STILL_BOUND`, `E2E_CHAIN_OK`, 0 artifacts, protected refs unchanged.
+
+End with one word: `R31_01_ACCEPTED` or `R31_01_CHANGES_REQUIRED`, and a list of findings with severity.

@@ -1,6 +1,6 @@
 //! CR-04: the disposable-root rule for the CI end-to-end chain. Standard library only (no `crate::` items), so it is testable by itself.
 //!
-//! The chain (desktop export, MCP read, proposal, desktop confirmation, status read) writes ONLY below a root that the workflow creates
+//! The chain (desktop export, MCP read, proposal, desktop confirmation, status read) writes ONLY below a root that the native test setup creates
 //! fresh under the runner's temporary folder. It never writes to the runner's real application folder. The facts are injected so the
 //! decision is a pure function. The hosted-runner facts here are an accidental-execution check, not the security boundary: the boundary is
 //! that the workflow runs the step only on a GitHub-hosted runner and that every path below is inside the disposable root.

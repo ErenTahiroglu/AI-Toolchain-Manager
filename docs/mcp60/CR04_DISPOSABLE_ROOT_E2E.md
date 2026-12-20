@@ -58,7 +58,7 @@ A source pin (`source_scan::cr04_...`) keeps `debug_assertions` out of the build
   (b) injected readers: the positive snapshot and status reads use `read_under` / `read_file_under` with the disposable base (the production
   native reader core, a test entry point, not the production base selection); (c) pure decisions: `e2e_disposable` (std only).
 
-## Round 3.2 (R31-01): the lifecycle is bound to the native identity of the runner-created root; no application-directed cleanup
+## Round 3.2 (R31-01): [SUPERSEDED by Round 3.3 below] the lifecycle is bound to the native identity of the runner-created root; no application-directed cleanup
 
 This section REPLACES the "identity-bound cleanup" bullet and the `disposable_anchor_or_panic` description above. The R3.1 text that says the
 stage removes the root, prints `E2E_ROOT_PRESERVED` or prints `removed=true` is withdrawn: nothing in the application or in the shared stage
@@ -92,3 +92,30 @@ removes the root now.
   attestation: a program with the runner's rights can edit them. (3) The production writer of the chain-2 status record opens the application
   folder again by its path text; the guard checks the root before and after that call and cannot make the production reopen handle-bound.
   (4) Disposal is the runner's, so a failed job leaves the root until the runner is recycled.
+
+## Round 3.3 (R31-01): native creation, verified handles for every operation
+
+This section REPLACES the Round 3.2 text where they differ. Withdrawn from Round 3.2: "the runner (the shell) creates the root", the root-only pin
+(`atm-e2e-root-pin-v1`), `bind_root`, `check_root`, `reopen_anchor_or_panic`, `ensure_app_folder`, `assert_root_still_bound`, and the limit
+"(3) the production writer opens the application folder again by its path text".
+
+- **Native creation.** The ignored test `e2e_bind_disposable_root` calls `e2e_guard::create_fixture_or_panic`. It opens `RUNNER_TEMP` with the
+  anchor walk, creates the root as an owner-only child of that handle (create-only: an existing folder, file or link is refused and left alone),
+  creates the application folder as an owner-only child of the root handle, and records the NATIVE identity of both objects (from the handles
+  that created them) in the pin. The shell creates nothing; it only refuses an existing root.
+- **Pin v2** (outside the root, create-only): `atm-e2e-fixture-pin-v2`, `root=<volume>:<object>`, `app=<volume>:<object>`, 16 lower-case hex digits
+  each, exactly three lines. Windows: volume serial + file index of `BY_HANDLE_FILE_INFORMATION`. macOS: `st_dev` + `st_ino`. No inode-only form.
+- **Every later operation consumes a verified handle.** `bound_app_or_panic` re-opens the root (anchor walk, ancestor proof), compares its identity
+  with the pin, opens the application folder as a child of THAT handle, compares its identity with the pin and requires owner-only. The export
+  step writes through that handle. The desktop step puts it into `mcp_status::Target::bound`; `mcp_status::publish` opens no path. The
+  desktop reads the record back through the handle. Both positive MCP readers call `snapshot_reader::read_file_under_bound`, which compares the
+  identities of the folders its OWN handle walk opened with the pin and continues from those handles.
+- **Limits (stated).** (1) The pin, the environment variables and the runner markers are not attestation. (2) `mcp-evidence` has no pin of its
+  own: the writer creates it, and the reader opens it, relative to the verified application-folder handle. (3) The anchor walk that opens
+  `RUNNER_TEMP` and the root by path text is the verification step itself; the identity is read from the handles it opens. (4) Windows refuses
+  to rename a folder that has an open handle, so a substitution AFTER a handle is held cannot run there; those tests print
+  `PROTECTED_BY_OS` and do not claim the scenario ran. The substitution BEFORE the handle is taken is exercised on every OS. (5) The runner
+  disposes of the root.
+- **Tests.** `r3_3_*` in `e2e_guard.rs`, `mcp_status_tests.rs` (hosted CI); `r33_*` in `atm-mcp/tests/reader.rs` (local and hosted);
+  `tests/test_ci_desktop_gates.py`.
+

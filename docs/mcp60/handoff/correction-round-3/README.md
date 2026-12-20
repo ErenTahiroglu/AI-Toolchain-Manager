@@ -124,3 +124,7 @@ See `CODEX_PROMPT.md` in this folder.
 ## 15. Round 3.2
 
 See `ROUND_3_2_RECONCILIATION.md` (R31-01..R31-05, candidate `738d1ed`, run 50631736433). The prompt above is the Round 3.2 prompt.
+
+## 16. Round 3.3
+
+See `ROUND_3_3_RECONCILIATION.md` (R31-01 only; call-path table for every fixture operation). `CODEX_PROMPT.md` is now the short R31-01 prompt.

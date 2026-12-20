@@ -27,6 +27,9 @@
 //! folder `mcp-evidence` is created by the writer RELATIVE TO the verified application-folder handle and is opened by the reader relative to
 //! the verified application-folder handle; it has no pin of its own (it can only be created or replaced by a program that already holds write
 //! access to the bound application folder).
+//! macOS residual limit (EGM F1): `mkdirat` creates the folder and the writer then opens the NAME with `openat`, so on macOS the identity in the
+//! pin is that of what the name resolved to a moment after creation (a same-user program that wins that microsecond race is not detected). On
+//! Windows the creation call returns the handle of the created object itself.
 
 use crate::e2e_disposable::{disposable_root_path, parts, Facts};
 use crate::managed_fs::{Dir, FsError, Identity};
