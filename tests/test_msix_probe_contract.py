@@ -69,6 +69,13 @@ class MsixProbeContract(unittest.TestCase):
         self.assertNotIn("$owned | Remove-AppxPackage", cleanup, "no removal by the broad name filter")
         self.assertIn("package_present_by_full_name", cleanup)
 
+    def test_the_verdict_request_drops_null_entries_and_the_cleanup_checks_are_guarded(self):
+        step = self._step()
+        self.assertIn("preExisting = @($Pre | Where-Object { $_ })", step)
+        self.assertIn("installed = @($Installed | Where-Object { $_ })", step)
+        self.assertIn("@($installed).Count", step)
+        self.assertIn("package_verify_failed", step)
+
     def test_r31_04_ownership_comes_from_the_generated_package_and_never_from_a_late_name_and_publisher_match(self):
         step = self._step()
         # the expected identity is read from the generated package BEFORE the certificate is imported and before the install

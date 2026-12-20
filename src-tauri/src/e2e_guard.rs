@@ -7,6 +7,8 @@
 //! * The identity is the NATIVE object identity (volume serial + file index on Windows, device + inode on macOS) read from the folder that
 //!   the native anchor walk ACTUALLY OPENED (`Dir::open_anchor`: handle by handle from the volume root, a link, junction or other redirection
 //!   in any ancestor is refused). It is not read from a path by text and it is not an inode-only shell `stat`.
+//! * (Exception, stated: the production status write of chain step 2 opens the application folder again by path text. The guard checks the
+//!   root BEFORE it and again right AFTER it; it cannot check inside that call.)
 //! * Step 0 (`bind_root_or_panic`) opens the root, requires it to be EMPTY (measured through the handle), requires it to be the direct child
 //!   `<RUNNER_TEMP>/<name>` on the same volume (the same object when opened through the already opened `RUNNER_TEMP` handle), and records the
 //!   identity in a PIN file that lives OUTSIDE the root (create-only). Every later step (`reopen_anchor_or_panic`, `ensure_app_folder`,
@@ -128,7 +130,7 @@ fn env_paths(measure_empty: bool) -> EnvPaths {
     let (ga, re) = (env("GITHUB_ACTIONS"), env("RUNNER_ENVIRONMENT"));
     let root_env = std::env::var_os("ATM_E2E_DISPOSABLE_ROOT").map(PathBuf::from);
     let temp_env = std::env::var_os("RUNNER_TEMP").map(PathBuf::from);
-    let pin = std::env::var_os("ATM_E2E_ROOT_PIN").map(PathBuf::from).unwrap_or_default();
+    let pin = std::env::var_os("ATM_E2E_ROOT_PIN").map(PathBuf::from).unwrap_or_else(|| panic!("E2E_GUARD_NO_PIN_ENV"));
     let native = crate::evidence_location::per_user_local_base();
     let opened = root_env.as_deref().and_then(|r| Dir::open_anchor(r).ok());
     let empty = !measure_empty || opened.as_ref().and_then(|d| d.list().ok()).is_some_and(|l| l.is_empty());

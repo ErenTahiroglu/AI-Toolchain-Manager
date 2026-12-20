@@ -67,8 +67,8 @@ def exact(package, expected):
 def classify(request):
     """request: {expected, preExisting: [pkg], attempted: bool, installSucceeded: bool, installed: [pkg]} -> {verdict, remove, reason}"""
     expected = request["expected"]
-    pre = list(request.get("preExisting") or [])
-    installed = list(request.get("installed") or [])
+    pre = [p for p in (request.get("preExisting") or []) if p]  # PowerShell sends [null] for an empty result
+    installed = [p for p in (request.get("installed") or []) if p]
     if pre:
         return {"verdict": "REFUSE_PRE_EXISTING", "remove": None, "reason": "a package of this name existed before the install; it is not ours"}
     if not request.get("attempted"):

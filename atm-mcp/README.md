@@ -151,8 +151,8 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
   - **Notifications and cancellation.** `notifications/initialized` is forwarded once. `notifications/cancelled` is honored by the guard
     (MCP 2025-06-18, 2025-11-25 and 2026-07-28: a receiver SHOULD NOT answer a cancelled request and MAY ignore a cancel for an unknown,
     finished or non-cancellable request): a request that still waits for a slot is removed silently, and an admitted request has its answer
-    withdrawn without a wire response. There is one decision point: the writer thread, when it takes the answer, retires the id and learns in
-    the same step whether the id was cancelled. A cancel that arrives while the answer waits in the writer queue therefore still withdraws it.
+    withdrawn without a wire response. There is one decision point: the writer thread, when it takes the answer, learns whether the id was cancelled (the
+    answer is then withdrawn and the id retired); otherwise the id stays reserved until the complete write is over. A cancel that arrives while the answer waits in the writer queue therefore still withdraws it.
     A cancel that arrives after the writer took the answer is ignored (that write has started). The admission slot is charged until the SDK
     answer reaches that point, and a native worker keeps its permit until its read really returns (a native read cannot be interrupted), so
     accounting is never released early. A guard rejection is never sent for an id that is admitted, parked, or cancelled and unanswered (S1). A new malformed frame that reuses an already ANSWERED id is rejected once, as the answer of that frame. A cancel for an unknown or finished id is ignored and never sticks to
@@ -182,8 +182,8 @@ Additional (P3 output schemas; run in CI since S2): `output_schema_accepts_every
     and after 20 s the watchdog ends the process with exit code 3. That is deliberate: there is no silent slot release.
   - **Accepted limit.** While all 8 slots are open the guard does not read stdin, so it also does not notice EOF; the 8 s shutdown clock
     starts when EOF is read, and the 20 s admission bound covers the time before that. Time that an answer waits in the writer queue counts
-    against its admission bound (the id is retired when the writer takes the line), while the 5 s write bound counts only from the start of
-    one write. The watchdog is started before the first request is read. If its thread cannot start, the process prints one fixed line
+    against its admission bound, and so does the write itself (the id stays admitted until the complete write is over and is retired then),
+    while the 5 s write bound counts only from the start of one write. The watchdog is started before the first request is read. If its thread cannot start, the process prints one fixed line
     (`atm-mcp: watchdog start failed`), exits with code 1 and serves nothing.
   - **Exit codes.** 0 clean end, 1 error or a failed write, 2 invalid embedded catalog, 3 watchdog.
   - **Tests.** Unit: `src/guard.rs`, `src/writer.rs`, `src/supervisor.rs`. Process (real child, real pipes, independent supervisor in

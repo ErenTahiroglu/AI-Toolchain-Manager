@@ -208,9 +208,9 @@ mod tests {
     }
 
     /// CONTRACT (R31-02): `on_done` runs on the writer thread AFTER the write and the flush (and so after the dequeue hook), before the ack, for a
-    /// written line, for a failed write and for a withdrawn line.
+    /// written line and for a withdrawn line (a failed write is covered in `guard.rs`).
     #[test]
-    fn on_done_runs_after_the_write_for_written_failed_and_withdrawn_lines() {
+    fn on_done_runs_after_the_write_for_written_and_withdrawn_lines() {
         let (out, log, _bytes) = recording();
         let w = Writer::spawn(out, 1024).unwrap();
         let (l1, l2) = (log.clone(), log.clone());

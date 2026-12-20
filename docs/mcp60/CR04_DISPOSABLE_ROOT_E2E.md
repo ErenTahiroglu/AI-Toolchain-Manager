@@ -9,12 +9,12 @@ This note SUPERSEDES the real-profile description in `C1B_C2_STORAGE_AND_TRUST_C
 
 - The chain (export, MCP read, proposal, desktop confirmation, status read) writes ONLY inside a root that the shared stage
   `tools/ci_verify.sh e2e` creates fresh: `$RUNNER_TEMP/atm-e2e-<run id>`. The stage passes it as `ATM_E2E_DISPOSABLE_ROOT`.
-  The account's real application folder is never read or written. The root is removed at the end and the stage fails if it remains.
+  The account's real application folder is never read or written. (R3.2: the root is NOT removed by the stage; the hosted runner disposes of it. See the Round 3.2 section.)
 - `src-tauri/src/e2e_disposable.rs` (standard library only) decides: GitHub Actions and hosted facts (an accidental-execution check, NOT the
   boundary), absolute root with no `.` or `..`, strictly below `RUNNER_TEMP` (component test, so `<temp>-evil` fails), name prefix
   `atm-e2e-`, no overlap with the real per-user folder in either direction, a plain directory (no symlink, no Windows reparse point),
   and empty at the start. Seven unit tests; one mutation check was run (see ledger).
-- `ensure_app_folder` creates the application folder only inside that checked root, after it re-checks the parent as a plain directory.
+- `ensure_app_folder` creates the application folder only inside that checked root, after it compares the root's native identity with the pin recorded at step 0 (R3.2).
   The earlier absolute `create_dir` on the real path is gone.
 - The MCP read steps run IN PROCESS through the shared native reader core (`read_under`, `read_file_under`) and the tool functions with an
   injected reader. The built binary does not read the disposable root, because the shipped reader has no location override by design.
@@ -41,18 +41,14 @@ A source pin (`source_scan::cr04_...`) keeps `debug_assertions` out of the build
   redirection in ANY ancestor) and creates `com.erentahiroglu.aitoolchainmanager` RELATIVE TO THAT OPEN HANDLE with
   `create_owner_only_child` (create-only, owner-only, read back). The CREATION itself uses no path text. R3.1 (N6): the path text of the
   root is nevertheless resolved TWICE overall (the pure `disposable_root` decision is lexical, and its `root_is_plain_dir` and
-  `root_is_empty` facts are passed as `true` by `disposable_anchor_or_panic`, not measured; then `open_anchor` walks the text again). A
+  `root_is_empty` facts are passed as `true` by the R3.1 guard, not measured; then `open_anchor` walks the text again). A
   plain directory swapped in at that path between the two steps is not detected, a link is. Earlier text that said "no second lookup" was
   too strong and is withdrawn. A folder that already exists (an earlier step of the same chain) is
   accepted only if it opens without following a link and is owner-only for this user. It is never replaced or deleted.
-- Tests (desktop crate, hosted CI): `r2_04_the_app_folder_is_created_owner_only_and_a_second_call_accepts_it`,
-  `r2_04_a_link_at_the_app_folder_name_is_refused_and_its_target_is_untouched`,
-  `r2_04_a_redirected_root_is_refused_and_its_target_is_untouched`, `r2_04_an_existing_folder_that_is_not_owner_only_is_refused` (unix),
+- Tests (desktop crate, hosted CI; the R3 names for the happy path and the redirected root were replaced by `r3_2_*` tests below):
+  `r2_04_a_link_at_the_app_folder_name_is_refused_and_its_target_is_untouched`, `r2_04_an_existing_folder_that_is_not_owner_only_is_refused` (unix),
   `r2_04_the_creation_is_bound_to_the_root_handle` (source check). The link tests print `NOT_RUN` where an account cannot create links.
-- Cleanup. `tools/ci_verify.sh` `stage_e2e` records the identity (inode or file index) of the root it created, and removes the root only if
-  the name still designates a plain directory with that identity. A different object is PRESERVED, `E2E_ROOT_PRESERVED` is printed, and the
-  stage fails. Limit: the removal itself is `rm -rf` by name after that check, so the window between check and removal is not closed. The
-  runner is an ephemeral hosted machine, and this is stated, not hidden.
+- Cleanup (WITHDRAWN in Round 3.2): the R3 identity-bound `rm -rf` and `E2E_ROOT_PRESERVED` no longer exist. See the Round 3.2 section.
 - What stays as before: lexical comparison of the root against the runner temp folder and the account's native base is a pre-check, not
   filesystem identity; the hosted-runner facts (`GITHUB_ACTIONS`, `RUNNER_ENVIRONMENT`) are an accidental-execution guard and NOT native
   host attestation; the workflow condition (GitHub-hosted runner only) is an additional boundary. A caller-selected root override stays

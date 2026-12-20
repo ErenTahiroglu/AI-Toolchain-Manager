@@ -593,7 +593,11 @@ fn roll_back(folder: &Dir, stage_name: &str, staged: Identity, name: &str, previ
     if folder.move_file_tracked(name, folder, stage_name, Some(staged)).is_err() {
         // The new file could not be taken out of the name. Read what is at the name now.
         return match folder.stat(name) {
-            Ok(Some(s)) if s.identity == staged => Undo { publication: Publication::Published, displaced_kept: kept },
+            Ok(Some(s)) if s.identity == staged => Undo {
+                publication: Publication::Published,
+                // R3.2: "kept" only when the aside name was read again and holds exactly the previous record
+                displaced_kept: previous.is_some_and(|(aside, old)| holds(folder, aside, old) == Held::Old),
+            },
             // R3.2: "kept aside" only when the aside name was read again and holds exactly the previous record
             Ok(_) if kept => match previous {
                 Some((aside, old)) if holds(folder, aside, old) == Held::Old => {

@@ -37,7 +37,7 @@ REQUIRED_EVERY=(
   a_cancel_during_an_active_write_changes_nothing
   a_complete_write_retires_the_admission_and_a_failed_write_ends_the_session
   the_id_stays_reserved_while_the_line_is_written_and_is_freed_after_the_complete_write
-  on_done_runs_after_the_write_for_written_failed_and_withdrawn_lines
+  on_done_runs_after_the_write_for_written_and_withdrawn_lines
   a_watchdog_that_cannot_start_is_reported
   status_v2_states_the_one_file_read_and_nothing_else
   a_malformed_frame_with_a_cancelled_and_retired_id_gets_no_reply_and_ends_the_session
@@ -289,7 +289,7 @@ stage_e2e() {
   [ ! -e "$pin" ] || fail "the root pin already exists"
   # R3.2 (R31-01), step 0: the NATIVE identity of the runner-created root is captured by the test binary from the folder it actually opened
   # (handle walk, empty root, direct child of RUNNER_TEMP, same volume) and written to a pin OUTSIDE the root. Every later step compares
-  # with it before it writes. A shell `stat` inode is NOT used: it is not a native object identity.
+  # with it before it writes (the production status write of chain step 2 is checked right before and right after it). A shell `stat` inode is NOT used: it is not a native object identity.
   (cd "$ROOT/src-tauri" && cargo test --locked --target "$TARGET" --lib e2e_bind_disposable_root -- --ignored --show-output) 2>&1 | tee "$out/bind.log"
   [ "${PIPESTATUS[0]}" -eq 0 ] || fail "the disposable root could not be bound"
   strip_cr < "$out/bind.log" | grep -E '^E2E_ROOT_BOUND created_by=runner identity=native identity_captured=true writes_into_root=none$' || fail "no root-bound marker"

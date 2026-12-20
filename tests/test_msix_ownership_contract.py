@@ -64,6 +64,13 @@ class Ownership(unittest.TestCase):
     def test_a_succeeded_install_that_shows_no_package_is_ambiguous(self):
         self.assertEqual(decide(installed=[])["verdict"], "AMBIGUOUS")
 
+    def test_the_json_shapes_that_powershell_emits_are_handled(self):
+        """EGM finding: PowerShell unrolls an empty result to $null, so `@($null)` is sent as `[null]`; one object may arrive without an array."""
+        self.assertEqual(decide(pre=[None], attempted=False, ok=False, installed=[])["verdict"], "NONE", "[null] is no pre-existing package")
+        self.assertEqual(decide(pre=[None], installed=[pkg()])["verdict"], "OURS")
+        self.assertEqual(decide(installed=[None])["verdict"], "AMBIGUOUS", "an install that shows no package")
+        self.assertEqual(own.classify({"expected": EXPECTED, "preExisting": None, "attempted": True, "installSucceeded": True, "installed": [pkg()]})["verdict"], "OURS")
+
     def test_the_expected_identity_is_read_from_the_generated_package(self):
         manifest = (ROOT / ".github" / "msix-prototype" / "AppxManifest.xml").read_text(encoding="utf-8")
         buf = io.BytesIO()

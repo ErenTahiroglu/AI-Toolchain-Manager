@@ -162,7 +162,7 @@ jobs:
           function Get-PackageFacts { param([string]$Name) @(Get-AppxPackage -Name $Name | ForEach-Object { [ordered]@{ Name = $_.Name; Publisher = $_.Publisher; Version = [string]$_.Version; Architecture = [string]$_.Architecture; ResourceId = [string]$_.ResourceId; PackageFullName = $_.PackageFullName } }) }
           function Get-OwnershipVerdict {
             param($Expected, $Pre, [bool]$Attempted, [bool]$InstallOk, $Installed)
-            $req = [ordered]@{ expected = $Expected; preExisting = @($Pre); attempted = $Attempted; installSucceeded = $InstallOk; installed = @($Installed) } | ConvertTo-Json -Depth 6 -Compress
+            $req = [ordered]@{ expected = $Expected; preExisting = @($Pre | Where-Object { $_ }); attempted = $Attempted; installSucceeded = $InstallOk; installed = @($Installed | Where-Object { $_ }) } | ConvertTo-Json -Depth 6 -Compress
             $out = $req | python -I .github/msix-prototype/ownership.py classify
             if ($LASTEXITCODE -ne 0) { throw 'the package ownership decision failed' }
             return ($out | ConvertFrom-Json)
@@ -234,7 +234,7 @@ jobs:
             $installOk = $true
             $installed = Get-PackageFacts $expected.Name
             $verdict = Get-OwnershipVerdict $expectedHash $pre $true $true $installed
-            Write-Output "MSIX_PROTOTYPE installed_count=$($installed.Count) ownership=$($verdict.verdict)"
+            Write-Output "MSIX_PROTOTYPE installed_count=$(@($installed).Count) ownership=$($verdict.verdict)"
             # only an exact identity match is recorded. The cleanup removes THAT full name and nothing else.
             if ($verdict.verdict -ne 'OURS') { throw "the installed package is not provably the one this step installed: $($verdict.reason)" }
             $fullName = $verdict.remove
@@ -266,7 +266,7 @@ jobs:
             }
             try { if ($workCreated) { if (Test-Path $work) { Remove-Item -Recurse -Force -ErrorAction Stop $work } } } catch { $problems.Add('work_folder_remove') }
             # verify, do not assume
-            if ($fullName -and (Get-AppxPackage -PackageTypeFilter Main | Where-Object { $_.PackageFullName -eq $fullName })) { $problems.Add('package_present_by_full_name') }
+            try { if ($fullName -and (Get-AppxPackage -PackageTypeFilter Main | Where-Object { $_.PackageFullName -eq $fullName })) { $problems.Add('package_present_by_full_name') } } catch { $problems.Add('package_verify_failed') }
             if ($preExisting) { $problems.Add('pre_existing_package_left_untouched') }
             if ($cert -and (Test-Path "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)")) { $problems.Add('trusted_people_present') }
             if ($cert -and (Test-Path "Cert:\CurrentUser\My\$($cert.Thumbprint)")) { $problems.Add('my_store_present') }

@@ -411,7 +411,8 @@ where
                 let wrote = Arc::clone(&wrote);
                 Box::new(move || {
                     let write = s.begin_write(&id);
-                    wrote.store(write, Ordering::SeqCst);
+                    // only a line that really started a write (the id was admitted and is now marked) may retire the id later
+                    wrote.store(write && s.sup.is_writing(&id), Ordering::SeqCst);
                     write
                 }) as Box<dyn FnOnce() -> bool + Send>
             });
@@ -580,7 +581,19 @@ where
                 }
                 continue;
             }
-            match self.read_frame().await {
+            // R31-02 (EGM): a parked request may wait for a write or a free slot. Then the wait must also end when a slot is freed, not only
+            // when stdin has a new line, or the parked request would stay unanswered. `read_frame` is cancel-safe (see its text); the permit
+            // that `notify_one` stores covers a free that lands between the check above and this wait.
+            let read = if self.parked.is_empty() {
+                self.read_frame().await
+            } else {
+                let session = Arc::clone(&self.session);
+                tokio::select! {
+                    _ = session.freed.notified() => continue,
+                    r = self.read_frame() => r,
+                }
+            };
+            match read {
                 Err(_) | Ok(Some(false)) => {
                     self.session.sup.mark_ended(Instant::now());
                     return None;
@@ -1463,13 +1476,15 @@ mod tests {
         peer.write_all(&ping(1)).await.unwrap();
         nothing_arrives(&mut t).await;
         assert!(bytes.lock().unwrap().is_empty(), "the write is still blocked");
-        go.send(true).unwrap();
-        send.await.unwrap().unwrap();
-        assert_eq!(
-            request_id(tokio::time::timeout(Duration::from_secs(2), t.receive()).await.unwrap().unwrap()),
-            RequestId::Number(1),
-            "served after completion"
-        );
+        // `receive` is ALREADY waiting when the write ends: the parked request must be admitted without any new stdin line (EGM: no missed wakeup)
+        let recv = tokio::time::timeout(Duration::from_secs(2), t.receive());
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            go.send(true).unwrap();
+            send.await.unwrap().unwrap();
+        };
+        let (got, ()) = tokio::join!(recv, release);
+        assert_eq!(request_id(got.expect("admitted without a new stdin line").unwrap()), RequestId::Number(1), "served after completion");
         let lines = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
         assert_eq!(lines.lines().count(), 1, "one complete answer so far");
         assert!(!sup.id_violation());
@@ -1686,7 +1701,7 @@ mod tests {
     }
 
     /// CONTRACT (R2-01): a cancellation that arrives AFTER the answer was queued, but BEFORE the writer starts it, suppresses the answer.
-    /// The id is retired when the writer takes the line. Staged with a blocked writer: id 1 is mid-write, id 2 waits in the queue.
+    /// The withdrawn answer retires its id at that point. Staged with a blocked writer: id 1 is mid-write, id 2 waits in the queue.
     #[tokio::test]
     async fn cancel_while_the_answer_waits_in_the_writer_queue_suppresses_it() {
         let open = Arc::new(AtomicBool::new(false));
@@ -1700,7 +1715,7 @@ mod tests {
         assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(2));
         let first = tokio::spawn(t.send(answer(1)));
         let start = Instant::now();
-        while sup.is_active(&RequestId::Number(1)) && start.elapsed() < Duration::from_secs(2) {
+        while !sup.is_writing(&RequestId::Number(1)) && start.elapsed() < Duration::from_secs(2) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let second = tokio::spawn(t.send(answer(2))); // queued behind the blocked write of id 1
@@ -1727,10 +1742,10 @@ mod tests {
         assert_eq!(request_id(t.receive().await.unwrap()), RequestId::Number(1));
         let send = tokio::spawn(t.send(answer(1)));
         let start = Instant::now();
-        while sup.is_active(&RequestId::Number(1)) && start.elapsed() < Duration::from_secs(2) {
+        while !sup.is_writing(&RequestId::Number(1)) && start.elapsed() < Duration::from_secs(2) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        peer.write_all(&cancel(1)).await.unwrap(); // late: the id is already retired
+        peer.write_all(&cancel(1)).await.unwrap(); // mid-write: R31-02 ignores it (the id stays reserved until the write is complete)
         nothing_arrives(&mut t).await;
         open.store(true, Ordering::SeqCst);
         send.await.unwrap().unwrap();
