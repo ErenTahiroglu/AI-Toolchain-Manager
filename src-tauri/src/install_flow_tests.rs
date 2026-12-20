@@ -1488,7 +1488,7 @@ fn rt09_a_normal_install_and_removal_leave_no_approval_without_outcome() {
 fn status_target(l: &mut Lab, slot: crate::mcp_snapshot::Slot) -> PathBuf {
     let anchor = l.base.join("status-anchor");
     fs::create_dir(&anchor).unwrap();
-    l.svc.mcp_status_target = Some(crate::mcp_status::Target { anchor: anchor.clone(), slot });
+    l.svc.mcp_status_target = Some(crate::mcp_status::Target::bound(crate::managed_fs::Dir::open_anchor(&anchor).unwrap(), slot));
     anchor.join("mcp-evidence").join(crate::mcp_snapshot::STATUS_FILE)
 }
 
@@ -1593,25 +1593,34 @@ fn rt07_a_failed_record_write_never_changes_the_answer() {
 #[test]
 #[ignore = "CI end-to-end step only: disposable root on a GitHub-hosted runner, see e2e_guard"]
 fn rt07_e2e_chain_2_desktop() {
-    // R3.2 (R31-01): the root must still be the one that step 0 bound (native identity); nothing is created before that check passes.
-    let anchor = crate::e2e_guard::reopen_anchor_or_panic();
+    // R3.3 (R31-01): the VERIFIED application-folder handle: the root and the application folder are the objects that step 0 created and
+    // recorded (native identities compared BEFORE anything is written). The status record is published THROUGH that handle (`Target::bound`):
+    // the production publication core opens no path, so a folder substituted at the old name cannot receive it.
     let selector = std::env::var("ATM_E2E_SELECTOR").unwrap_or_default();
     assert!(crate::mcp_proposal::is_digest(&selector), "E2E_CHAIN_NO_SELECTOR");
-    let _app = crate::e2e_guard::ensure_app_folder(&anchor);
-    let file = anchor.join(crate::mcp_snapshot::SNAPSHOT_DIR).join(crate::mcp_snapshot::STATUS_FILE);
-    assert!(!file.exists(), "E2E_GUARD_STATUS_ALREADY_PRESENT");
+    let app = crate::e2e_guard::bound_app_or_panic();
+    // no status record yet (read through the handle, not through a path)
+    if let Ok(evidence) = app.child(crate::mcp_snapshot::SNAPSHOT_DIR) {
+        assert!(evidence.stat(crate::mcp_snapshot::STATUS_FILE).unwrap().is_none(), "E2E_GUARD_STATUS_ALREADY_PRESENT");
+    }
     let mut l = lab();
     // the record time must be real: the MCP server refuses a record from the future (the lab's fixed clock is in 2027)
     *l.clock.lock().unwrap() = Utc::now();
-    l.svc.mcp_status_target = Some(crate::mcp_status::Target { anchor, slot: crate::mcp_snapshot::Slot::CreateOnly });
+    l.svc.mcp_status_target = Some(crate::mcp_status::Target::bound(app, crate::mcp_snapshot::Slot::CreateOnly));
     let p = l.try_mcp_preview(HELLO, Action::Install, &selector).expect("the desktop accepts the selector of the real MCP binary");
     let r = l.confirm(&p);
-    // the production writer opens the application folder again by its path text; the root is judged again right after that write
-    crate::e2e_guard::assert_root_still_bound();
+    // the status record was written through the verified handle; the root and the application folder are judged again right after that write
+    crate::e2e_guard::assert_fixture_still_bound();
     assert_eq!((r.outcome.as_str(), r.audit_recorded), ("completed", true), "{r:?}");
     let s = r.mcp_status.clone().expect("an MCP-bound confirmation");
     assert_eq!(s.write, crate::mcp_status::StatusWrite::Written, "the record was created");
-    let v = status_record(&file);
+    // read back through the verified handle of the bound folder (not through a path)
+    let app = crate::e2e_guard::bound_app_or_panic();
+    let bytes = app
+        .child(crate::mcp_snapshot::SNAPSHOT_DIR)
+        .and_then(|d| d.read_file(crate::mcp_snapshot::STATUS_FILE, 8192))
+        .expect("the status record is in the bound application folder");
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["plan"]["planReference"], p.preview_digest.as_str());
     println!(
         "E2E_CHAIN_DESKTOP write=WRITTEN outcome=COMPLETED planReference={} operationId={} receiptDigest={}",

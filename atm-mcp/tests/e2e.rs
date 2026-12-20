@@ -8,13 +8,23 @@
 use atm_mcp::{snapshot_reader, tools};
 use serde_json::json;
 
+#[path = "common/fixture_pin.rs"]
+mod fixture_pin;
+
 #[test]
 #[ignore = "CI end-to-end step only: runs after the desktop export step"]
 fn e2e_v2_reports_the_desktop_export() {
-    let base = std::path::PathBuf::from(std::env::var_os("ATM_E2E_DISPOSABLE_ROOT").expect("ATM_E2E_DISPOSABLE_ROOT"));
+    // R3.3 (R31-01): the read is BOUND to the native identities that the desktop setup recorded in the pin (outside the root). The reader
+    // compares them with the folders it ACTUALLY opened and goes on from those handles; there is no second open by path.
+    let base = fixture_pin::root_from_env();
+    let bound = fixture_pin::load_from_env().expect("the fixture pin");
     let args = json!({"commitSha": "dd37b04f730569c3a8ad1b929ee6b80052ef22e2", "runId": 41_217_731_446u64, "runAttempt": 1});
-    let v = tools::checkpoint_v2(args.as_object().unwrap(), || snapshot_reader::read_under(&base), snapshot_reader::now_unix())
-        .expect("the tool answers");
+    let v = tools::checkpoint_v2(
+        args.as_object().unwrap(),
+        || snapshot_reader::read_file_under_bound(&base, snapshot_reader::EvidenceFile::CheckpointSnapshot, &bound, &mut |_| {}),
+        snapshot_reader::now_unix(),
+    )
+    .expect("the tool answers");
     println!(
         "E2E_MCP snapshotStatus={} reason={} ageSeconds={} machineCiSummary={} outcome={}",
         v["snapshotStatus"].as_str().unwrap_or("?"),

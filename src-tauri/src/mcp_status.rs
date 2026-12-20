@@ -25,7 +25,7 @@ use crate::{
     mcp_snapshot::{self, EvidenceFile, Publication, Slot, MAX_RECORDED_AT_UNIX, MAX_SNAPSHOT_BYTES, MIN_RECORDED_AT_UNIX},
 };
 use serde::Serialize;
-use std::{path::PathBuf, sync::Mutex};
+use std::sync::Mutex;
 
 pub const STATUS_SCHEMA: &str = "atm.mcp.proposal-status.v1";
 pub const SOURCE_LABEL: &str = "DESKTOP_REPORTED_UNATTESTED";
@@ -290,12 +290,29 @@ pub fn input_for(b: &Binding, r: &InstallResult, operation_id: &str) -> Option<S
 }
 
 /// Where a test lets the record be written. Production code cannot build one (see the module text), hence the allowance.
+///
+/// R3.3 (R31-01): the application folder is an OPEN, already verified [`Dir`] handle, never a path. [`publish`] writes through that handle
+/// (`mcp_snapshot::write_file` opens `mcp-evidence` relative to it), so a folder that is renamed, replaced or restored at the same name after
+/// the caller verified it cannot receive the record. The handle sits behind a mutex only so that the target stays `Sync`.
 #[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone)]
 pub struct Target {
-    /// The application folder (the anchor below which `mcp-evidence` lives).
-    pub anchor: PathBuf,
+    /// The application folder (the anchor below which `mcp-evidence` lives), open.
+    pub anchor: Mutex<Dir>,
     pub slot: Slot,
+}
+
+impl Target {
+    /// The only constructor: takes the verified handle itself.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn bound(anchor: Dir, slot: Slot) -> Target {
+        Target { anchor: Mutex::new(anchor), slot }
+    }
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target").field("slot", &self.slot).finish_non_exhaustive()
+    }
 }
 
 /// What the person is told about the record (review M4: the C1a publication states, never folded into "written").
@@ -328,7 +345,7 @@ static WRITE_LOCK: Mutex<()> = Mutex::new(());
 pub fn publish(target: Option<&Target>, bytes: &[u8]) -> StatusWrite {
     let Some(target) = target else { return StatusWrite::NotWrittenInThisBuild };
     let _one = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Ok(anchor) = Dir::open_anchor(&target.anchor) else { return StatusWrite::NotWritten };
+    let anchor = target.anchor.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     match mcp_snapshot::write_file(&anchor, EvidenceFile::ProposalStatus, target.slot, bytes) {
         Ok(_) => StatusWrite::Written,
         Err(f) => match f.publication {

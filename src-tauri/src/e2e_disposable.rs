@@ -42,8 +42,10 @@ fn is_below(child: &[String], parent: &[String]) -> bool {
     child.len() > parent.len() && child[..parent.len()] == parent[..]
 }
 
-/// Returns the checked disposable root, or a fixed reason (no path in the text).
-pub fn disposable_root(f: &Facts) -> Result<PathBuf, &'static str> {
+/// R3.3 (R31-01): the checks of [`disposable_root`] that need no existing folder: hosted-runner facts, absolute plain path, below the runner's
+/// temporary folder, name, no overlap with the native folder. The CREATION step uses this alone (the root does not exist yet); every later
+/// step proves the folder itself with handles (`e2e_guard::check_fixture`), so the facts `root_is_plain_dir` and `root_is_empty` are ignored.
+pub fn disposable_root_path(f: &Facts) -> Result<PathBuf, &'static str> {
     if f.github_actions != Some("true") {
         return Err("E2E_GUARD_NOT_GITHUB_ACTIONS");
     }
@@ -72,13 +74,19 @@ pub fn disposable_root(f: &Facts) -> Result<PathBuf, &'static str> {
             return Err("E2E_GUARD_ROOT_OVERLAPS_THE_NATIVE_FOLDER");
         }
     }
+    Ok(root.to_path_buf())
+}
+
+/// Returns the checked disposable root, or a fixed reason (no path in the text).
+pub fn disposable_root(f: &Facts) -> Result<PathBuf, &'static str> {
+    let root = disposable_root_path(f)?;
     if !f.root_is_plain_dir {
         return Err("E2E_GUARD_ROOT_NOT_A_PLAIN_DIRECTORY");
     }
     if !f.root_is_empty {
         return Err("E2E_GUARD_ROOT_NOT_EMPTY");
     }
-    Ok(root.to_path_buf())
+    Ok(root)
 }
 
 #[cfg(test)]

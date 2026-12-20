@@ -52,6 +52,16 @@ REQUIRED_EVERY=(
   a_late_cancel_of_an_answered_request_is_ignored_in_its_own_step
   a_cancel_that_arrives_before_its_request_is_ignored_and_does_not_stick
   a_writer_thread_that_cannot_start_is_an_error
+  r33_the_genuine_bound_fixture_is_read_after_both_identities_are_verified
+  r33_a_replaced_application_folder_with_a_valid_looking_file_is_refused
+  r33_a_replaced_root_is_refused_before_anything_below_it_is_opened
+  r33_a_pin_with_other_identities_is_refused
+  r33_the_pin_text_is_strict
+  r33_a_redirected_root_is_refused
+  r33_a_swap_after_the_identity_check_cannot_redirect_the_read
+  r33_unrelated_descendants_are_preserved
+  r33_a_valid_checkpoint_in_a_replacement_fixture_cannot_satisfy_the_positive_assertion
+  r33_both_positive_e2e_readers_use_the_bound_entry_point
 )
 REQUIRED_WINDOWS=(
   r2_08_a_final_file_with_another_dacl_is_refused
@@ -64,6 +74,8 @@ REQUIRED_SYNTH=(
   rt07_status_on_the_built_process_gives_a_closed_answer_and_leaks_no_path
   rt07_the_status_record_contract_matches_the_desktop_writer
   rt07_the_feature_changes_only_the_proposal_of_one_synthetic_id
+  r33_the_status_reader_is_bound_the_same_way
+  r33_a_valid_status_record_in_a_replacement_fixture_cannot_satisfy_the_positive_assertion
 )
 REQUIRED_SUP=(
   a_watchdog_that_cannot_start_ends_the_process_without_serving
@@ -104,17 +116,22 @@ REQUIRED_FULL=(
 DESK_REQUIRED_ALL=(
   cr04_this_host_refuses_without_a_disposable_root
   a_fresh_root_below_the_runner_temp_passes
-  r3_2_the_happy_path_binds_checks_and_creates_through_the_verified_handle
-  r3_2_a_replaced_root_is_refused_before_any_write
-  r3_2_an_identity_mismatch_before_the_desktop_write_creates_nothing
-  r3_2_a_mismatch_between_stages_is_refused_and_earlier_files_are_preserved
-  r3_2_a_redirected_ancestor_is_refused
-  r3_2_a_root_that_is_not_the_direct_child_of_the_runner_temp_is_refused
-  r3_2_bind_refuses_a_used_root_an_existing_pin_and_a_pin_inside_the_root
-  r3_2_unrelated_descendants_are_preserved
-  r3_2_there_is_no_application_directed_removal
+  r3_3_the_happy_path_creates_binds_and_returns_the_verified_handles
+  r3_3_an_existing_root_is_refused_without_adoption
+  r3_3_a_replaced_root_is_refused_before_any_write
+  r3_3_a_replaced_application_folder_is_refused_while_the_root_still_matches
+  r3_3_substitution_and_restoration_are_distinguished_by_identity
+  r3_3_missing_malformed_and_mismatched_pins_are_refused
+  r3_3_creation_refuses_a_used_pin_and_a_pin_inside_the_root
+  r3_3_a_redirected_ancestor_is_refused
+  r3_3_a_root_that_is_not_the_direct_child_of_the_runner_temp_is_refused
+  r3_3_unrelated_descendants_are_preserved
+  r3_3_there_is_no_application_directed_removal
+  r3_3_the_creation_is_native_and_the_shell_creates_nothing
+  r3_3_the_chain_consumes_verified_handles_and_no_path_bridge_remains
+  r3_3_the_status_record_goes_through_the_open_handle_and_never_through_the_name
+  r3_3_the_publication_core_opens_no_path
   r2_04_a_link_at_the_app_folder_name_is_refused_and_its_target_is_untouched
-  r2_04_the_creation_is_bound_to_the_root_handle
   r2_03_at_the_retained_limit_a_new_export_is_refused_and_nothing_is_deleted
   r2_03_below_the_retained_limit_an_export_works
   cr03_the_state_after_an_interrupted_move_aside_is_recoverable_and_deletes_nothing
@@ -135,6 +152,7 @@ DESK_REQUIRED_NOT_WINDOWS=(
   r2_03_a_replacement_keeps_the_displaced_record_and_deletes_nothing
 )
 DESK_REQUIRED_MACOS=(
+  r2_04_an_application_folder_that_is_not_owner_only_is_refused
   r2_03_a_second_change_before_the_rollback_of_a_create_is_uncertain_and_moves_nothing
   cr03_a_second_substitution_before_the_rollback_is_uncertain_and_deletes_nothing
 )
@@ -277,7 +295,8 @@ stage_e2e() {
   local root="$RUNNER_TEMP/atm-e2e-$GITHUB_RUN_ID"
   case "$root" in "$RUNNER_TEMP"/atm-e2e-[0-9]*) ;; *) fail "unexpected disposable root name" ;; esac
   [ ! -e "$root" ] || fail "the disposable root already exists"
-  mkdir "$root"   # the RUNNER creates the root (this script runs on the runner); the application only binds to it and never removes it
+  # R3.3 (R31-01): the shell does NOT create the root. The first test below creates it through the native handle API (create-only, below
+  # the opened RUNNER_TEMP handle) and records the identities of the root and the application folder it created. The runner disposes of it.
   local out="$LOG/e2e"; mkdir -p "$out"
   local pin="$out/root.pin"
   if command -v cygpath >/dev/null 2>&1; then
@@ -287,26 +306,27 @@ stage_e2e() {
   fi
   export ATM_E2E_DISPOSABLE_ROOT ATM_E2E_ROOT_PIN
   [ ! -e "$pin" ] || fail "the root pin already exists"
-  # R3.2 (R31-01), step 0: the NATIVE identity of the runner-created root is captured by the test binary from the folder it actually opened
-  # (handle walk, empty root, direct child of RUNNER_TEMP, same volume) and written to a pin OUTSIDE the root. Every later step compares
-  # with it before it writes (the production status write of chain step 2 is checked right before and right after it). A shell `stat` inode is NOT used: it is not a native object identity.
+  # R3.3 (R31-01), step 0: the test setup CREATES the root and the application folder through native handles (an existing root is refused, never
+  # adopted) and writes the NATIVE identities of both objects to a pin OUTSIDE the root. Every later operation consumes a handle that was compared
+  # with that pin: the export and status writers write through the verified application-folder handle, and both positive MCP readers compare
+  # the identities of the folders THEIR handle walk opened with the pin (`read_file_under_bound`). A shell `stat` inode is NOT used.
   (cd "$ROOT/src-tauri" && cargo test --locked --target "$TARGET" --lib e2e_bind_disposable_root -- --ignored --show-output) 2>&1 | tee "$out/bind.log"
-  [ "${PIPESTATUS[0]}" -eq 0 ] || fail "the disposable root could not be bound"
-  strip_cr < "$out/bind.log" | grep -E '^E2E_ROOT_BOUND created_by=runner identity=native identity_captured=true writes_into_root=none$' || fail "no root-bound marker"
-  [ -s "$pin" ] || fail "the root identity was not recorded"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || fail "the disposable fixture could not be created and bound"
+  strip_cr < "$out/bind.log" | grep -E '^E2E_FIXTURE_CREATED created_by=native_test_setup create_only=true root_identity_captured=true app_identity_captured=true identity=native$' || fail "no fixture-created marker"
+  [ -s "$pin" ] || fail "the fixture identities were not recorded"
   local rc=0
   e2e_chain "$out" || rc=$?
   # The root is judged again after the chain. It is NEVER removed here: the application does no recursive cleanup, the hosted runner disposes of the
   # root. Nothing is reported as removed.
   local rc2=0
   (cd "$ROOT/src-tauri" && cargo test --locked --target "$TARGET" --lib e2e_root_is_still_the_bound_root -- --ignored --show-output) 2>&1 | tee "$out/still-bound.log" || rc2=$?
-  strip_cr < "$out/still-bound.log" | grep -E '^E2E_ROOT_STILL_BOUND identity=unchanged retained_for_runner_disposal=true application_directed_deletion=none$' || rc2=1
+  strip_cr < "$out/still-bound.log" | grep -E '^E2E_FIXTURE_STILL_BOUND root_identity=unchanged app_identity=unchanged retained_for_runner_disposal=true application_directed_deletion=none$' || rc2=1
   if [ "$rc2" -ne 0 ]; then
     echo "E2E_ROOT_NOT_STILL_BOUND root=retained"
     fail "the disposable root is not the object that was bound; nothing was removed"
   fi
   [ "$rc" -eq 0 ] || fail "the end-to-end chain failed (status $rc)"
-  echo "E2E_CHAIN_OK target=$TARGET root=disposable created_by=runner identity_captured=true writes_completed=true retained_for_runner_disposal=true application_directed_recursive_deletion=none"
+  echo "E2E_CHAIN_OK target=$TARGET root=disposable created_by=native_test_setup identity_captured=true app_identity_captured=true bound_handles=true writes_completed=true retained_for_runner_disposal=true application_directed_recursive_deletion=none"
 }
 
 e2e_chain() { # <log dir>; runs in a subshell-free function so that `return 1` reaches the caller, which then fails the stage

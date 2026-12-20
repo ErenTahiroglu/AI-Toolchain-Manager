@@ -12,6 +12,9 @@ use atm_mcp::snapshot_reader::{
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "common/fixture_pin.rs"]
+mod fixture_pin;
+
 static N: AtomicUsize = AtomicUsize::new(0);
 
 /// A unique base folder under the canonical temp folder (no link on the way; `\\?\` removed on Windows).
@@ -531,4 +534,334 @@ fn r2_08_a_final_file_with_the_inherited_owner_only_dacl_is_read() {
     let b = Base::new();
     b.with_file(GOOD);
     assert_eq!(b.read().as_deref(), Ok(GOOD));
+}
+
+// ---- R3.3 (R31-01): the disposable-fixture reads are bound to the native identities in the fixture pin --------------------------------
+//
+// The defect: the positive E2E readers opened the environment-derived PATH and never checked that the folders they opened were the ones the
+// desktop setup created. A different plain folder at the same names, holding a valid-looking file, satisfied them. These tests run the
+// reader entry points themselves (`read_file_under_bound`, the function the two E2E tests call), not a separate model of the check.
+
+mod r33 {
+    use super::*;
+    #[cfg(feature = "synthetic-e2e")]
+    use atm_mcp::snapshot_reader::read_file_under;
+    use atm_mcp::snapshot_reader::{capture_fixture_ids, read_file_under_bound, BoundFixture, EvidenceFile, FolderId};
+
+    const REPLACEMENT: &[u8] = br#"{"replacement":"valid-looking"}"#;
+
+    fn bound(b: &Base) -> BoundFixture {
+        capture_fixture_ids(&b.0).expect("the identities of the genuine fixture")
+    }
+
+    /// Runs the bound read and returns the result and the events (a mismatch event tells it from every other refusal).
+    fn bound_read(b: &Base, pin: &BoundFixture) -> (Result<Vec<u8>, ReadFailure>, Vec<&'static str>) {
+        let mut events = Vec::new();
+        let r = read_file_under_bound(&b.0, EvidenceFile::CheckpointSnapshot, pin, &mut |e| events.push(e));
+        (r, events)
+    }
+
+    fn listing(root: &Path) -> Vec<String> {
+        fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let rel = e.path().strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                out.push(format!("{rel}:{}", e.metadata().unwrap().len()));
+                if e.path().is_dir() {
+                    walk(&e.path(), base, out);
+                }
+            }
+        }
+        let mut v = Vec::new();
+        walk(root, root, &mut v);
+        v.sort();
+        v
+    }
+
+    /// Case 9: the genuine bound fixture. The identities are verified from the open handles, then the file is read.
+    #[test]
+    fn r33_the_genuine_bound_fixture_is_read_after_both_identities_are_verified() {
+        let b = Base::new();
+        b.with_file(GOOD);
+        let pin = bound(&b);
+        assert_ne!(pin.root, pin.app, "two different folders have two different identities");
+        let (r, events) = bound_read(&b, &pin);
+        assert_eq!(r, Ok(GOOD.to_vec()));
+        assert!(events.contains(&"fixture-identity-verified"), "{events:?}");
+        assert!(!events.iter().any(|e| e.ends_with("mismatch")), "{events:?}");
+    }
+
+    /// Cases 3 and 5 (the checkpoint reader): the application folder was REPLACED while the root keeps its identity. The replacement holds a
+    /// valid-looking file. The unbound reader (the old positive path) accepts it; the bound reader refuses it, and the original is still
+    /// distinguishable and readable once it is back.
+    #[test]
+    fn r33_a_replaced_application_folder_with_a_valid_looking_file_is_refused() {
+        let b = Base::new();
+        b.with_file(GOOD);
+        let pin = bound(&b);
+        let moved = b.0.join("moved-original-app");
+        if std::fs::rename(b.app(), &moved).is_err() {
+            println!("NOT_RUN r33_a_replaced_application_folder (the OS refused the rename)");
+            return;
+        }
+        b.with_file(REPLACEMENT); // a different plain folder, owner-only evidence folder, valid-looking file, same names
+        assert_eq!(read_under(&b.0), Ok(REPLACEMENT.to_vec()), "FAILING-BEFORE: the old path-based positive read accepted the replacement");
+        let (r, events) = bound_read(&b, &pin);
+        assert_eq!(r, Err(ReadFailure::PathRefused), "the bound read refuses the replacement");
+        assert!(events.contains(&"fixture-app-mismatch"), "{events:?}");
+        assert!(!events.contains(&"fixture-identity-verified"), "{events:?}");
+        // the original remains distinguishable: put it back and it reads as itself (the replacement moves away)
+        std::fs::rename(b.app(), b.0.join("moved-replacement-app")).expect("replacement away");
+        std::fs::rename(&moved, b.app()).expect("original back");
+        assert_eq!(bound_read(&b, &pin).0, Ok(GOOD.to_vec()), "the originally bound fixture is accepted again");
+    }
+
+    /// Case 2: the ROOT was replaced by a different plain folder at the same name (the application folder inside it is also replaced).
+    #[test]
+    fn r33_a_replaced_root_is_refused_before_anything_below_it_is_opened() {
+        let b = Base::new();
+        b.with_file(GOOD);
+        let pin = bound(&b);
+        let aside = b.0.with_file_name(format!("{}-aside", b.0.file_name().unwrap().to_string_lossy()));
+        if std::fs::rename(&b.0, &aside).is_err() {
+            println!("NOT_RUN r33_a_replaced_root (the OS refused the rename)");
+            return;
+        }
+        std::fs::create_dir(&b.0).expect("replacement root");
+        b.with_file(REPLACEMENT);
+        assert_eq!(read_under(&b.0), Ok(REPLACEMENT.to_vec()), "FAILING-BEFORE: the old path-based positive read accepted the replacement");
+        let (r, events) = bound_read(&b, &pin);
+        assert_eq!(r, Err(ReadFailure::PathRefused));
+        assert!(events.contains(&"fixture-root-mismatch"), "{events:?}");
+        assert!(!events.contains(&"fixture-app-mismatch"), "the root is judged first: {events:?}");
+        let _ = std::fs::remove_dir_all(&aside);
+    }
+
+    /// Case 7 (reader side): a pin that names other objects refuses, for the root and for the application folder separately.
+    #[test]
+    fn r33_a_pin_with_other_identities_is_refused() {
+        let b = Base::new();
+        b.with_file(GOOD);
+        let pin = bound(&b);
+        let flip = |i: FolderId| FolderId { volume: i.volume, object: i.object ^ 1 };
+        let (r, events) = bound_read(&b, &BoundFixture { root: flip(pin.root), app: pin.app });
+        assert_eq!((r, events.contains(&"fixture-root-mismatch")), (Err(ReadFailure::PathRefused), true));
+        let (r, events) = bound_read(&b, &BoundFixture { root: pin.root, app: flip(pin.app) });
+        assert_eq!((r, events.contains(&"fixture-app-mismatch")), (Err(ReadFailure::PathRefused), true));
+        let (r, events) =
+            bound_read(&b, &BoundFixture { root: FolderId { volume: pin.root.volume ^ 1, object: pin.root.object }, app: pin.app });
+        assert_eq!(
+            (r, events.contains(&"fixture-root-mismatch")),
+            (Err(ReadFailure::PathRefused), true),
+            "a different volume alone is a mismatch"
+        );
+        // swapped values: the application folder's identity is not accepted for the root
+        let (r, _) = bound_read(&b, &BoundFixture { root: pin.app, app: pin.root });
+        assert_eq!(r, Err(ReadFailure::PathRefused));
+    }
+
+    /// Case 7: the pin text is strict. Missing, malformed or altered pins never parse.
+    #[test]
+    fn r33_the_pin_text_is_strict() {
+        let good = format!("{}\nroot=0000000000000001:0000000000000002\napp=0000000000000003:00000000000000ab\n", fixture_pin::PIN_HEADER);
+        let ok = fixture_pin::parse(&good).expect("a well-formed pin");
+        assert_eq!((ok.root, ok.app), (FolderId { volume: 1, object: 2 }, FolderId { volume: 3, object: 0xab }));
+        for (what, text) in [
+            ("empty", String::new()),
+            ("no final line feed", good.trim_end().to_string()),
+            ("old header", good.replace("pin-v2", "pin-v1")),
+            ("other header", good.replace("atm-e2e-fixture-pin", "something")),
+            ("crlf", good.replace('\n', "\r\n")),
+            ("extra line", format!("{good}extra=1\n")),
+            ("missing app", good.lines().take(2).collect::<Vec<_>>().join("\n") + "\n"),
+            ("upper case hex", good.replace("ab\n", "AB\n")),
+            ("short hex", good.replace("0000000000000001", "01")),
+            ("long hex", good.replace("0000000000000001", "00000000000000001")),
+            ("not hex", good.replace("0000000000000001", "000000000000000g")),
+            ("missing colon", good.replace("0000000000000001:", "0000000000000001")),
+            (
+                "root and app swapped lines",
+                format!("{}\napp=0000000000000003:00000000000000ab\nroot=0000000000000001:0000000000000002\n", fixture_pin::PIN_HEADER),
+            ),
+            ("blank line", good.replace("\nroot", "\n\nroot")),
+            ("leading space", format!(" {good}")),
+        ] {
+            assert_eq!(fixture_pin::parse(&text), Err("E2E_PIN_INVALID"), "{what}");
+        }
+    }
+
+    /// Case 8: a link at the root (a redirected ancestor) is refused by the walk, whatever the pin says.
+    #[test]
+    fn r33_a_redirected_root_is_refused() {
+        let b = Base::new();
+        b.with_file(GOOD);
+        let pin = bound(&b);
+        let holder = Base::new();
+        let link = holder.0.join("atm-e2e-link");
+        if !link_dir(&b.0, &link) {
+            println!("NOT_RUN r33_a_redirected_root (links need a privilege the runner lacks)");
+            return;
+        }
+        let r = read_file_under_bound(&link, EvidenceFile::CheckpointSnapshot, &pin, &mut |_| {});
+        assert!(r.is_err(), "a read through a link must not succeed: {r:?}");
+    }
+
+    /// Case 4 (reader boundary): the application folder is swapped AFTER it was opened and verified. The reader holds the handle, so the
+    /// read stays in the folder that was verified. Windows refuses the rename while the handle is open (reported as PROTECTED_BY_OS, not as
+    /// a scenario that ran); elsewhere the swap happens and the read must still return the ORIGINAL bytes.
+    #[test]
+    fn r33_a_swap_after_the_identity_check_cannot_redirect_the_read() {
+        let b = Base::new();
+        b.with_file(GOOD);
+        let pin = bound(&b);
+        let decoy = Base::new();
+        decoy.with_file(REPLACEMENT);
+        let (app, moved, decoy_app) = (b.app(), b.0.join("moved-app"), decoy.app());
+        let mut swapped = false;
+        let mut attempted = false;
+        let r = read_file_under_bound(&b.0, EvidenceFile::CheckpointSnapshot, &pin, &mut |step| {
+            if step == "folder-checked" {
+                attempted = true;
+                swapped = std::fs::rename(&app, &moved).is_ok() && std::fs::rename(&decoy_app, &app).is_ok();
+            }
+        });
+        assert!(attempted, "the substitution point was reached");
+        if swapped {
+            assert_eq!(r, Ok(GOOD.to_vec()), "the swap ran; the read stayed in the verified folder");
+            println!("SUBSTITUTION_EXERCISED r33_a_swap_after_the_identity_check");
+        } else {
+            assert!(!moved.exists(), "nothing was moved");
+            assert_eq!(r, Ok(GOOD.to_vec()));
+            println!("PROTECTED_BY_OS r33_a_swap_after_the_identity_check (the OS refused the rename; the substitution did NOT run)");
+        }
+    }
+
+    /// Case 10: the read changes nothing and unrelated descendants stay where they are.
+    #[test]
+    fn r33_unrelated_descendants_are_preserved() {
+        let b = Base::new();
+        b.with_file(GOOD);
+        write_mine(b.0.join("unrelated-root-file.txt"), b"keep").unwrap();
+        write_mine(b.app().join("unrelated-app-file.txt"), b"keep").unwrap();
+        create_dir_mine(b.0.join("unrelated-folder")).unwrap();
+        let before = listing(&b.0);
+        let pin = bound(&b);
+        assert_eq!(bound_read(&b, &pin).0, Ok(GOOD.to_vec()));
+        let bad = BoundFixture { root: pin.root, app: FolderId { volume: pin.app.volume, object: pin.app.object ^ 1 } };
+        assert!(bound_read(&b, &bad).0.is_err());
+        assert_eq!(listing(&b.0), before, "neither the accepted nor the refused read changed anything");
+    }
+
+    /// The status record goes through the same bound core (the second fixed file).
+    #[cfg(feature = "synthetic-e2e")]
+    #[test]
+    fn r33_the_status_reader_is_bound_the_same_way() {
+        use atm_mcp::snapshot_reader::STATUS_FILE;
+        let b = Base::new();
+        b.ready();
+        write_mine(b.folder().join(STATUS_FILE), br#"{"status":"genuine"}"#).unwrap();
+        let pin = bound(&b);
+        let read = |b: &Base, pin: &BoundFixture| {
+            let mut ev = Vec::new();
+            let r = read_file_under_bound(&b.0, EvidenceFile::ProposalStatus, pin, &mut |e| ev.push(e));
+            (r, ev)
+        };
+        assert_eq!(read(&b, &pin).0, Ok(br#"{"status":"genuine"}"#.to_vec()));
+        let moved = b.0.join("moved-original-app");
+        if std::fs::rename(b.app(), &moved).is_err() {
+            println!("NOT_RUN r33_the_status_reader_is_bound_the_same_way (the OS refused the rename)");
+            return;
+        }
+        b.ready();
+        write_mine(b.folder().join(STATUS_FILE), br#"{"status":"replacement","operationId":"matches"}"#).unwrap();
+        assert!(read_file_under(&b.0, EvidenceFile::ProposalStatus, &mut |_| {}).is_ok(), "FAILING-BEFORE: the old read accepted it");
+        let (r, ev) = read(&b, &pin);
+        assert_eq!((r, ev.contains(&"fixture-app-mismatch")), (Err(ReadFailure::PathRefused), true));
+    }
+
+    /// Case 5 at TOOL level: a replacement fixture that holds a VALID checkpoint with exactly the expected commit, run and attempt. The
+    /// unbound read makes the tool report it (the defect); the bound read makes the tool refuse it.
+    #[test]
+    fn r33_a_valid_checkpoint_in_a_replacement_fixture_cannot_satisfy_the_positive_assertion() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("fixtures/c1a/MANIFEST.json")).unwrap();
+        let passed = manifest["cases"].as_array().unwrap().iter().find(|c| c["name"] == "passed").expect("the passed case");
+        let bytes = passed["bytes"].as_str().unwrap().as_bytes().to_vec();
+        let now = manifest["evaluateAtUnix"].as_i64();
+        let args =
+            serde_json::json!({"commitSha": manifest["commitSha"], "runId": manifest["runId"], "runAttempt": manifest["runAttempt"]});
+        let ask = |read: &dyn Fn() -> Result<Vec<u8>, ReadFailure>| {
+            atm_mcp::tools::checkpoint_v2(args.as_object().unwrap(), read, now).expect("the tool answers")
+        };
+        let b = Base::new();
+        b.with_file(&bytes);
+        let pin = bound(&b);
+        assert_eq!(
+            ask(&|| read_file_under_bound(&b.0, EvidenceFile::CheckpointSnapshot, &pin, &mut |_| {}))["snapshotStatus"],
+            "DESKTOP_REPORTED"
+        );
+        let moved = b.0.join("moved-original-app");
+        if std::fs::rename(b.app(), &moved).is_err() {
+            println!("NOT_RUN r33_a_valid_checkpoint_in_a_replacement_fixture (the OS refused the rename)");
+            return;
+        }
+        b.with_file(&bytes); // the replacement holds the SAME valid, matching checkpoint
+        assert_eq!(
+            ask(&|| read_under(&b.0))["snapshotStatus"],
+            "DESKTOP_REPORTED",
+            "FAILING-BEFORE: the unbound read is satisfied by the replacement"
+        );
+        let v = ask(&|| read_file_under_bound(&b.0, EvidenceFile::CheckpointSnapshot, &pin, &mut |_| {}));
+        assert_eq!(v["snapshotStatus"], "NOT_ASSESSED", "{v}");
+        assert_eq!(v["reason"], "SNAPSHOT_PATH_REFUSED", "{v}");
+        assert!(v["observation"].is_null(), "{v}");
+    }
+
+    /// Case 6 at TOOL level: a replacement fixture that holds a VALID status record with matching proposal, plan, operation and receipt.
+    #[cfg(feature = "synthetic-e2e")]
+    #[test]
+    fn r33_a_valid_status_record_in_a_replacement_fixture_cannot_satisfy_the_positive_assertion() {
+        use atm_mcp::snapshot_reader::STATUS_FILE;
+        let record = include_str!("fixtures/proposal-status/completed.json").as_bytes().to_vec();
+        let parsed: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        let selector = parsed["proposal"]["proposalDigest"].as_str().expect("selector").to_string();
+        let now = Some(1_796_760_000 + 60);
+        let ask = |read: &dyn Fn() -> Result<Vec<u8>, ReadFailure>| {
+            let args = serde_json::json!({ "proposalDigest": selector });
+            atm_mcp::tools::proposal_status(args.as_object().unwrap(), read, now).expect("the tool answers")
+        };
+        let b = Base::new();
+        b.ready();
+        write_mine(b.folder().join(STATUS_FILE), &record).unwrap();
+        let pin = bound(&b);
+        let bound_read = |b: &Base| read_file_under_bound(&b.0, EvidenceFile::ProposalStatus, &pin, &mut |_| {});
+        assert_eq!(ask(&|| bound_read(&b))["statusState"], "DESKTOP_REPORTED");
+        let moved = b.0.join("moved-original-app");
+        if std::fs::rename(b.app(), &moved).is_err() {
+            println!("NOT_RUN r33_a_valid_status_record_in_a_replacement_fixture (the OS refused the rename)");
+            return;
+        }
+        b.ready();
+        write_mine(b.folder().join(STATUS_FILE), &record).unwrap(); // same record: same selector, plan, operation id, receipt digest
+        assert_eq!(
+            ask(&|| read_file_under(&b.0, EvidenceFile::ProposalStatus, &mut |_| {}))["statusState"],
+            "DESKTOP_REPORTED",
+            "FAILING-BEFORE: the unbound read is satisfied by the replacement"
+        );
+        let v = ask(&|| bound_read(&b));
+        assert_eq!(v["statusState"], "NOT_ASSESSED", "{v}");
+        assert_eq!(v["reason"], "STATUS_PATH_REFUSED", "{v}");
+        assert!(v["observation"].is_null(), "{v}");
+    }
+
+    /// The two positive E2E readers call the bound entry point and no unbound one (a source check on the test files themselves).
+    #[test]
+    fn r33_both_positive_e2e_readers_use_the_bound_entry_point() {
+        for (name, src) in [("e2e.rs", include_str!("e2e.rs")), ("e2e_chain.rs", include_str!("e2e_chain.rs"))] {
+            assert!(src.contains("read_file_under_bound("), "{name} reads through the bound entry point");
+            assert!(src.contains("fixture_pin::load_from_env()"), "{name} loads the pin");
+            for banned in ["read_under(", "read_file_under(", "read_under_observed(", "read_snapshot(", "read_evidence("] {
+                assert!(!src.replace("read_file_under_bound(", "").contains(banned), "{name} must not call {banned}");
+            }
+        }
+    }
 }

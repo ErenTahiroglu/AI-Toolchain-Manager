@@ -1,35 +1,42 @@
-//! CR-04 / R3.2 (R31-01): guard for the CI end-to-end tests (test builds only).
+//! CR-04 / R3.2 / R3.3 (R31-01): guard for the CI end-to-end tests (test builds only).
 //!
-//! These tests write the synthetic evidence files. They write ONLY below a disposable root that the RUNNER creates fresh under the runner's
-//! temporary folder (`ATM_E2E_DISPOSABLE_ROOT`). They never use the account's real application folder.
+//! These tests write the synthetic evidence files. They write ONLY below a disposable root that THIS TEST SETUP creates fresh, through the
+//! native handle API, below the runner's temporary folder (`ATM_E2E_DISPOSABLE_ROOT`, a path that must not exist yet). They never use the
+//! account's real application folder.
 //!
-//! What binds the lifecycle (R3.2):
-//! * The identity is the NATIVE object identity (volume serial + file index on Windows, device + inode on macOS) read from the folder that
-//!   the native anchor walk ACTUALLY OPENED (`Dir::open_anchor`: handle by handle from the volume root, a link, junction or other redirection
-//!   in any ancestor is refused). It is not read from a path by text and it is not an inode-only shell `stat`.
-//! * (Exception, stated: the production status write of chain step 2 opens the application folder again by path text. The guard checks the
-//!   root BEFORE it and again right AFTER it; it cannot check inside that call.)
-//! * Step 0 (`bind_root_or_panic`) opens the root, requires it to be EMPTY (measured through the handle), requires it to be the direct child
-//!   `<RUNNER_TEMP>/<name>` on the same volume (the same object when opened through the already opened `RUNNER_TEMP` handle), and records the
-//!   identity in a PIN file that lives OUTSIDE the root (create-only). Every later step (`reopen_anchor_or_panic`, `ensure_app_folder`,
-//!   `assert_root_still_bound`) opens the root again, repeats the ancestor proof and compares the identity with the pin BEFORE it writes
-//!   anything. A different plain directory at the same name (the root was replaced) or a changed ancestor is refused with a fixed reason.
-//! * The application folder is created RELATIVE TO THE VERIFIED ROOT HANDLE, create-only and owner-only.
+//! What binds the lifecycle (R3.3):
+//! * NATIVE CREATION. Step 0 (`create_fixture_or_panic`) opens `RUNNER_TEMP` with the anchor walk (handle by handle from the volume root; a
+//!   link, junction or other redirection in any ancestor is refused), creates the root as an owner-only child of THAT handle (create-only: an
+//!   existing root, file or link is refused, never adopted), and creates the application folder as an owner-only child of the root handle.
+//!   The identities are read from the handles of the objects this step created. The shell creates nothing.
+//! * THE PIN. Both identities (root and application folder) are recorded create-only in a strict, versioned pin file OUTSIDE the root
+//!   (`ATM_E2E_ROOT_PIN`, header `atm-e2e-fixture-pin-v2`). The identity is the NATIVE one (Windows: volume serial + file index of the open
+//!   handle; macOS: `st_dev` + `st_ino`), never an inode-only value and never read from a path by text.
+//! * EVERY LATER OPERATION consumes a verified handle, not a path:
+//!   - `bound_app_or_panic` re-opens `RUNNER_TEMP` and the root with the anchor walk, compares the root identity with the pin, opens the
+//!     application folder as a child of THAT root handle, compares its identity with the pin and requires it to be owner-only. The returned
+//!     [`Dir`] is the handle the caller writes through: the export step passes it to `mcp_snapshot::write_file`, the desktop step puts it into
+//!     `mcp_status::Target::bound` (the production status writer then writes through that handle and never opens a path).
+//!   - `assert_fixture_still_bound` repeats the check at the end of a step and at the end of the chain.
+//!   - The MCP reader side (`atm-mcp/tests/common/fixture_pin.rs`, `snapshot_reader::read_file_under_bound`) compares the same identities with
+//!     the folders its own handle walk opened, and continues from those handles.
 //! * This module never deletes anything. The hosted runner disposes of the root. No recursive removal exists here (a test scans this file).
 //!
-//! LIMITS (stated, not hidden): the pin file, the environment variables and the runner markers are scheduling safeguards, not attestation:
-//! a program with the runner's rights can edit all of them. The production writer opens the application folder again by its path text, so the
-//! guard brackets that call (check before, `assert_root_still_bound` after) and cannot make the production reopen itself handle-bound.
+//! LIMITS (stated, not hidden): the pin file, the environment variables and the runner markers are accidental-execution and fixture-binding
+//! safeguards, not attestation: a program with the runner's rights can edit all of them, and can write into the bound folders. The evidence
+//! folder `mcp-evidence` is created by the writer RELATIVE TO the verified application-folder handle and is opened by the reader relative to
+//! the verified application-folder handle; it has no pin of its own (it can only be created or replaced by a program that already holds write
+//! access to the bound application folder).
 
-use crate::e2e_disposable::{disposable_root, parts, Facts};
+use crate::e2e_disposable::{disposable_root_path, parts, Facts};
 use crate::managed_fs::{Dir, FsError, Identity};
 use std::path::{Path, PathBuf};
 
 /// The desktop identifier (`tauri.conf.json`); the application folder below the disposable root.
 pub const APP_IDENTIFIER: &str = "com.erentahiroglu.aitoolchainmanager";
 
-/// The first line of the pin file. A pin of another version is refused.
-const PIN_HEADER: &str = "atm-e2e-root-pin-v1";
+/// The first line of the pin file. A pin of another version (including the R3.2 root-only pin) is refused.
+const PIN_HEADER: &str = "atm-e2e-fixture-pin-v2";
 
 /// Windows: a reparse point (junction, mount point, symbolic link) is not a plain directory.
 #[cfg(all(windows, test))]
@@ -56,15 +63,25 @@ fn or_panic<T>(r: Result<T, &'static str>) -> T {
     r.unwrap_or_else(|reason| panic!("{reason}"))
 }
 
+/// The last component of `root` and proof that its parent is `runner_temp` by path parts (the handle proof comes after).
+fn root_name<'a>(root: &'a Path, runner_temp: &Path) -> Result<&'a str, &'static str> {
+    if root.parent().map(parts) != Some(parts(runner_temp)) {
+        return Err("E2E_GUARD_ROOT_NOT_BELOW_RUNNER_TEMP");
+    }
+    root.file_name().and_then(|n| n.to_str()).ok_or("E2E_GUARD_ROOT_NAME")
+}
+
+/// Opens `runner_temp` with the native anchor walk (a redirected ancestor is refused).
+fn open_runner_temp(runner_temp: &Path) -> Result<Dir, &'static str> {
+    Dir::open_anchor(runner_temp).map_err(|_| "E2E_GUARD_RUNNER_TEMP_UNAVAILABLE")
+}
+
 /// Opens `root` through the native anchor walk and proves, with handles, that it is the direct child `<runner_temp>/<name>` on the same
 /// volume: the child of the OPEN `runner_temp` folder with that name must be the same object as the opened root.
 fn open_bound(root: &Path, runner_temp: &Path) -> Result<Dir, &'static str> {
     let dir = Dir::open_anchor(root).map_err(|_| "E2E_GUARD_ROOT_NOT_A_PLAIN_DIRECTORY")?;
-    let temp = Dir::open_anchor(runner_temp).map_err(|_| "E2E_GUARD_RUNNER_TEMP_UNAVAILABLE")?;
-    let name = root.file_name().and_then(|n| n.to_str()).ok_or("E2E_GUARD_ROOT_NAME")?;
-    if root.parent().map(parts) != Some(parts(runner_temp)) {
-        return Err("E2E_GUARD_ROOT_NOT_BELOW_RUNNER_TEMP");
-    }
+    let temp = open_runner_temp(runner_temp)?;
+    let name = root_name(root, runner_temp)?;
     let via_temp = temp.child(name).map_err(|_| "E2E_GUARD_ROOT_ANCESTOR_MISMATCH")?;
     if via_temp.identity() != dir.identity() || dir.identity().volume != temp.identity().volume {
         return Err("E2E_GUARD_ROOT_ANCESTOR_MISMATCH");
@@ -72,16 +89,14 @@ fn open_bound(root: &Path, runner_temp: &Path) -> Result<Dir, &'static str> {
     Ok(dir)
 }
 
-fn pin_text(id: Identity) -> String {
-    format!("{PIN_HEADER} {:016x}:{:016x}\n", id.volume, id.object)
+fn pin_text(root: Identity, app: Identity) -> String {
+    format!("{PIN_HEADER}\nroot={:016x}:{:016x}\napp={:016x}:{:016x}\n", root.volume, root.object, app.volume, app.object)
 }
 
-fn read_pin(pin: &Path) -> Result<Identity, &'static str> {
-    let text = std::fs::read_to_string(pin).map_err(|_| "E2E_GUARD_PIN_MISSING")?;
-    let rest = text.strip_prefix(PIN_HEADER).and_then(|r| r.strip_prefix(' ')).ok_or("E2E_GUARD_PIN_INVALID")?;
-    let (v, o) = rest.trim_end().split_once(':').ok_or("E2E_GUARD_PIN_INVALID")?;
+fn parse_id(text: &str) -> Result<Identity, &'static str> {
+    let (v, o) = text.split_once(':').ok_or("E2E_GUARD_PIN_INVALID")?;
     let hex = |s: &str| {
-        if s.len() == 16 {
+        if s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
             u64::from_str_radix(s, 16).map_err(|_| "E2E_GUARD_PIN_INVALID")
         } else {
             Err("E2E_GUARD_PIN_INVALID")
@@ -90,31 +105,75 @@ fn read_pin(pin: &Path) -> Result<Identity, &'static str> {
     Ok(Identity { volume: hex(v)?, object: hex(o)? })
 }
 
-/// Step 0. Opens the root, requires it to be empty and bound to `runner_temp`, and records its native identity in `pin` (create-only, outside
-/// the root). Nothing is written before every check has passed. Returns the opened root.
-pub fn bind_root(root: &Path, runner_temp: &Path, pin: &Path) -> Result<Dir, &'static str> {
+/// Strict: exactly three lines (header, `root=`, `app=`), lowercase hex, one final line feed. Returns (root, application folder).
+fn parse_pin(text: &str) -> Result<(Identity, Identity), &'static str> {
+    let body = text.strip_suffix('\n').ok_or("E2E_GUARD_PIN_INVALID")?;
+    let lines: Vec<&str> = body.split('\n').collect();
+    if lines.len() != 3 || lines[0] != PIN_HEADER {
+        return Err("E2E_GUARD_PIN_INVALID");
+    }
+    let root = lines[1].strip_prefix("root=").ok_or("E2E_GUARD_PIN_INVALID")?;
+    let app = lines[2].strip_prefix("app=").ok_or("E2E_GUARD_PIN_INVALID")?;
+    Ok((parse_id(root)?, parse_id(app)?))
+}
+
+fn read_pin(pin: &Path) -> Result<(Identity, Identity), &'static str> {
+    let text = std::fs::read_to_string(pin).map_err(|_| "E2E_GUARD_PIN_MISSING")?;
+    parse_pin(&text)
+}
+
+/// Step 0. CREATES the disposable root and its application folder through native handles and records both identities.
+///
+/// Order: (1) the pin path must be absolute, outside the root and not yet present; (2) `runner_temp` is opened with the anchor walk; (3) the
+/// root is created as an owner-only child of that handle (an existing entry of that name, whatever it is, is refused and left alone); (4) the
+/// application folder is created as an owner-only child of the root handle; (5) the name must resolve, through the `runner_temp` handle, to the
+/// very object that was created; (6) the pin is written create-only. Returns the root and the application folder handles.
+pub fn create_fixture(root: &Path, runner_temp: &Path, pin: &Path) -> Result<(Dir, Dir), &'static str> {
     if !pin.is_absolute() || parts(pin).starts_with(&parts(root)) {
         return Err("E2E_GUARD_PIN_INSIDE_ROOT");
     }
-    let dir = open_bound(root, runner_temp)?;
-    if !dir.list().map_err(|_| "E2E_GUARD_ROOT_NOT_EMPTY")?.is_empty() {
-        return Err("E2E_GUARD_ROOT_NOT_EMPTY");
+    let name = root_name(root, runner_temp)?;
+    if std::fs::symlink_metadata(pin).is_ok() {
+        return Err("E2E_GUARD_PIN_ALREADY_EXISTS");
+    }
+    let temp = open_runner_temp(runner_temp)?;
+    let root_dir = temp.create_owner_only_child(name).map_err(|e| match e {
+        FsError::Exists => "E2E_GUARD_ROOT_ALREADY_EXISTS",
+        _ => "E2E_GUARD_ROOT_NOT_CREATED",
+    })?;
+    let app = root_dir.create_owner_only_child(APP_IDENTIFIER).map_err(|_| "E2E_GUARD_APP_FOLDER_NOT_CREATED")?;
+    let via_temp = temp.child(name).map_err(|_| "E2E_GUARD_ROOT_ANCESTOR_MISMATCH")?;
+    if via_temp.identity() != root_dir.identity()
+        || root_dir.identity().volume != temp.identity().volume
+        || app.identity().volume != root_dir.identity().volume
+    {
+        return Err("E2E_GUARD_ROOT_ANCESTOR_MISMATCH");
     }
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(pin).map_err(|_| "E2E_GUARD_PIN_NOT_CREATED")?;
-    f.write_all(pin_text(dir.identity()).as_bytes()).and_then(|_| f.sync_all()).map_err(|_| "E2E_GUARD_PIN_NOT_CREATED")?;
-    Ok(dir)
+    f.write_all(pin_text(root_dir.identity(), app.identity()).as_bytes())
+        .and_then(|_| f.sync_all())
+        .map_err(|_| "E2E_GUARD_PIN_NOT_CREATED")?;
+    Ok((root_dir, app))
 }
 
-/// Every later step. Opens the root again, repeats the ancestor proof and compares the native identity with the pin. A replaced root (a
-/// different plain directory under the same name), a redirected ancestor and an unreadable pin are all refused. Writes nothing.
-pub fn check_root(root: &Path, runner_temp: &Path, pin: &Path) -> Result<Dir, &'static str> {
-    let recorded = read_pin(pin)?;
+/// Every later step. Opens the root again (anchor walk + ancestor proof), compares its native identity with the pin, opens the application
+/// folder as a child of THAT root handle, compares its identity with the pin and requires it to be owner-only. Writes nothing. Both
+/// returned handles are the verified objects: a caller writes through them and never opens a path again.
+pub fn check_fixture(root: &Path, runner_temp: &Path, pin: &Path) -> Result<(Dir, Dir), &'static str> {
+    let (want_root, want_app) = read_pin(pin)?;
     let dir = open_bound(root, runner_temp)?;
-    if dir.identity() != recorded {
+    if dir.identity() != want_root {
         return Err("E2E_GUARD_ROOT_IDENTITY_MISMATCH");
     }
-    Ok(dir)
+    let app = dir.child(APP_IDENTIFIER).map_err(|_| "E2E_GUARD_APP_FOLDER_UNAVAILABLE")?;
+    if app.identity() != want_app || app.identity().volume != dir.identity().volume {
+        return Err("E2E_GUARD_APP_IDENTITY_MISMATCH");
+    }
+    if !app.is_owner_only() {
+        return Err("E2E_GUARD_APP_FOLDER_NOT_OWNER_ONLY");
+    }
+    Ok((dir, app))
 }
 
 struct EnvPaths {
@@ -123,78 +182,50 @@ struct EnvPaths {
     pin: PathBuf,
 }
 
-/// The accidental-execution check (hosted runner, root name, no overlap with the native folder) on the real facts, with the root measured
-/// through an opened handle. Panics with a fixed reason (no path).
-fn env_paths(measure_empty: bool) -> EnvPaths {
+/// The accidental-execution check (hosted runner, root name, no overlap with the native folder) on the real facts. The root folder itself is
+/// NOT judged here: step 0 creates it, and every later step proves it with handles. Panics with a fixed reason (no path).
+fn env_paths() -> EnvPaths {
     let env = |k: &str| std::env::var(k).ok();
     let (ga, re) = (env("GITHUB_ACTIONS"), env("RUNNER_ENVIRONMENT"));
     let root_env = std::env::var_os("ATM_E2E_DISPOSABLE_ROOT").map(PathBuf::from);
     let temp_env = std::env::var_os("RUNNER_TEMP").map(PathBuf::from);
     let pin = std::env::var_os("ATM_E2E_ROOT_PIN").map(PathBuf::from).unwrap_or_else(|| panic!("E2E_GUARD_NO_PIN_ENV"));
     let native = crate::evidence_location::per_user_local_base();
-    let opened = root_env.as_deref().and_then(|r| Dir::open_anchor(r).ok());
-    let empty = !measure_empty || opened.as_ref().and_then(|d| d.list().ok()).is_some_and(|l| l.is_empty());
     let facts = Facts {
         github_actions: ga.as_deref(),
         runner_environment: re.as_deref(),
         root: root_env.as_deref(),
         runner_temp: temp_env.as_deref(),
         native_base: native.as_deref(),
-        root_is_plain_dir: opened.is_some(),
-        root_is_empty: empty,
+        root_is_plain_dir: true, // not used by `disposable_root_path`
+        root_is_empty: true,     // not used by `disposable_root_path`
     };
-    let root = or_panic(disposable_root(&facts));
+    let root = or_panic(disposable_root_path(&facts));
     EnvPaths { root, temp: temp_env.unwrap_or_default(), pin }
 }
 
-/// Step 0 on the real facts: binds the runner-created root and records its identity. Returns the application folder path inside it (not
-/// created yet). Panics with a fixed reason when any condition fails.
-pub fn bind_root_or_panic() -> PathBuf {
-    let p = env_paths(true);
-    let _bound: Dir = or_panic(bind_root(&p.root, &p.temp, &p.pin));
-    p.root.join(APP_IDENTIFIER)
+/// Step 0 on the real facts: CREATES the runner-temp child root and its application folder through native handles and records both
+/// identities. Panics with a fixed reason when any condition fails (an existing root included). Holds no handle after it returns.
+pub fn create_fixture_or_panic() {
+    let p = env_paths();
+    let (_root, _app): (Dir, Dir) = or_panic(create_fixture(&p.root, &p.temp, &p.pin));
 }
 
-/// Every later step on the real facts: the root must still be the bound object. Returns the verified root and its application folder path.
-fn verified_root() -> (Dir, PathBuf) {
-    let p = env_paths(false);
-    let dir = or_panic(check_root(&p.root, &p.temp, &p.pin));
-    (dir, p.root.join(APP_IDENTIFIER))
+/// Every later step on the real facts: the root and the application folder must still be the objects that step 0 recorded.
+fn verified_fixture() -> (Dir, Dir) {
+    let p = env_paths();
+    or_panic(check_fixture(&p.root, &p.temp, &p.pin))
 }
 
-/// The disposable root the chain shares between its steps, after the bind step. Panics (before anything is written) unless the root is still
-/// the object that step 0 recorded.
-pub fn reopen_anchor_or_panic() -> PathBuf {
-    verified_root().1
+/// The VERIFIED application-folder handle of the bound fixture. Panics (before anything is written) unless the root and the application folder
+/// are still the objects that step 0 created. The caller writes through the returned handle; it must not turn it back into a path.
+pub fn bound_app_or_panic() -> Dir {
+    verified_fixture().1
 }
 
-/// Final / bracketing check: the root is STILL the bound object. Used after a write by the production code and at the end of the chain.
-pub fn assert_root_still_bound() {
-    let _ = verified_root();
-}
-
-/// Creates (or adopts) the application folder RELATIVE TO THE GIVEN VERIFIED ROOT HANDLE, create-only and owner-only, then reads it back.
-/// A folder that already exists (an earlier step of the same chain) is accepted only when it opens without following a link and is
-/// owner-only for this user; it is never replaced or deleted.
-fn adopt_or_create_app_folder(root: &Dir) -> Dir {
-    match root.create_owner_only_child(APP_IDENTIFIER) {
-        Ok(d) => d,
-        Err(FsError::Exists) => {
-            let existing = root.child(APP_IDENTIFIER).unwrap_or_else(|_| panic!("E2E_GUARD_APP_FOLDER_UNAVAILABLE"));
-            assert!(existing.is_owner_only(), "E2E_GUARD_APP_FOLDER_NOT_OURS");
-            existing
-        }
-        Err(_) => panic!("E2E_GUARD_APP_FOLDER_UNAVAILABLE"),
-    }
-}
-
-/// R2-04 / R3.2: the application folder inside the BOUND root. The root is verified first (identity, ancestors); nothing is created when the
-/// check fails. The creation uses no path text: its parent is the verified handle and its name is one constant component.
-pub fn ensure_app_folder(anchor: &Path) -> Dir {
-    assert_eq!(anchor.file_name().and_then(|n| n.to_str()), Some(APP_IDENTIFIER), "E2E_GUARD_APP_FOLDER_NAME");
-    let (root, expected) = verified_root();
-    assert_eq!(parts(anchor), parts(&expected), "E2E_GUARD_APP_FOLDER_NOT_IN_ROOT");
-    adopt_or_create_app_folder(&root)
+/// Final / bracketing check: the root and the application folder are STILL the bound objects. Used after a write and at the end of the chain.
+pub fn assert_fixture_still_bound() {
+    let _ = verified_fixture();
 }
 
 #[cfg(test)]
@@ -212,14 +243,14 @@ mod tests {
     fn cr04_this_host_refuses_without_a_disposable_root() {
         // On any ordinary machine the environment has no disposable root and no GitHub facts: every guard entry must refuse.
         if std::env::var_os("ATM_E2E_DISPOSABLE_ROOT").is_none() {
-            assert!(std::panic::catch_unwind(bind_root_or_panic).is_err(), "bind refuses without a disposable root");
-            assert!(std::panic::catch_unwind(reopen_anchor_or_panic).is_err(), "reopen refuses without a disposable root");
-            assert!(std::panic::catch_unwind(assert_root_still_bound).is_err(), "the final check refuses without a disposable root");
+            assert!(std::panic::catch_unwind(create_fixture_or_panic).is_err(), "creation refuses without a disposable root");
+            assert!(std::panic::catch_unwind(bound_app_or_panic).is_err(), "the bound handle is refused without a disposable root");
+            assert!(std::panic::catch_unwind(assert_fixture_still_bound).is_err(), "the final check refuses without a disposable root");
         }
     }
 
-    /// A disposable fixture that imitates the hosted layout: `temp` (the "runner temp"), `temp/atm-e2e-77` (the runner-created root), and a
-    /// pin file in a SEPARATE folder outside the root. Test fixtures only; nothing outside them is touched.
+    /// A disposable layout that imitates the hosted one: `temp` (the "runner temp"), the root PATH `temp/atm-e2e-77` (NOT created: the guard
+    /// creates it), and a pin file in a SEPARATE folder outside the root. Test fixtures only; nothing outside them is touched.
     struct Fixture {
         temp: PathBuf,
         root: PathBuf,
@@ -230,7 +261,7 @@ mod tests {
     fn fresh(label: &str) -> PathBuf {
         // canonical: on macOS the temporary folder is below a symbolic link (`/var`), which the native anchor walk refuses by design
         let base = std::env::temp_dir().canonicalize().unwrap();
-        let dir = base.join(format!("atm-r32-{label}-{}", std::process::id()));
+        let dir = base.join(format!("atm-r33-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -239,23 +270,37 @@ mod tests {
     fn fixture(label: &str) -> Fixture {
         let temp = fresh(label);
         let root = temp.join("atm-e2e-77");
-        fs::create_dir(&root).unwrap();
         let pin_dir = fresh(&format!("{label}-pin"));
         let pin = pin_dir.join("root.pin");
         Fixture { temp, root, pin, pin_dir }
     }
 
     impl Fixture {
-        fn bind(&self) -> Result<Dir, &'static str> {
-            bind_root(&self.root, &self.temp, &self.pin)
+        fn create(&self) -> Result<(Dir, Dir), &'static str> {
+            create_fixture(&self.root, &self.temp, &self.pin)
         }
-        fn check(&self) -> Result<Dir, &'static str> {
-            check_root(&self.root, &self.temp, &self.pin)
+        fn check(&self) -> Result<(Dir, Dir), &'static str> {
+            check_fixture(&self.root, &self.temp, &self.pin)
         }
-        /// What the "other program" does: moves the real root away and puts a DIFFERENT plain directory under the same name.
+        fn app_path(&self) -> PathBuf {
+            self.root.join(APP_IDENTIFIER)
+        }
+        /// What the "other program" does to the ROOT: moves the real root away and puts a DIFFERENT plain directory (with its own application
+        /// folder) under the same name. No handle may be open (Windows refuses to rename a folder that has open handles).
         fn replace_root(&self) {
             fs::rename(&self.root, self.temp.join("moved-away")).unwrap();
             fs::create_dir(&self.root).unwrap();
+            fs::create_dir(self.app_path()).unwrap();
+        }
+        /// What the "other program" does to the APPLICATION FOLDER while the root keeps its identity.
+        fn replace_app(&self) {
+            fs::rename(self.app_path(), self.root.join("moved-app")).unwrap();
+            fs::create_dir(self.app_path()).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(self.app_path(), fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
         fn dispose(self) {
             let _ = fs::remove_dir_all(&self.temp);
@@ -278,74 +323,186 @@ mod tests {
         std::os::windows::fs::symlink_dir(target, link).is_ok()
     }
 
-    /// R31-01 happy path: bind records the NATIVE identity of the opened root (not a shell inode); every later check returns the same object;
-    /// the application folder is created through the verified handle, owner-only, and a second call adopts it.
+    /// Case 9, the genuine bound fixture: the root and the application folder are CREATED by the guard (the path did not exist), the pin holds
+    /// the identities of the objects created, every later check returns the same two objects, and nothing else is in the root.
     #[test]
-    fn r3_2_the_happy_path_binds_checks_and_creates_through_the_verified_handle() {
+    fn r3_3_the_happy_path_creates_binds_and_returns_the_verified_handles() {
         let f = fixture("happy");
-        let bound = f.bind().expect("bind");
-        let id = bound.identity();
-        assert_eq!(read_pin(&f.pin), Ok(id), "the pin holds the identity of the object that was opened");
+        assert!(!f.root.exists(), "the root does not exist before the guard creates it");
+        let (root, app) = f.create().expect("create");
+        let (rid, aid) = (root.identity(), app.identity());
+        assert_ne!(rid, aid);
+        assert_eq!(read_pin(&f.pin), Ok((rid, aid)), "the pin holds the identities of the objects that were created");
         assert!(fs::read_to_string(&f.pin).unwrap().starts_with(PIN_HEADER));
-        let again = f.check().expect("the same root is accepted at every later step");
-        assert_eq!(again.identity(), id);
-        let app = adopt_or_create_app_folder(&again);
         assert!(app.is_owner_only());
-        let second = adopt_or_create_app_folder(&f.check().unwrap());
-        assert_eq!(second.identity(), app.identity(), "the second step adopts the folder of the first");
+        drop((root, app)); // Windows: no open handle may remain when the checks below open the folders again (they only read)
+        let (root2, app2) = f.check().expect("the same objects are accepted at every later step");
+        assert_eq!((root2.identity(), app2.identity()), (rid, aid));
         assert_eq!(entries(&f.root), [APP_IDENTIFIER]);
+        assert!(is_plain_dir(&f.root) && is_plain_dir(&f.app_path()));
         f.dispose();
     }
 
-    /// R31-01: the root was REPLACED by a different plain directory between bind and the desktop write. The check refuses with a fixed reason
-    /// and nothing is created in the replacement.
+    /// Case 1: an existing root is NOT adopted, whatever it is: an empty folder, a folder with content, a file, a link. Nothing is written,
+    /// no pin is recorded and the existing thing is left exactly as it was.
     #[test]
-    fn r3_2_a_replaced_root_is_refused_before_any_write() {
-        let f = fixture("replaced");
-        f.bind().unwrap();
-        f.replace_root();
-        assert_eq!(f.check().err(), Some("E2E_GUARD_ROOT_IDENTITY_MISMATCH"));
-        assert!(entries(&f.root).is_empty(), "no application folder was created in the replacement");
+    fn r3_3_an_existing_root_is_refused_without_adoption() {
+        let f = fixture("existing");
+        fs::create_dir(&f.root).unwrap();
+        assert_eq!(f.create().err(), Some("E2E_GUARD_ROOT_ALREADY_EXISTS"), "an empty existing root");
+        assert!(entries(&f.root).is_empty(), "no application folder was created in it");
+        fs::write(f.root.join("foreign.txt"), b"keep").unwrap();
+        assert_eq!(f.create().err(), Some("E2E_GUARD_ROOT_ALREADY_EXISTS"), "a root with content");
+        assert_eq!(entries(&f.root), ["foreign.txt"]);
+        fs::remove_dir_all(&f.root).unwrap();
+        fs::write(&f.root, b"a file").unwrap();
+        assert_eq!(f.create().err(), Some("E2E_GUARD_ROOT_ALREADY_EXISTS"), "a file at the root name");
+        assert_eq!(fs::read(&f.root).unwrap(), b"a file");
+        fs::remove_file(&f.root).unwrap();
+        let outside = fresh("existing-outside");
+        if dir_link(&outside, &f.root) {
+            assert_eq!(f.create().err(), Some("E2E_GUARD_ROOT_ALREADY_EXISTS"), "a link at the root name");
+            assert!(entries(&outside).is_empty(), "nothing was created through the link");
+            let _ = fs::remove_dir(&f.root).or_else(|_| fs::remove_file(&f.root));
+        } else {
+            eprintln!("NOT_RUN: this account may not create directory links here");
+        }
+        assert!(!f.pin.exists(), "no pin was recorded for any refused root");
+        let _ = fs::remove_dir_all(&outside);
         f.dispose();
     }
 
-    /// R31-01: identity mismatch BEFORE the desktop write. The pin names another object than the root that is opened now (a wrong pin). The
-    /// refusal comes before the application folder exists.
+    /// Case 2: the root was REPLACED by a different plain directory (with an application folder of its own) between creation and the status
+    /// publication. The check refuses with the ROOT reason; nothing is created in the replacement; the original files stay in the moved folder.
     #[test]
-    fn r3_2_an_identity_mismatch_before_the_desktop_write_creates_nothing() {
-        let f = fixture("mismatch");
-        let bound = f.bind().unwrap();
-        let other = Identity { volume: bound.identity().volume, object: bound.identity().object.wrapping_add(1) };
-        fs::write(&f.pin, pin_text(other)).unwrap();
-        assert_eq!(f.check().err(), Some("E2E_GUARD_ROOT_IDENTITY_MISMATCH"));
-        assert!(entries(&f.root).is_empty());
-        f.dispose();
-    }
-
-    /// R31-01: mismatch BETWEEN stages. Stage 1 (export) wrote its snapshot; then the root is replaced; stage 2 (desktop write) is refused and
-    /// the later final check refuses too. The files of the first stage stay where they are (in the moved-away folder), the replacement stays empty.
-    #[test]
-    fn r3_2_a_mismatch_between_stages_is_refused_and_earlier_files_are_preserved() {
-        let f = fixture("between");
-        f.bind().unwrap();
+    fn r3_3_a_replaced_root_is_refused_before_any_write() {
+        let f = fixture("replaced-root");
         {
-            // stage 1 writes through the verified handle; every handle is closed before the "other program" moves the root (Windows refuses
-            // to rename a folder that has open handles)
-            let app = adopt_or_create_app_folder(&f.check().unwrap());
+            let (_r, app) = f.create().unwrap();
             let mut file = app.create_file("stage-one.json").unwrap();
             file.write_all(b"first stage").unwrap();
         }
         f.replace_root();
-        assert_eq!(f.check().err(), Some("E2E_GUARD_ROOT_IDENTITY_MISMATCH"), "stage 2 refuses");
-        assert!(entries(&f.root).is_empty(), "stage 2 wrote nothing into the replacement");
+        assert_eq!(f.check().err(), Some("E2E_GUARD_ROOT_IDENTITY_MISMATCH"));
+        assert!(entries(&f.app_path()).is_empty(), "nothing was written into the replacement");
         assert_eq!(fs::read(f.temp.join("moved-away").join(APP_IDENTIFIER).join("stage-one.json")).unwrap(), b"first stage");
         f.dispose();
     }
 
-    /// R31-01: a redirected ANCESTOR. The "runner temp" is a link to the real folder, so the root is reached through a link. The native walk
-    /// refuses it, for bind and for every later check, and nothing is created through the link.
+    /// Case 3: the APPLICATION FOLDER was replaced while the ROOT keeps its identity. The root check alone (the R3.2 guard) accepts this;
+    /// the app identity in the pin refuses it with its own reason, and the replacement receives nothing.
     #[test]
-    fn r3_2_a_redirected_ancestor_is_refused() {
+    fn r3_3_a_replaced_application_folder_is_refused_while_the_root_still_matches() {
+        let f = fixture("replaced-app");
+        let root_identity = {
+            let (r, app) = f.create().unwrap();
+            let mut file = app.create_file("stage-one.json").unwrap();
+            file.write_all(b"first stage").unwrap();
+            r.identity()
+        };
+        f.replace_app();
+        assert_eq!(
+            open_bound(&f.root, &f.temp).unwrap().identity(),
+            root_identity,
+            "the root is the same object: a root-only check accepts it"
+        );
+        assert_eq!(f.check().err(), Some("E2E_GUARD_APP_IDENTITY_MISMATCH"));
+        assert!(entries(&f.app_path()).is_empty(), "the replacement received nothing");
+        assert_eq!(fs::read(f.root.join("moved-app").join("stage-one.json")).unwrap(), b"first stage", "the original is untouched");
+        f.dispose();
+    }
+
+    /// Case 4 (guard level): substitution AND restoration around the old write boundary. The application folder is swapped for a decoy, the
+    /// guard refuses while the decoy is in place, the original is moved back, and the original is accepted again as the SAME object. A guard
+    /// that only compared names after the restoration could not tell the two apart.
+    #[test]
+    fn r3_3_substitution_and_restoration_are_distinguished_by_identity() {
+        let f = fixture("swap-restore");
+        let original = {
+            let (_r, app) = f.create().unwrap();
+            app.identity()
+        };
+        f.replace_app();
+        assert_eq!(f.check().err(), Some("E2E_GUARD_APP_IDENTITY_MISMATCH"), "while the decoy is in place");
+        fs::rename(f.app_path(), f.root.join("decoy-app")).unwrap();
+        fs::rename(f.root.join("moved-app"), f.app_path()).unwrap();
+        let (_r, app) = f.check().expect("restored: the original is accepted again");
+        assert_eq!(app.identity(), original, "the same object, not a look-alike");
+        assert!(entries(&f.root.join("decoy-app")).is_empty());
+        f.dispose();
+    }
+
+    /// Case 7: missing, malformed and mismatched pins. Every refusal happens before anything is written.
+    #[test]
+    fn r3_3_missing_malformed_and_mismatched_pins_are_refused() {
+        let f = fixture("pins");
+        let (root, app) = f.create().unwrap();
+        let (rid, aid) = (root.identity(), app.identity());
+        drop((root, app));
+        // missing
+        let good = fs::read_to_string(&f.pin).unwrap();
+        fs::remove_file(&f.pin).unwrap();
+        assert_eq!(f.check().err(), Some("E2E_GUARD_PIN_MISSING"));
+        // malformed: every damage is refused with the same fixed reason
+        for (what, text) in [
+            ("empty", String::new()),
+            ("damaged", "damaged".to_string()),
+            ("the R3.2 root-only pin", format!("atm-e2e-root-pin-v1 {:016x}:{:016x}\n", rid.volume, rid.object)),
+            ("old header", good.replace("pin-v2", "pin-v1")),
+            ("no final line feed", good.trim_end().to_string()),
+            ("crlf", good.replace('\n', "\r\n")),
+            ("extra line", format!("{good}extra=1\n")),
+            ("missing app line", good.lines().take(2).collect::<Vec<_>>().join("\n") + "\n"),
+            (
+                "swapped lines",
+                good.lines().take(1).chain(good.lines().skip(2)).chain(good.lines().skip(1).take(1)).collect::<Vec<_>>().join("\n") + "\n",
+            ),
+            (
+                "upper case hex",
+                good.to_uppercase().replace("ATM-E2E-FIXTURE-PIN-V2", PIN_HEADER).replace("ROOT=", "root=").replace("APP=", "app="),
+            ),
+            ("short hex", good.replacen(&format!("{:016x}", rid.volume), "01", 1)),
+            ("blank line", good.replacen("\nroot", "\n\nroot", 1)),
+        ] {
+            fs::write(&f.pin, &text).unwrap();
+            assert_eq!(f.check().err(), Some("E2E_GUARD_PIN_INVALID"), "{what}");
+            fs::remove_file(&f.pin).unwrap();
+        }
+        // mismatched: a well-formed pin that names other objects
+        let flip = |i: Identity| Identity { volume: i.volume, object: i.object ^ 1 };
+        fs::write(&f.pin, pin_text(flip(rid), aid)).unwrap();
+        assert_eq!(f.check().err(), Some("E2E_GUARD_ROOT_IDENTITY_MISMATCH"));
+        fs::remove_file(&f.pin).unwrap();
+        fs::write(&f.pin, pin_text(rid, flip(aid))).unwrap();
+        assert_eq!(f.check().err(), Some("E2E_GUARD_APP_IDENTITY_MISMATCH"));
+        fs::remove_file(&f.pin).unwrap();
+        fs::write(&f.pin, pin_text(aid, rid)).unwrap();
+        assert_eq!(f.check().err(), Some("E2E_GUARD_ROOT_IDENTITY_MISMATCH"), "swapped identities are not accepted");
+        fs::remove_file(&f.pin).unwrap();
+        fs::write(&f.pin, &good).unwrap();
+        assert!(f.check().is_ok(), "the genuine pin is accepted again");
+        assert_eq!(entries(&f.root), [APP_IDENTIFIER]);
+        assert!(entries(&f.app_path()).is_empty());
+        f.dispose();
+    }
+
+    /// Creation refuses a pin that exists or lies inside the root, and writes nothing when it does.
+    #[test]
+    fn r3_3_creation_refuses_a_used_pin_and_a_pin_inside_the_root() {
+        let f = fixture("pin-refusals");
+        assert_eq!(create_fixture(&f.root, &f.temp, &f.root.join("root.pin")).err(), Some("E2E_GUARD_PIN_INSIDE_ROOT"));
+        assert!(!f.root.exists(), "nothing was created for a pin inside the root");
+        fs::write(&f.pin, "something").unwrap();
+        assert_eq!(f.create().err(), Some("E2E_GUARD_PIN_ALREADY_EXISTS"));
+        assert!(!f.root.exists(), "no root was created when the pin already exists");
+        assert_eq!(fs::read_to_string(&f.pin).unwrap(), "something", "the existing pin is untouched");
+        f.dispose();
+    }
+
+    /// Case 8: a redirected ANCESTOR. The "runner temp" is a link to the real folder. The native walk refuses it at creation and at every later
+    /// check, and nothing is created through the link.
+    #[test]
+    fn r3_3_a_redirected_ancestor_is_refused() {
         let real = fresh("redir-real");
         let holder = fresh("redir-holder");
         let link = holder.join("runner-temp-link");
@@ -355,112 +512,90 @@ mod tests {
             let _ = fs::remove_dir_all(&holder);
             return;
         }
-        let root_in_real = real.join("atm-e2e-77");
-        fs::create_dir(&root_in_real).unwrap();
         let pin_dir = fresh("redir-pin");
         let pin = pin_dir.join("root.pin");
-        let through = link.join("atm-e2e-77");
-        assert!(bind_root(&through, &link, &pin).is_err(), "a root reached through a link is refused at bind");
+        assert!(create_fixture(&link.join("atm-e2e-77"), &link, &pin).is_err(), "a root reached through a link is refused at creation");
+        assert!(entries(&real).is_empty(), "nothing was created through the link");
         assert!(!pin.exists(), "no pin was recorded");
         // a pin recorded for the real root does not make the redirected path acceptable
-        bind_root(&root_in_real, &real, &pin).unwrap();
-        assert!(check_root(&through, &link, &pin).is_err(), "a root reached through a link is refused at every later check");
-        assert!(entries(&root_in_real).is_empty(), "nothing was created through the link");
+        create_fixture(&real.join("atm-e2e-77"), &real, &pin).unwrap();
+        assert!(
+            check_fixture(&link.join("atm-e2e-77"), &link, &pin).is_err(),
+            "a root reached through a link is refused at every later check"
+        );
+        assert_eq!(entries(&real.join("atm-e2e-77")), [APP_IDENTIFIER]);
         let _ = fs::remove_dir(&link).or_else(|_| fs::remove_file(&link));
         for d in [&real, &holder, &pin_dir] {
             let _ = fs::remove_dir_all(d);
         }
     }
 
-    /// R31-01: the root must be the DIRECT child of the runner temp folder (ancestor constraint). A root deeper down, or in another folder, is
-    /// refused at bind and no pin is written.
+    /// The root must be the DIRECT child of the runner temp folder. A root deeper down, or in another folder, is refused and nothing is created.
     #[test]
-    fn r3_2_a_root_that_is_not_the_direct_child_of_the_runner_temp_is_refused() {
+    fn r3_3_a_root_that_is_not_the_direct_child_of_the_runner_temp_is_refused() {
         let f = fixture("ancestor");
-        let deeper = f.root.join("deeper");
-        fs::create_dir(&deeper).unwrap();
-        assert_eq!(bind_root(&deeper, &f.temp, &f.pin).err(), Some("E2E_GUARD_ROOT_NOT_BELOW_RUNNER_TEMP"));
+        let deeper = f.temp.join("middle").join("atm-e2e-77");
+        assert_eq!(create_fixture(&deeper, &f.temp, &f.pin).err(), Some("E2E_GUARD_ROOT_NOT_BELOW_RUNNER_TEMP"));
         let elsewhere = fresh("ancestor-elsewhere");
-        assert_eq!(bind_root(&elsewhere, &f.temp, &f.pin).err(), Some("E2E_GUARD_ROOT_NOT_BELOW_RUNNER_TEMP"));
+        assert_eq!(create_fixture(&elsewhere.join("atm-e2e-77"), &f.temp, &f.pin).err(), Some("E2E_GUARD_ROOT_NOT_BELOW_RUNNER_TEMP"));
+        assert!(entries(&f.temp).is_empty() && entries(&elsewhere).is_empty(), "nothing was created");
         assert!(!f.pin.exists());
         let _ = fs::remove_dir_all(&elsewhere);
         f.dispose();
     }
 
-    /// R31-01: a root that already holds something is not adopted (the runner creates it fresh), a pin that already exists is not overwritten,
-    /// a pin inside the root is refused, and a missing or damaged pin refuses every later step.
-    #[test]
-    fn r3_2_bind_refuses_a_used_root_an_existing_pin_and_a_pin_inside_the_root() {
-        let f = fixture("bind-refusals");
-        fs::write(f.root.join("foreign.txt"), b"x").unwrap();
-        assert_eq!(f.bind().err(), Some("E2E_GUARD_ROOT_NOT_EMPTY"));
-        assert!(!f.pin.exists(), "nothing was recorded for a used root");
-        fs::remove_file(f.root.join("foreign.txt")).unwrap();
-        assert_eq!(bind_root(&f.root, &f.temp, &f.root.join("root.pin")).err(), Some("E2E_GUARD_PIN_INSIDE_ROOT"));
-        assert!(entries(&f.root).is_empty(), "no pin was written into the root");
-        f.bind().unwrap();
-        assert_eq!(f.bind().err(), Some("E2E_GUARD_PIN_NOT_CREATED"), "the pin is create-only");
-        fs::write(&f.pin, "damaged").unwrap();
-        assert_eq!(f.check().err(), Some("E2E_GUARD_PIN_INVALID"));
-        fs::remove_file(&f.pin).unwrap();
-        assert_eq!(f.check().err(), Some("E2E_GUARD_PIN_MISSING"));
-        f.dispose();
-    }
-
-    /// R31-01: unrelated descendants are preserved. Foreign entries in the root (and in the application folder) are never touched, listed or
+    /// Case 10: unrelated descendants are preserved. Foreign entries in the root and in the application folder are never touched, listed or
     /// removed by any guard step, including the refusals.
     #[test]
-    fn r3_2_unrelated_descendants_are_preserved() {
+    fn r3_3_unrelated_descendants_are_preserved() {
         let f = fixture("descendants");
-        f.bind().unwrap();
+        drop(f.create().unwrap());
         fs::write(f.root.join("foreign.txt"), b"keep me").unwrap();
         fs::create_dir(f.root.join("foreign-dir")).unwrap();
         fs::write(f.root.join("foreign-dir").join("inner.txt"), b"keep me too").unwrap();
-        let _app = adopt_or_create_app_folder(&f.check().unwrap());
+        fs::write(f.app_path().join("foreign-in-app.txt"), b"keep me as well").unwrap();
         let _ = f.check().unwrap();
         // a refusal also leaves everything as it is
-        fs::write(&f.pin, pin_text(Identity { volume: 1, object: 2 })).unwrap();
+        let good = fs::read_to_string(&f.pin).unwrap();
+        fs::write(&f.pin, pin_text(Identity { volume: 1, object: 2 }, Identity { volume: 3, object: 4 })).unwrap();
         assert!(f.check().is_err());
+        fs::write(&f.pin, good).unwrap();
         assert_eq!(fs::read(f.root.join("foreign.txt")).unwrap(), b"keep me");
         assert_eq!(fs::read(f.root.join("foreign-dir").join("inner.txt")).unwrap(), b"keep me too");
+        assert_eq!(fs::read(f.app_path().join("foreign-in-app.txt")).unwrap(), b"keep me as well");
         assert_eq!(entries(&f.root), [APP_IDENTIFIER, "foreign-dir", "foreign.txt"]);
         f.dispose();
     }
 
-    /// R2-04: an existing application folder that is not owner-only is not adopted (no later step may use it), and it is left alone.
-    #[cfg(unix)]
+    /// R2-04 (kept): an application folder that is not owner-only is refused even when its identity matches the pin.
+    #[cfg(target_os = "macos")]
     #[test]
-    fn r2_04_an_existing_folder_that_is_not_owner_only_is_refused() {
+    fn r2_04_an_application_folder_that_is_not_owner_only_is_refused() {
         use std::os::unix::fs::PermissionsExt;
         let f = fixture("open");
-        f.bind().unwrap();
-        let anchor = f.root.join(APP_IDENTIFIER);
-        fs::create_dir(&anchor).unwrap();
-        fs::set_permissions(&anchor, fs::Permissions::from_mode(0o755)).unwrap();
-        let root = f.check().unwrap();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| adopt_or_create_app_folder(&root)));
-        assert!(r.is_err(), "a folder that others can use is refused");
-        assert!(anchor.is_dir(), "and it is left alone");
+        drop(f.create().unwrap());
+        fs::set_permissions(f.app_path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(f.check().err(), Some("E2E_GUARD_APP_FOLDER_NOT_OWNER_ONLY"), "a folder that others can use is refused");
+        assert!(f.app_path().is_dir(), "and it is left alone");
         f.dispose();
     }
 
-    /// R2-04: a link at the application folder name is refused, and what it points to is not touched.
+    /// R2-04 (kept): a link at the application folder name is refused, and what it points to is not touched.
     #[test]
     fn r2_04_a_link_at_the_app_folder_name_is_refused_and_its_target_is_untouched() {
         let f = fixture("namelink");
         let outside = fresh("namelink-outside");
-        f.bind().unwrap();
-        if !dir_link(&outside, &f.root.join(APP_IDENTIFIER)) {
+        drop(f.create().unwrap());
+        fs::rename(f.app_path(), f.root.join("moved-app")).unwrap();
+        if !dir_link(&outside, &f.app_path()) {
             eprintln!("NOT_RUN: this account may not create directory links here");
             let _ = fs::remove_dir_all(&outside);
             f.dispose();
             return;
         }
-        let root = f.check().unwrap();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| adopt_or_create_app_folder(&root)));
-        assert!(r.is_err(), "a link at the name is refused");
+        assert!(f.check().is_err(), "a link at the name is refused");
         assert_eq!(entries(&outside).len(), 0, "nothing was created through the link");
-        let _ = fs::remove_dir(f.root.join(APP_IDENTIFIER)).or_else(|_| fs::remove_file(f.root.join(APP_IDENTIFIER)));
+        let _ = fs::remove_dir(f.app_path()).or_else(|_| fs::remove_file(f.app_path()));
         let _ = fs::remove_dir_all(&outside);
         f.dispose();
     }
@@ -468,7 +603,7 @@ mod tests {
     /// R3.2: the guard never deletes. The production part of this file (everything before the test module) has no removal call at all, and the
     /// shared CI stage has no recursive removal of the root. The runner disposes of the root.
     #[test]
-    fn r3_2_there_is_no_application_directed_removal() {
+    fn r3_3_there_is_no_application_directed_removal() {
         let src = include_str!("e2e_guard.rs");
         let production = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
         for call in ["remove_dir_all", "remove_dir(", "remove_file(", ".remove_file_verified", "rm -rf", "fs::remove"] {
@@ -481,17 +616,48 @@ mod tests {
         }
     }
 
-    /// R3.2: the creation of the application folder is bound to the root handle. No path-text `create_dir` exists in the production part.
+    /// R3.3: the creation is native. No path-text creation exists in the production part, and the shared CI stage does not create the root.
     #[test]
-    fn r2_04_the_creation_is_bound_to_the_root_handle() {
+    fn r3_3_the_creation_is_native_and_the_shell_creates_nothing() {
         let src = include_str!("e2e_guard.rs");
         let production = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
-        let body = production.split("fn adopt_or_create_app_folder").nth(1).expect("the function").split("\n}\n").next().unwrap();
-        assert!(body.contains("create_owner_only_child("));
-        assert!(!production.contains("create_dir("), "no absolute-path creation after a separate check");
-        let ensure = production.split("pub fn ensure_app_folder").nth(1).unwrap().split("\n}\n").next().unwrap();
-        assert!(ensure.contains("verified_root()"), "the root is verified before anything is created");
-        assert!(ensure.find("verified_root()").unwrap() < ensure.find("adopt_or_create_app_folder(").unwrap());
+        assert!(!production.contains("create_dir("), "no absolute-path creation");
+        assert!(!production.contains("create_dir_all("), "no absolute-path creation");
+        let create = production.split("pub fn create_fixture(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(create.matches("create_owner_only_child(").count() == 2, "the root and the application folder, both relative to a handle");
+        assert!(create.find("open_runner_temp(").unwrap() < create.find("create_owner_only_child(").unwrap());
+        let script = include_str!("../../tools/ci_verify.sh");
+        let stage = script.split("stage_e2e() {").nth(1).unwrap().split("\n}\n").next().unwrap();
+        for call in ["mkdir \"$root\"", "mkdir -p \"$root\"", "mkdir \"$ATM_E2E_DISPOSABLE_ROOT\""] {
+            assert!(!stage.contains(call), "the e2e stage must not create the root: `{call}`");
+        }
+        assert!(stage.contains("[ ! -e \"$root\" ]"), "the stage still refuses an existing root before the test creates it");
+    }
+
+    /// R3.3: the chain consumes VERIFIED HANDLES. The two desktop tests take the application folder from `bound_app_or_panic`, the status
+    /// publication gets that very handle through `Target::bound`, and no pathname bridge remains on those paths.
+    #[test]
+    fn r3_3_the_chain_consumes_verified_handles_and_no_path_bridge_remains() {
+        let flow = include_str!("install_flow_tests.rs");
+        let sig2 = ["fn ", "rt07_e2e_chain_2_desktop()"].concat(); // built, so that the CI gate scanner does not see a second definition here
+        let step2 = flow.split(sig2.as_str()).nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(step2.contains("crate::e2e_guard::bound_app_or_panic()"));
+        assert!(step2.contains("crate::mcp_status::Target::bound(app"), "the status record is published through the verified handle");
+        assert!(!step2.contains("Target { anchor"), "no pathname target");
+        assert!(!step2.contains("ensure_app_folder") && !step2.contains("reopen_anchor_or_panic"));
+        assert!(!step2.contains("Dir::open_anchor"), "the application folder is never opened again by path");
+        let export = include_str!("mcp_export_tests.rs");
+        let sig1 = ["fn ", "e2e_export_writes_the_snapshot_for_the_mcp_reader()"].concat();
+        let step1 = export.split(sig1.as_str()).nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(step1.contains("crate::e2e_guard::bound_app_or_panic()"));
+        assert!(
+            step1.contains("write_file(\n        &app,") || step1.contains("write_file(&app,"),
+            "the snapshot is written through the verified handle"
+        );
+        assert!(!step1.contains("ensure_app_folder") && !step1.contains("reopen_anchor_or_panic") && !step1.contains("Dir::open_anchor"));
+        let status = include_str!("mcp_status.rs");
+        let publish = status.split("pub fn publish(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(!publish.contains("open_anchor"), "the production publication core opens no path");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! RT-07: the pure status record builder, its closed codes, and the boundaries of the write (review B1).
 
+use crate::managed_fs::Dir;
 use crate::mcp_snapshot::{EvidenceFile, Slot, SNAPSHOT_FILE, STATUS_FILE};
 use crate::mcp_status::{build, closed_code, publish, BuildError, StatusInput, StatusWrite, Target, STATUS_CODES};
 use std::{fs, path::Path};
@@ -111,7 +112,7 @@ fn rt07_the_status_file_is_the_second_closed_name_in_the_same_folder() {
 fn rt07_create_only_never_replaces_or_deletes() {
     let tmp = tempfile::tempdir().unwrap();
     let anchor = tmp.path().canonicalize().unwrap();
-    let target = Target { anchor: anchor.clone(), slot: Slot::CreateOnly };
+    let target = Target::bound(Dir::open_anchor(&anchor).unwrap(), Slot::CreateOnly);
     let first = build(&completed(), RECORDED).unwrap();
     assert_eq!(publish(Some(&target), &first), StatusWrite::Written);
     let file = anchor.join("mcp-evidence").join(STATUS_FILE);
@@ -124,9 +125,53 @@ fn rt07_create_only_never_replaces_or_deletes() {
         fs::read_dir(anchor.join("mcp-evidence")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(names, [STATUS_FILE], "no staging or moved-aside file remains");
     // the ordinary slot replaces exactly the checked file
-    let replace = Target { anchor, slot: Slot::ReplaceOwn };
+    let replace = Target::bound(Dir::open_anchor(&anchor).unwrap(), Slot::ReplaceOwn);
     assert_eq!(publish(Some(&replace), &second), StatusWrite::Written);
     assert_eq!(fs::read(&file).unwrap(), second);
+}
+
+/// R3.3 (R31-01), cases 3 and 4 at the production write boundary: the target holds the OPEN application folder. The folder is moved away and
+/// a decoy takes its name (a substitution), then the original is put back (a restoration). The record must land in the folder that was
+/// verified, never in the decoy. On Windows the OS refuses to rename a folder that has an open handle: that outcome is reported as
+/// `PROTECTED_BY_OS` and the substitution is NOT claimed to have run (the same write still has to land in the verified folder).
+#[test]
+fn r3_3_the_status_record_goes_through_the_open_handle_and_never_through_the_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let app = base.join("app");
+    let aside = base.join("app-original");
+    fs::create_dir(&app).unwrap();
+    let target = Target::bound(Dir::open_anchor(&app).unwrap(), Slot::CreateOnly);
+    let substituted = fs::rename(&app, &aside).is_ok() && fs::create_dir(&app).is_ok();
+    let bytes = build(&completed(), RECORDED).unwrap();
+    assert_eq!(publish(Some(&target), &bytes), StatusWrite::Written);
+    let original = if substituted { &aside } else { &app };
+    assert_eq!(fs::read(original.join("mcp-evidence").join(STATUS_FILE)).unwrap(), bytes, "the record is in the verified folder");
+    if substituted {
+        assert!(!app.join("mcp-evidence").exists(), "the decoy at the name received nothing");
+        // restoration: the decoy leaves, the original comes back; the record is exactly where it was written
+        fs::rename(&app, base.join("decoy")).unwrap();
+        fs::rename(&aside, &app).unwrap();
+        assert_eq!(fs::read(app.join("mcp-evidence").join(STATUS_FILE)).unwrap(), bytes);
+        assert!(!base.join("decoy").join("mcp-evidence").exists());
+        println!("SUBSTITUTION_EXERCISED r3_3_the_status_record_goes_through_the_open_handle");
+    } else {
+        println!(
+            "PROTECTED_BY_OS r3_3_the_status_record_goes_through_the_open_handle (the OS refused the rename; the substitution did NOT run)"
+        );
+    }
+}
+
+/// R3.3: the publication core has no path to open. A target can only be built from a handle, and the production function never calls the
+/// anchor walk (a source check on the production part of `mcp_status.rs`).
+#[test]
+fn r3_3_the_publication_core_opens_no_path() {
+    let src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mcp_status.rs")).unwrap();
+    let publish_fn = src.split("pub fn publish(").nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert!(!publish_fn.contains("open_anchor") && !publish_fn.contains("PathBuf") && !publish_fn.contains("Path::"), "{publish_fn}");
+    let target = src.split("pub struct Target {").nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert!(target.contains("Mutex<Dir>") && !target.contains("PathBuf"), "{target}");
+    assert_eq!(src.matches("Target { anchor").count(), 1, "the one constructor `Target::bound` is the only place that builds a target");
 }
 
 #[test]

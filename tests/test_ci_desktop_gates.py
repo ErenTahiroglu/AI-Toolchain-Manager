@@ -206,9 +206,10 @@ class DesktopGates(unittest.TestCase):
             self.assertIn("CI end-to-end step only", body[body.index(f"fn {n}(") - 300:body.index(f"fn {n}(")])
 
     def test_r31_01_the_e2e_stage_binds_the_runner_root_and_never_removes_it(self):
-        """R3.2 (R31-01): the lifecycle is bound to the native identity captured by the test binary; the script has no recursive cleanup."""
+        """R3.3 (R31-01): the root is CREATED by the native test setup (the shell creates nothing) and bound to the native identities it
+        captured; the script has no recursive cleanup."""
         stage = SCRIPT[SCRIPT.index("stage_e2e() {"):SCRIPT.index("e2e_chain() {")]
-        for banned in ("rm -rf", "rm -r ", "rm -fr", "removed=true", "Remove-Item", "root_id", "stat -c", "stat -f", "ls -di"):
+        for banned in ("rm -rf", "rm -r ", "rm -fr", "removed=true", "Remove-Item", "root_id=", "$root_id", "stat -c", "stat -f", "ls -di"):
             self.assertNotIn(banned, stage, f"the stage must not contain `{banned}` (no recursive cleanup, no inode-only identity)")
         # step 0 runs the bind test BEFORE the chain, and the final check runs AFTER it; the pin lives outside the root
         self.assertLess(stage.index("e2e_bind_disposable_root"), stage.index("e2e_chain "))
@@ -218,8 +219,8 @@ class DesktopGates(unittest.TestCase):
         # the honest report: created, identity captured, writes completed, retained for the runner, no application-directed deletion
         final = [l for l in stage.splitlines() if l.strip().startswith('echo "E2E_CHAIN_OK')]
         self.assertEqual(len(final), 1)
-        for token in ("created_by=runner", "identity_captured=true", "writes_completed=true", "retained_for_runner_disposal=true",
-                      "application_directed_recursive_deletion=none"):
+        for token in ("created_by=native_test_setup", "identity_captured=true", "app_identity_captured=true", "bound_handles=true",
+                      "writes_completed=true", "retained_for_runner_disposal=true", "application_directed_recursive_deletion=none"):
             self.assertIn(token, final[0])
         self.assertNotIn("removed", final[0])
         # a failed final check fails the stage and the root stays
@@ -228,10 +229,37 @@ class DesktopGates(unittest.TestCase):
     def test_r31_01_the_bind_and_final_tests_print_the_exact_markers_the_stage_requires(self):
         src = "\n".join(all_rust().values())
         stage = SCRIPT[SCRIPT.index("stage_e2e() {"):SCRIPT.index("e2e_chain() {")]
-        for marker in ("E2E_ROOT_BOUND created_by=runner identity=native identity_captured=true writes_into_root=none",
-                       "E2E_ROOT_STILL_BOUND identity=unchanged retained_for_runner_disposal=true application_directed_deletion=none"):
+        for marker in ("E2E_FIXTURE_CREATED created_by=native_test_setup create_only=true root_identity_captured=true app_identity_captured=true identity=native",
+                       "E2E_FIXTURE_STILL_BOUND root_identity=unchanged app_identity=unchanged retained_for_runner_disposal=true application_directed_deletion=none"):
             self.assertIn(marker, src, "the test prints the marker")
             self.assertIn(marker, stage, "the stage requires the marker")
+
+    def test_r33_the_shell_does_not_create_the_root_and_the_pin_format_matches_on_both_sides(self):
+        """R3.3 (R31-01): the stage refuses an existing root and does not create it; the pin layout of the writer (`src-tauri`) equals the layout
+        of the reader (`atm-mcp` tests). A different header or line layout on one side would make every hosted positive read fail."""
+        stage = SCRIPT[SCRIPT.index("stage_e2e() {"):SCRIPT.index("e2e_chain() {")]
+        self.assertIn('[ ! -e "$root" ]', stage)
+        for banned in ('mkdir "$root"', "mkdir -p \"$root\"", 'mkdir "$ATM_E2E_DISPOSABLE_ROOT"', "New-Item"):
+            self.assertNotIn(banned, stage)
+        guard = text(ROOT / "src-tauri" / "src" / "e2e_guard.rs")
+        reader = text(ROOT / "atm-mcp" / "tests" / "common" / "fixture_pin.rs")
+        w = re.search(r'const PIN_HEADER: &str = "([^"]+)";', guard)
+        r = re.search(r'pub const PIN_HEADER: &str = "([^"]+)";', reader)
+        self.assertTrue(w and r and w.group(1) == r.group(1) == "atm-e2e-fixture-pin-v2", (w, r))
+        # the writer prints root= and app= lines of 16 + 16 lower-case hex digits; the reader parses exactly that
+        self.assertIn('"{PIN_HEADER}\\nroot={:016x}:{:016x}\\napp={:016x}:{:016x}\\n"', guard)
+        for needle in ('strip_prefix("root=")', 'strip_prefix("app=")', "s.len() == 16", "lines.len() != 3"):
+            self.assertIn(needle, reader)
+            self.assertIn(needle, guard)
+        # the identity forms agree: Windows volume serial + 64-bit file index (BY_HANDLE_FILE_INFORMATION), macOS st_dev + st_ino
+        snap = text(ROOT / "atm-mcp" / "src" / "snapshot_reader.rs")
+        self.assertIn("u64::from(i.volume_serial), object: (u64::from(i.index_high) << 32) | u64::from(i.index_low)", snap)
+        self.assertIn("FolderId { volume: m.dev(), object: m.ino() }", snap)
+        fs_win = text(ROOT / "src-tauri" / "src" / "managed_fs_windows.rs")
+        self.assertIn("volume: u64::from(info.dwVolumeSerialNumber),", fs_win)
+        self.assertIn("object: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),", fs_win)
+        fs_unix = text(ROOT / "src-tauri" / "src" / "managed_fs_unix.rs")
+        self.assertIn("Identity { volume: st.st_dev as u64, object: st.st_ino as u64 }", fs_unix)
 
     def test_the_desktop_stage_calls_the_gates(self):
         stage = SCRIPT[SCRIPT.index("stage_desktop()"):SCRIPT.index("stage_mcp()")]

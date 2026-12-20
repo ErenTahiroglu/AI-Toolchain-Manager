@@ -10,6 +10,8 @@
 #![cfg(feature = "synthetic-e2e")]
 
 mod common;
+#[path = "common/fixture_pin.rs"]
+mod fixture_pin;
 use atm_mcp::{catalog, tools};
 use common::*;
 use serde_json::{json, Value};
@@ -72,8 +74,12 @@ fn e2e_chain_3_status() {
     let operation = env_hex("ATM_E2E_OPERATION_ID", 32);
     let receipt = env_hex("ATM_E2E_RECEIPT_DIGEST", 64);
     // CR-04: read from the disposable root through the shared reader core, in this process (the real profile is never read).
-    let base = std::path::PathBuf::from(std::env::var_os("ATM_E2E_DISPOSABLE_ROOT").expect("ATM_E2E_DISPOSABLE_ROOT"));
-    let read = || atm_mcp::snapshot_reader::read_file_under(&base, atm_mcp::snapshot_reader::EvidenceFile::ProposalStatus, &mut |_| {});
+    // R3.3 (R31-01): BOUND to the native root and application-folder identities in the pin (see `common/fixture_pin.rs`).
+    let base = fixture_pin::root_from_env();
+    let bound = fixture_pin::load_from_env().expect("the fixture pin");
+    let read = || {
+        atm_mcp::snapshot_reader::read_file_under_bound(&base, atm_mcp::snapshot_reader::EvidenceFile::ProposalStatus, &bound, &mut |_| {})
+    };
     let now = atm_mcp::snapshot_reader::now_unix();
     let ask = |digest: &str| {
         let args = json!({"proposalDigest": digest});

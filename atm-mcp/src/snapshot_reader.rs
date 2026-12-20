@@ -154,15 +154,85 @@ pub fn read_under_observed(base: &Path, observe: &mut dyn FnMut(&'static str)) -
     read_file_under(base, EvidenceFile::CheckpointSnapshot, observe)
 }
 
+/// R3.3 (R31-01): the NATIVE identity of an opened folder, in the two-number form the desktop test setup records in its fixture pin
+/// (Windows: volume serial + 64-bit file index of `BY_HANDLE_FILE_INFORMATION`; macOS: `st_dev` + `st_ino`). Never a path, never a name.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderId {
+    pub volume: u64,
+    pub object: u64,
+}
+
+/// R3.3 (R31-01): what a disposable fixture expects: the identity of its root folder (`base`) and of its application folder. The values come
+/// from the fixture pin, which the CI test setup writes OUTSIDE the root. Test seam only: no tool, no environment variable and no argument
+/// of the server can supply it.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundFixture {
+    pub root: FolderId,
+    pub app: FolderId,
+}
+
 /// The one algorithm for every evidence file (RT-02 steps 1 to 5). `which` only selects the fixed file name in the checked folder.
 #[doc(hidden)]
 pub fn read_file_under(base: &Path, which: EvidenceFile, observe: &mut dyn FnMut(&'static str)) -> Result<Vec<u8>, ReadFailure> {
+    read_file_core(base, which, None, observe)
+}
+
+/// R3.3 (R31-01): the same algorithm, bound to a disposable fixture. The root folder and the application folder are opened by the normal
+/// handle walk; their NATIVE identities are read from THOSE open handles and compared with `bound` BEFORE anything below them is opened. The
+/// walk then goes on from the same handles (no second open by name), so a root or an application folder that was replaced by another plain
+/// folder cannot satisfy the read, even when the replacement holds a valid-looking file. A mismatch is `PathRefused`, and `observe` is told
+/// `"fixture-root-mismatch"` or `"fixture-app-mismatch"` first, so a test can tell it from every other refusal. After the checks `observe`
+/// receives `"fixture-identity-verified"`.
+#[doc(hidden)]
+pub fn read_file_under_bound(
+    base: &Path,
+    which: EvidenceFile,
+    bound: &BoundFixture,
+    observe: &mut dyn FnMut(&'static str),
+) -> Result<Vec<u8>, ReadFailure> {
+    read_file_core(base, which, Some(bound), observe)
+}
+
+/// R3.3 (R31-01) TEST SEAM: the identities a fixture pin would hold for `base`, captured with the SAME handle walk (no link followed). It lets
+/// the reader's own tests build a pin without a second, path-based identity API. The server never calls it.
+#[doc(hidden)]
+pub fn capture_fixture_ids(base: &Path) -> Result<BoundFixture, ReadFailure> {
+    if !base.is_absolute() {
+        return Err(ReadFailure::LocationUnavailable);
+    }
+    let (root, mut names) = os::split(base)?;
+    if names.is_empty() {
+        return Err(ReadFailure::PathRefused);
+    }
+    names.push(OsString::from(APP_FOLDER));
+    let mut dir = os::open_root(&root)?;
+    let mut ids = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        dir = os::open_child_dir(&dir, name, false)?;
+        if i + 2 >= names.len() {
+            ids.push(os::folder_id(&dir)?);
+        }
+    }
+    Ok(BoundFixture { root: ids[0], app: ids[1] })
+}
+
+fn read_file_core(
+    base: &Path,
+    which: EvidenceFile,
+    bound: Option<&BoundFixture>,
+    observe: &mut dyn FnMut(&'static str),
+) -> Result<Vec<u8>, ReadFailure> {
     let file_name = which.name();
     if !base.is_absolute() {
         return Err(ReadFailure::LocationUnavailable);
     }
     // Step 1: the base as a local root and plain names (no `..`, no UNC, no device path).
     let (root, mut names) = os::split(base)?;
+    if bound.is_some() && names.is_empty() {
+        return Err(ReadFailure::PathRefused); // a fixture root is a folder BELOW the volume root
+    }
     names.push(OsString::from(APP_FOLDER));
     names.push(OsString::from(SNAPSHOT_DIR));
 
@@ -176,6 +246,20 @@ pub fn read_file_under(base: &Path, which: EvidenceFile, observe: &mut dyn FnMut
             parent_volume = Some(os::handle_identity(&dir)?.volume);
         }
         dir = os::open_child_dir(&dir, name, i == last)?;
+        if let Some(b) = bound {
+            // R3.3: `names` ends with `<root>`, the application folder and the evidence folder (the last two were pushed above).
+            let (root_at, app_at) = (names.len() - 3, names.len() - 2);
+            if i == root_at || i == app_at {
+                let (want, event) = if i == root_at { (b.root, "fixture-root-mismatch") } else { (b.app, "fixture-app-mismatch") };
+                if os::folder_id(&dir)? != want {
+                    observe(event);
+                    return Err(ReadFailure::PathRefused);
+                }
+                if i == app_at {
+                    observe("fixture-identity-verified");
+                }
+            }
+        }
     }
 
     // Step 3: the evidence folder's owner-only protection.
@@ -251,7 +335,7 @@ struct Identity {
 // ---------------------------------------------------------------------------------------------------------------------
 #[cfg(windows)]
 mod os {
-    use super::{Identity, ReadFailure, OWNER_ONLY_SDDL};
+    use super::{FolderId, Identity, ReadFailure, OWNER_ONLY_SDDL};
     use std::ffi::{c_void, OsStr, OsString};
     use std::fs::File;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -285,12 +369,12 @@ mod os {
         _created: FileTime,
         _accessed: FileTime,
         written: FileTime,
-        _volume_serial: u32,
+        volume_serial: u32,
         size_high: u32,
         size_low: u32,
         links: u32,
-        _index_high: u32,
-        _index_low: u32,
+        index_high: u32,
+        index_low: u32,
     }
 
     /// FILE_ID_INFO: 64-bit volume serial number + 128-bit file id.
@@ -569,6 +653,15 @@ mod os {
         Ok(info)
     }
 
+    /// R3.3: the identity of an OPEN folder in the desktop's two-number form (BY_HANDLE_FILE_INFORMATION; same call the writer uses).
+    pub fn folder_id(f: &File) -> Result<FolderId, ReadFailure> {
+        let i = by_handle(f)?;
+        if i.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(ReadFailure::PathRefused);
+        }
+        Ok(FolderId { volume: u64::from(i.volume_serial), object: (u64::from(i.index_high) << 32) | u64::from(i.index_low) })
+    }
+
     pub fn is_local(f: &File) -> Result<bool, ReadFailure> {
         let mut info = DeviceInfo::default();
         let mut iosb = Iosb { status: 0, information: 0 };
@@ -775,7 +868,7 @@ mod owner_rule_tests {
 // ---------------------------------------------------------------------------------------------------------------------
 #[cfg(target_os = "macos")]
 mod os {
-    use super::{Identity, ReadFailure};
+    use super::{FolderId, Identity, ReadFailure};
     use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr, OsString};
     use std::fs::File;
     use std::os::unix::ffi::OsStrExt;
@@ -879,6 +972,15 @@ mod os {
         }
         // SAFETY: `fd` is a new descriptor owned only here; File closes it exactly once.
         Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// R3.3: the identity of an OPEN folder in the desktop's two-number form (`st_dev`, `st_ino`).
+    pub fn folder_id(f: &File) -> Result<FolderId, ReadFailure> {
+        let m = f.metadata().map_err(|_| ReadFailure::ReadFailed)?;
+        if !m.file_type().is_dir() {
+            return Err(ReadFailure::PathRefused);
+        }
+        Ok(FolderId { volume: m.dev(), object: m.ino() })
     }
 
     pub fn is_local(f: &File) -> Result<bool, ReadFailure> {
@@ -993,7 +1095,7 @@ mod os {
 // ---------------------------------------------------------------------------------------------------------------------
 #[cfg(not(any(windows, target_os = "macos")))]
 mod os {
-    use super::{Identity, ReadFailure};
+    use super::{FolderId, Identity, ReadFailure};
     use std::ffi::{OsStr, OsString};
     use std::fs::File;
     use std::path::{Path, PathBuf};
@@ -1019,6 +1121,9 @@ mod os {
         Err(ReadFailure::LocationUnavailable)
     }
     pub fn handle_identity(_: &File) -> Result<Identity, ReadFailure> {
+        Err(ReadFailure::LocationUnavailable)
+    }
+    pub fn folder_id(_: &File) -> Result<FolderId, ReadFailure> {
         Err(ReadFailure::LocationUnavailable)
     }
     pub fn is_local(_: &File) -> Result<bool, ReadFailure> {
