@@ -4,7 +4,16 @@ import { ErrorNotice, useLoad } from "./common";
 import {
   INSTALL_STATUS_HELP, changeLabel, formatTime, installStatusLabel, licenseLabel, platformLabel, resultLabel, rollbackStatusLabel,
 } from "../labels";
-import type { AppError, InstallAction, InstallPreview, InstallResult, ReceiptView, ToolState } from "../types";
+import type { AppError, InstallAction, InstallPreview, InstallResult, McpStatusView, ReceiptView, ToolState } from "../types";
+
+/** RT-07: plain words for the MCP status record state. */
+const MCP_STATUS_TEXT: Record<McpStatusView["write"], string> = {
+  WRITTEN: "yazıldı",
+  NOT_WRITTEN: "yazılmadı (önceki kayıt değişmedi)",
+  STATE_UNCERTAIN: "durumu belirsiz",
+  PREVIOUS_DISPLACED: "önceki kayıt yerinden çıktı; şu an kayıt olmayabilir",
+  NOT_WRITTEN_IN_THIS_BUILD: "bu derlemede yazılmaz",
+};
 
 /**
  * The installation workflow of one tool: status -> preview -> confirmation -> result -> installed details.
@@ -127,6 +136,14 @@ function PreviewView({
       <p className="small">{c.rollback.text}</p>
       <p className="small"><strong>Geri alınanlar:</strong> {c.rollback.undoes.join(", ")}. <strong>Geri alınmayanlar:</strong> {c.rollback.doesNotUndo.join(", ")}.</p>
 
+      {c.mcpProposalDigest && (
+        <p className="small" role="note" aria-label="MCP önerisi">
+          Yapay zekâ önerisi: <strong>{c.action === "uninstall" ? "KALDIRMA" : "KURULUM"}</strong> · <code>{c.entryId}</code> · {c.platformTarget}{" "}
+          (öneri özeti <code>{shortDigest(c.mcpProposalDigest)}</code>). Özet yalnızca önerinin bu araç, işlem ve platform için hazırlandığını gösterir;
+          bir güvenlik veya doğruluk denetimi değildir ve hiçbir şeyi onaylamaz. Kararı yalnızca siz verirsiniz.
+        </p>
+      )}
+
       <h4>Bu onay nedir?</h4>
       <p className="small" role="note">{c.consentStatement}</p>
 
@@ -156,6 +173,12 @@ function ResultView({ result, onClose, onDetails }: { result: InstallResult; onC
       <h3 id="h-result">Sonuç: {resultLabel(result.outcome)}</h3>
       <p role="status" className={ok ? "ok-text" : "bad-text"}>{ok ? "✓" : "✕"} {result.message}</p>
       {!result.auditRecorded && <p className="small bad-text" role="note">Bu cevabın denetim kaydı yazılamadı; gerçek durum ve makbuz doğrudur.</p>}
+      {result.mcpStatus && (
+        <p className="small" role="note">
+          MCP durum kaydı: {MCP_STATUS_TEXT[result.mcpStatus.write]} (işlem kimliği {result.mcpStatus.operationId}). Bu kayıt imzasız bir masaüstü
+          bildirimidir; aynı kullanıcının başka bir programı da yazabilir. Bir yetki değildir.
+        </p>
+      )}
       {result.code && <p className="small muted">Kod: <code>{result.code}</code></p>}
       {result.receipt && (<><h4>Makbuz</h4><Receipt r={result.receipt} /></>)}
       {result.rollback && (
@@ -241,6 +264,7 @@ export function InstallPanel({ entryId, state, onChanged }: { entryId: string; s
   const [view, setView] = useState<View>({ kind: "idle" });
   const [error, setError] = useState<AppError | null>(null);
   const [recovery, setRecovery] = useState("");
+  const [mcpDigest, setMcpDigest] = useState("");
   const openOffer = useRef<string | null>(null);
   openOffer.current = view.kind === "preview" ? view.preview.offerId : null;
 
@@ -253,7 +277,10 @@ export function InstallPanel({ entryId, state, onChanged }: { entryId: string; s
     setError(null);
     setRecovery("");
     try {
-      const preview = await api.prepareInstall(entryId, action);
+      const carried = mcpDigest.trim();
+      // a carried digest is used for exactly one preview attempt: a later install/remove never re-uses it silently
+      setMcpDigest("");
+      const preview = await api.prepareInstall(entryId, action, carried === "" ? undefined : carried);
       setView({ kind: "preview", preview });
       onChanged();
     } catch (e) {
@@ -292,7 +319,7 @@ export function InstallPanel({ entryId, state, onChanged }: { entryId: string; s
       const r = await api.recoverInstallations();
       setRecovery(
         r.examined
-          ? `Denetlendi: ${r.rolledBack} işlem geri alındı, ${r.rolledForward} işlem tamamlandı, ${r.needsAttention} işlem hâlâ dikkat gerektiriyor; ${r.auditReconciled} eksik denetim kaydı makbuzdan yeniden kuruldu, ${r.auditUnreconciled} kayıt kurulamadı.${r.notes.length ? " " + r.notes.join(" ") : ""}`
+          ? `Denetlendi: ${r.rolledBack} işlem geri alındı, ${r.rolledForward} işlem tamamlandı, ${r.needsAttention} işlem hâlâ dikkat gerektiriyor; ${r.auditReconciled} eksik denetim kaydı makbuzdan yeniden kuruldu, ${r.auditUnreconciled} kayıt kurulamadı; ${r.approvalsWithoutOutcome} onayın sonucu kaydedilmemiş.${r.notes.length ? " " + r.notes.join(" ") : ""}`
           : "Denetlenecek bir şey yoktu.",
       );
     } catch (e) {
@@ -334,6 +361,15 @@ export function InstallPanel({ entryId, state, onChanged }: { entryId: string; s
       )}
       {view.kind === "details" && <DetailsView entryId={entryId} onClose={() => setView({ kind: "idle" })} />}
 
+      {idle && (canOpenInstall || canOpenRemoval) && (
+        <p className="small">
+          <label>
+            MCP öneri özeti (isteğe bağlı){" "}
+            <input type="text" value={mcpDigest} onChange={(e) => setMcpDigest(e.target.value)} spellCheck={false} autoComplete="off" maxLength={200} size={66} />
+          </label>{" "}
+          <span className="muted">Bir yapay zekâ istemcisinin <code>atm_install_proposal_v1</code> önerisindeki <code>proposalDigest</code> değeri. Boş bırakılabilir; öneri hiçbir şeyi onaylamaz.</span>
+        </p>
+      )}
       {idle && (
         <p className="actions">
           {canOpenInstall && <button type="button" onClick={() => open("install")}>Kurulum önizlemesini aç</button>}

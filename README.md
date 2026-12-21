@@ -23,6 +23,18 @@ Bu proje bir kullanıcı (programcı olmayan bir kişi) tarafından, bağımsız
 | Etkinlik ve denetim | Zincirleme (hash) denetim kaydı, sağlık kontrolleri, tanılama | Gizli değerleri saklamaz |
 | Ayarlar | Tema, sistem tepsisi, kullanıcı kontrollü otomatik başlatma | — |
 
+## MCP sunucusu (`atm-mcp/`, prototip)
+
+`atm-mcp/` ayrı, salt okunur bir yerel stdio MCP sunucusudur. Bir MCP istemcisi (ör. Claude Code, Codex) onu alt süreç olarak başlatır.
+Yedi araç sunar: katalog arama ve künye, çalışma zamanı bilgisi, iki checkpoint özeti, kurulum önerisi (her zaman `BLOCKED`) ve öneri
+durum kaydı. Hiçbir şey kurmaz, kaldırmaz veya onaylamaz; ağa bağlanmaz; yalnızca iki sabit yerel kanıt dosyasını okur. Bu dosyaları aynı
+kullanıcıyla çalışan her program yazabilir; bu yüzden sonuçları doğrulanmamış masaüstü raporudur. Durum: yalnızca inceleme dalındaki CI'da
+derlenip sınandı; imzasız, yayınlanmamış, gerçek bir istemciyle denenmemiş.
+
+- Ne yapar, sınırları: [`atm-mcp/README.md`](atm-mcp/README.md)
+- Derleme, SHA-256 ve istemciye elle kayıt: [`docs/mcp60/MCP_PACKAGING_AND_HOST_SETUP.md`](docs/mcp60/MCP_PACKAGING_AND_HOST_SETUP.md)
+- Durum aracı v1 → v2 değişikliği: [`docs/mcp60/MCP_STATUS_V1_TO_V2_MIGRATION.md`](docs/mcp60/MCP_STATUS_V1_TO_V2_MIGRATION.md)
+
 ## Henüz yapamadıkları
 
 - Araç kurma, kaldırma, güncelleme, sürüm sorgulama, geri alma — **hiçbiri yok**.

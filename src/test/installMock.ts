@@ -73,9 +73,9 @@ export const makePreview = (m: InstallMock, entryId: string, action: InstallActi
   };
 };
 
-export const refused = (code: string, message: string): InstallResult => ({ outcome: "refused", auditRecorded: true, action: null, entryId: null, version: null, code, message, receipt: null, rollback: null, state: null });
+export const refused = (code: string, message: string): InstallResult => ({ outcome: "refused", auditRecorded: true, action: null, entryId: null, version: null, code, message, receipt: null, rollback: null, state: null, mcpStatus: null });
 
-const receipt = (action: "install" | "uninstall") => ({ txnId: `txn-${"a".repeat(32)}`, action, version: "1.0.0", completedAt: "2027-01-01T12:00:00Z", artifactSha256: action === "install" ? SHA : null, kept: ["user_data"] });
+const receipt = (action: "install" | "uninstall") => ({ txnId: `txn-${"a".repeat(32)}`, action, version: "1.0.0", completedAt: "2027-01-01T12:00:00Z", artifactSha256: action === "install" ? SHA : null, kept: ["user_data"], receiptDigest: "c".repeat(64) });
 
 export function installCommand(b: { entries: { entryId: string; removedAt: string | null }[]; install: InstallMock }, cmd: string, args?: Record<string, unknown>): { handled: boolean; value?: unknown } {
   const m = b.install;
@@ -87,14 +87,20 @@ export function installCommand(b: { entries: { entryId: string; removedAt: strin
   switch (cmd) {
     case "list_install_states": return { handled: true, value: b.entries.filter((e) => e.removedAt === null).map((e) => stateOf(e.entryId)) };
     case "prepare_install": {
-      const r = args?.request as { entryId: string; action: InstallAction };
+      const r = args?.request as { entryId: string; action: InstallAction; mcpProposalDigest?: string };
       const s = m.states.get(r.entryId) ?? incompleteState(r.entryId);
       if ((r.action === "install" && !s.canInstall) || (r.action === "uninstall" && !s.canRemove)) {
         throw { code: "INSTALL_NOT_AVAILABLE", message: "Bu araç için kurulum yapılamaz: doğrulama tamamlanmadı." };
       }
       // a newer preview for the same tool replaces the older one
       for (const [k, o] of m.offers) if (o.entryId === r.entryId) m.offers.delete(k);
-      return { handled: true, value: makePreview(m, r.entryId, r.action) };
+      const p = makePreview(m, r.entryId, r.action);
+      // the real backend refuses a digest that is not its own recomputation; the mock accepts only the shape and echoes it
+      if (r.mcpProposalDigest !== undefined) {
+        if (!/^[0-9a-f]{64}$/.test(r.mcpProposalDigest)) throw { code: "INSTALL_MCP_PROPOSAL_MISMATCH", message: "MCP önerisi bu önizlemeyle eşleşmiyor." };
+        p.content.mcpProposalDigest = r.mcpProposalDigest;
+      }
+      return { handled: true, value: p };
     }
     case "cancel_install": {
       const id = (args?.request as { offerId: string }).offerId;
@@ -115,9 +121,9 @@ export function installCommand(b: { entries: { entryId: string; removedAt: strin
         return { handled: true, value: forced };
       }
       if (offer.action === "install") {
-        return done(toolState(offer.entryId, "installed_verified"), { outcome: "completed", auditRecorded: true, action: "install", entryId: offer.entryId, version: "1.0.0", code: null, message: "Kurulum tamamlandı ve doğrulandı. Hiçbir program çalıştırılmadı.", receipt: receipt("install"), rollback: null, state: null });
+        return done(toolState(offer.entryId, "installed_verified"), { outcome: "completed", auditRecorded: true, action: "install", entryId: offer.entryId, version: "1.0.0", code: null, message: "Kurulum tamamlandı ve doğrulandı. Hiçbir program çalıştırılmadı.", receipt: receipt("install"), rollback: null, state: null, mcpStatus: null });
       }
-      return done(toolState(offer.entryId, "removed"), { outcome: "completed", auditRecorded: true, action: "uninstall", entryId: offer.entryId, version: "1.0.0", code: null, message: "Kaldırma tamamlandı. Aracın kendi kullanıcı verisine dokunulmadı.", receipt: receipt("uninstall"), rollback: null, state: null });
+      return done(toolState(offer.entryId, "removed"), { outcome: "completed", auditRecorded: true, action: "uninstall", entryId: offer.entryId, version: "1.0.0", code: null, message: "Kaldırma tamamlandı. Aracın kendi kullanıcı verisine dokunulmadı.", receipt: receipt("uninstall"), rollback: null, state: null, mcpStatus: null });
     }
     case "get_installed_details": {
       const id = String(args?.entryId);
@@ -135,7 +141,7 @@ export function installCommand(b: { entries: { entryId: string; removedAt: strin
     }
     case "recover_installations": {
       for (const [id, s] of m.states) if (s.status === "failed_needs_attention") m.states.set(id, toolState(id, "available"));
-      return { handled: true, value: { examined: true, auditReconciled: m.auditReconciled, auditUnreconciled: 0, rolledBack: 1, rolledForward: 0, needsAttention: 0, notes: [] } };
+      return { handled: true, value: { examined: true, auditReconciled: m.auditReconciled, auditUnreconciled: 0, approvalsWithoutOutcome: 0, rolledBack: 1, rolledForward: 0, needsAttention: 0, notes: [] } };
     }
     default: return { handled: false };
   }

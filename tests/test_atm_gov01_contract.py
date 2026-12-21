@@ -30,8 +30,8 @@ class FrontendOnly(unittest.TestCase):
             self.assertNotIn("checkpoint-view", path.read_text(encoding="utf-8"), str(path))
         perms = json.loads(read("src-tauri/capabilities/default.json"))["permissions"]
         # ATM-GOV-02 P2B (owner-authorized): exactly ONE permission may name a checkpoint, the one for the user-initiated GitHub CI assessment command.
-        self.assertEqual([p for p in perms if "checkpoint" in p], ["allow-assess-atm-checkpoint"])
-        for p in [p for p in perms if p != "allow-assess-atm-checkpoint"]:
+        self.assertEqual([p for p in perms if "checkpoint" in p], ["allow-assess-atm-checkpoint", "allow-export-atm-checkpoint-snapshot"])  # + MCP #60 S2-C1b export (master order 2026-12-08)
+        for p in [p for p in perms if p not in ("allow-assess-atm-checkpoint", "allow-export-atm-checkpoint-snapshot")]:
             self.assertIsNone(re.search(r"fs|shell|http|opener|dialog|clipboard|process|os:|path|window|checkpoint", p, re.I), p)  # (the pre-existing catalog command permission "allow-preview-github-url" is not new)
         names = sorted(p.name for p in (ROOT / "src-tauri" / "migrations").glob("*.sql"))
         self.assertEqual(len(names), 11)  # AGENT-02 (Issue #53, owner-approved) appended exactly one migration (0011)

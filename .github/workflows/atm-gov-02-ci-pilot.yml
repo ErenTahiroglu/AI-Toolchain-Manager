@@ -15,8 +15,13 @@ on:
         description: "Target ATM CI run attempt"
         required: false
         default: "1"
-  push:
-    branches: [development]
+      publish_assessment_artifact:
+        description: "Upload the pilot assessment as an artifact (default false)"
+        type: boolean
+        default: false
+  # C1 (round 3.1): the automatic development-push trigger and the commit-message marker `[pilot-opt-in]` are REMOVED. No push, merge or
+  # commit message can start this workflow or authorize an upload. It runs only by a manual dispatch. The upload step below is also off by
+  # default: it needs the dispatch input `publish_assessment_artifact` to be true.
 
 permissions:
   contents: read
@@ -25,8 +30,8 @@ permissions:
 jobs:
   ece-pilot:
     name: ECE ATM CI Evidence Pilot
-    # Run if manually dispatched OR if explicitly opted-in via commit message
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[pilot-opt-in]')
+    # Manual dispatch only (C1). No commit message authorizes a run.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
 
     steps:
@@ -252,6 +257,7 @@ jobs:
           "
 
       - name: Upload Pilot Assessment Artifact
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_assessment_artifact == true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: atm-gov-02-pilot-assessment

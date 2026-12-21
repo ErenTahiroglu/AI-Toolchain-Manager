@@ -36,6 +36,9 @@ mod commands;
 mod config02c_support;
 #[cfg(test)]
 mod config_txn;
+mod confirmation_policy;
+#[cfg(test)]
+mod confirmation_policy_tests;
 mod consent;
 mod crash;
 mod db;
@@ -43,6 +46,10 @@ mod device_trust;
 mod diagnostics;
 mod discovery;
 mod discovery_probe;
+#[cfg(test)]
+mod e2e_disposable;
+#[cfg(test)]
+mod e2e_guard;
 mod ece_ci;
 mod ece_ci_live;
 #[cfg(test)]
@@ -52,6 +59,7 @@ mod ece_ci_serialization_tests;
 #[cfg(test)]
 mod ece_ci_tests;
 mod error;
+mod evidence_location;
 mod gate;
 mod github_url;
 mod health;
@@ -60,7 +68,19 @@ mod lifecycle;
 mod managed_fs;
 mod managed_fs_probe;
 mod managed_root;
+mod mcp_export;
+#[cfg(test)]
+mod mcp_export_tests;
+mod mcp_proposal;
+#[cfg(test)]
+mod mcp_proposal_tests;
 mod mcp_read;
+mod mcp_snapshot;
+#[cfg(test)]
+mod mcp_snapshot_tests;
+mod mcp_status;
+#[cfg(test)]
+mod mcp_status_tests;
 mod os_approval;
 mod os_hello;
 mod pilot_allowance;
@@ -110,6 +130,16 @@ fn resolve_data_dir(app: &AppHandle) -> Result<PathBuf, BoxError> {
         return Ok(PathBuf::from(dir));
     }
     Ok(app.path().app_data_dir()?)
+}
+
+/// S2-C1b: the folder that holds `mcp-evidence/`, with its CR-08 mode. With `ATM_DATA_DIR` (tests, CI) it is that isolation folder and
+/// the mode is `Isolated` (the MCP reader cannot see it); otherwise the OS per-user, NON-roaming local app-data folder (Windows
+/// `FOLDERID_LocalAppData`, macOS Application Support), which is where the MCP reader looks. `None` (no folder) makes every export fail
+/// closed; there is no fallback.
+fn resolve_evidence_anchor(app: &AppHandle) -> (Option<PathBuf>, evidence_location::LocationMode) {
+    // RT-02: the per-user contract shared with the MCP reader (no environment variable), + the bundle identifier.
+    let native = evidence_location::per_user_local_base().map(|base| base.join(&app.config().identifier));
+    evidence_location::choose_anchor(std::env::var_os("ATM_DATA_DIR"), native)
 }
 
 fn audit_event(conn: &rusqlite::Connection, outcome: &'static str, check_id: &'static str, code: Option<&'static str>) {
@@ -187,6 +217,7 @@ fn setup(app: &mut tauri::App) -> Result<(), BoxError> {
         last_report: Mutex::new(None),
         ui_error_count: AtomicU32::new(0),
         ci_assess_in_flight: Arc::new(AtomicBool::new(false)),
+        ci_export: mcp_export::ExportService::with_location(resolve_evidence_anchor(app.handle())),
         install,
     });
     let state = app.state::<AppState>();
@@ -291,6 +322,7 @@ pub fn run() {
             commands::set_startup_enabled,
             commands::report_ui_error,
             commands::assess_atm_checkpoint,
+            commands::export_atm_checkpoint_snapshot,
         ])
         .build(tauri::generate_context!());
 

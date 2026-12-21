@@ -269,6 +269,10 @@ pub struct PreviewContent {
     pub recipe_digest: String,
     pub effects_digest: String,
     pub consent_statement: String,
+    /// The MCP install proposal this preview was opened from, if any (MVP C bridge, [`crate::mcp_proposal`]). Bound into the preview
+    /// digest; omitted when absent, so a preview opened without a proposal keeps exactly its earlier digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_proposal_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -290,6 +294,8 @@ pub struct ReceiptView {
     pub completed_at: String,
     pub artifact_sha256: Option<String>,
     pub kept: Vec<String>,
+    /// RT-07: the receipt's own digest (`lifecycle::receipt_digest`), the value an MCP status record binds to.
+    pub receipt_digest: String,
 }
 
 fn receipt_view(r: &Receipt) -> ReceiptView {
@@ -300,6 +306,7 @@ fn receipt_view(r: &Receipt) -> ReceiptView {
         completed_at: r.completed_at.clone(),
         artifact_sha256: r.artifact_sha256.clone(),
         kept: r.kept.clone(),
+        receipt_digest: r.receipt_digest.clone(),
     }
 }
 
@@ -339,6 +346,8 @@ pub struct InstallResult {
     pub receipt: Option<ReceiptView>,
     pub rollback: Option<RollbackOutcome>,
     pub state: Option<ToolState>,
+    /// RT-07: only for a confirmation of a preview that carried an MCP proposal: what happened to the MCP status record. `None` otherwise.
+    pub mcp_status: Option<crate::mcp_status::McpStatusView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -383,6 +392,9 @@ pub struct RecoverySummary {
     pub audit_reconciled: u32,
     /// Committed operations whose audit row is still missing and could not be reconstructed.
     pub audit_unreconciled: u32,
+    /// RT-09: confirmations on record (`approve`/`passed`) with NO outcome row and NO committed receipt. The audit trail cannot say
+    /// whether anything happened; nothing is fabricated, each one is reported.
+    pub approvals_without_outcome: u32,
     pub rolled_back: u32,
     pub rolled_forward: u32,
     pub needs_attention: u32,
@@ -396,6 +408,17 @@ pub struct RecoverySummary {
 pub struct PrepareRequest {
     pub entry_id: String,
     pub action: Action,
+}
+
+/// What the `prepare_install` command accepts: the prepare request plus, optionally, the digest of an MCP install proposal that the
+/// person carried over from an MCP host. It is checked against the desktop's own recomputation; it never opens or confirms anything.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PrepareCommandRequest {
+    pub entry_id: String,
+    pub action: Action,
+    #[serde(default)]
+    pub mcp_proposal_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -475,6 +498,10 @@ fn refusal_text(code: &str) -> String {
         "consent_superseded" => "Bu araç için daha yeni bir önizleme açıldı; eskisi geçersiz.",
         "consent_preview_changed" => "Onaylanan önizleme, uygulamanın elindeki önizlemeyle aynı değil. Hiçbir şey yapılmadı.",
         "consent_not_acknowledged" => "Açık onay verilmedi. Hiçbir şey yapılmadı.",
+        "confirmation_policy_denied" => "Onay ilkesi bu işleme izin vermedi. Hiçbir şey yapılmadı. Önizlemeyi yeniden açın.",
+        "mcp_proposal_bad_shape" | "mcp_proposal_unsupported_operation" | "mcp_proposal_mismatch" | "mcp_proposal_not_proposable" => {
+            "MCP önerisi bu önizlemeyle eşleşmiyor (başka araç, işlem, katalog verisi veya platform). Hiçbir şey önerilmedi ve yapılmadı."
+        }
         "preview_stale" => {
             "Önizlemeden sonra bir şey değişti (tarif, kayıt, kurulu durum veya dosyalar). Hiçbir şey yapılmadı; önizlemeyi yeniden açın."
         }
@@ -515,6 +542,13 @@ fn upper(code: &str) -> String {
 // The service
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// T8 isolation (round 3): the two facts that `policy_gate` hands to the confirmation policy engine. They are stated ONCE, here, and are not
+/// attestations. See `docs/mcp60/T8_ISOLATION_AND_DEFERRED.md` and the doc comment of `policy_gate`.
+/// The person's acknowledgement of one offer reached this process. NOT a native OS confirmation; no provenance.
+const GATE_PER_OPERATION_ACKNOWLEDGED: bool = true;
+/// This gate handles the synthetic flow only. Real operations are closed separately (`production_adapter_not_enabled`).
+const GATE_REAL_OPERATION: bool = false;
+
 type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 #[cfg(test)]
 pub(crate) type FaultHook = Arc<dyn Fn(crate::lifecycle::Point) -> Option<crate::lifecycle::Fault> + Send + Sync>;
@@ -527,8 +561,15 @@ pub struct InstallService {
     /// Tools this process is working on right now (so "installing" is told from "left unfinished by a crash").
     busy: Mutex<HashSet<String>>,
     last: Mutex<HashMap<String, InstallResult>>,
+    /// T8: the confirmation policy. Until onboarding and storage exist (not built in this round) it is the in-memory D1 default, which is
+    /// what this flow always did: one explicit acknowledgement of the offer for every operation (not a native, attested confirmation).
+    policy: Mutex<crate::confirmation_policy::Record>,
     #[cfg(test)]
     pub(crate) fault: Option<FaultHook>,
+    /// RT-07 (review B1): where the MCP status record may be written. It exists in TEST builds only; every other build answers
+    /// `NOT_WRITTEN_IN_THIS_BUILD` (see [`InstallService::mcp_status_target`]).
+    #[cfg(test)]
+    pub(crate) mcp_status_target: Option<crate::mcp_status::Target>,
 }
 
 struct BusyGuard<'a> {
@@ -618,8 +659,11 @@ impl InstallService {
             clock,
             busy: Mutex::new(HashSet::new()),
             last: Mutex::new(HashMap::new()),
+            policy: Mutex::new(Self::default_policy()),
             #[cfg(test)]
             fault: None,
+            #[cfg(test)]
+            mcp_status_target: None,
         }
     }
 
@@ -630,6 +674,52 @@ impl InstallService {
 
     fn now(&self) -> DateTime<Utc> {
         (self.clock)()
+    }
+
+    /// T8: the built-in starting policy is D1 Standard. It is NOT a recorded choice of the person: no onboarding dialog, no stored record and
+    /// no D0 or D2 selection exist yet (see `docs/mcp60/T8_ISOLATION_AND_DEFERRED.md`). `Origin::LocalHuman` appears here ONLY because the
+    /// engine demands an origin to start from `Missing`; the flow never creates a D0 grant and never changes a mode. A failure here is fail-closed.
+    fn default_policy() -> crate::confirmation_policy::Record {
+        use crate::confirmation_policy::{onboard, Mode, Origin, Record};
+        onboard(&Record::Missing, Origin::LocalHuman, Mode::D1Standard).unwrap_or(Record::Corrupt)
+    }
+
+    /// T8: the policy decides before anything else is done for a confirmed offer.
+    ///
+    /// ISOLATION (round 3, owner-approved correction of a misleading classification). The two facts passed to the engine are named constants
+    /// ([`GATE_PER_OPERATION_ACKNOWLEDGED`], [`GATE_REAL_OPERATION`]) and are NOT attestations:
+    /// * `GATE_PER_OPERATION_ACKNOWLEDGED` means only that the person's explicit acknowledgement of THIS one offer reached this process through
+    ///   the confirm command. It is NOT a native OS confirmation and has no provenance (a same-user process could call the same command).
+    ///   Native confirmation provenance is deferred work. This gate therefore never grants anything the flow did not already allow.
+    /// * `GATE_REAL_OPERATION` is `false` because every real operation is closed elsewhere (`production_adapter_not_enabled`); this gate
+    ///   handles the synthetic flow only. It is not a license to run a real operation, and the closure below does not depend on it.
+    ///
+    /// The platform user verification does not exist yet, so D2 denies. No D0 grant can exist: the flow has no code that creates one.
+    fn policy_gate(&self, b: &Binding) -> Result<(), &'static str> {
+        use crate::confirmation_policy::{decide, Confirmation, Decision, Op, Request};
+        let op = match b.action {
+            Action::Install | Action::Update => Op::Install,
+            Action::Uninstall => Op::Remove,
+        };
+        let Ok(mut rec) = self.policy.lock() else { return Err("confirmation_policy_denied") };
+        let request = Request {
+            catalog_id: &b.tool_id,
+            operation: op,
+            now: self.now().timestamp(),
+            real_operation: GATE_REAL_OPERATION,
+            confirmation: Confirmation { per_operation_native: GATE_PER_OPERATION_ACKNOWLEDGED, platform_user_verification: false },
+        };
+        let outcome = decide(&rec, &request);
+        *rec = outcome.next;
+        match outcome.decision {
+            Decision::Allow(_) => Ok(()),
+            Decision::Deny(_) => Err("confirmation_policy_denied"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_policy_for_test(&self, rec: crate::confirmation_policy::Record) {
+        *self.policy.lock().unwrap() = rec;
     }
 
     // ---- identity and the manager's folder ----------------------------------------------------------------------------
@@ -874,6 +964,52 @@ impl InstallService {
             }
         }
         Ok(gap)
+    }
+
+    /// RT-09: `(approval reference, tool)` of every recorded confirmation that has no `install`/`uninstall` row with the same approval
+    /// reference. `Err` = the audit trail itself cannot be read.
+    fn approvals_without_outcome(conn: &Connection) -> Result<Vec<(String, String)>, ()> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT json_extract(a.record_json, '$.approvalReference'), json_extract(a.record_json, '$.toolId') FROM audit_events a
+                  WHERE json_extract(a.record_json, '$.eventType') = 'approve' AND json_extract(a.record_json, '$.outcome') = 'passed'
+                    AND json_extract(a.record_json, '$.checkId') IN ('install-confirmation', 'install-confirmation-mcp-proposal')
+                    AND json_extract(a.record_json, '$.approvalReference') IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM audit_events o
+                          WHERE json_extract(o.record_json, '$.eventType') IN ('install', 'uninstall')
+                            AND json_extract(o.record_json, '$.approvalReference') = json_extract(a.record_json, '$.approvalReference'))
+                  ORDER BY a.rowid",
+            )
+            .map_err(|_| ())?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default())))
+            .map_err(|_| ())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|_| ())
+    }
+
+    /// RT-09: reports each confirmation without an outcome row. One with a committed receipt is left to the receipt-based reconciliation;
+    /// `with_receipt == None` means the receipts could not be read, so every one is reported. A tool that this process is working on now
+    /// is skipped (its outcome row is not written yet).
+    fn note_approvals_without_outcome(
+        &self,
+        pending: &Result<Vec<(String, String)>, ()>,
+        with_receipt: Option<&HashSet<String>>,
+        s: &mut RecoverySummary,
+    ) {
+        match pending {
+            Err(()) => s.notes.push(reason_text("audit_unavailable")),
+            Ok(list) => {
+                for (approval, tool) in list {
+                    if with_receipt.is_some_and(|set| set.contains(approval)) || self.is_busy_here(tool) {
+                        continue;
+                    }
+                    s.approvals_without_outcome += 1;
+                    s.notes.push(format!(
+                        "{tool}: bir onay kayıtlı, ancak sonucu kaydedilmemiş. İşlemin yapılıp yapılmadığı denetim kaydından bilinemez; yeni kayıt uydurulmadı."
+                    ));
+                }
+            }
+        }
     }
 
     fn is_busy_here(&self, tool: &str) -> bool {
@@ -1181,6 +1317,7 @@ impl InstallService {
             recipe_digest: r.valid.digest().to_string(),
             effects_digest: r.valid.permissions_digest(),
             consent_statement: Self::consent_statement(action),
+            mcp_proposal_digest: None,
         };
         // the connection is only needed for the computer identity, which is part of what is bound
         let _ = conn;
@@ -1192,19 +1329,21 @@ impl InstallService {
         sha256_hex(&canonical_json(&serde_json::to_value(content).unwrap_or(serde_json::Value::Null)))
     }
 
-    /// Marks an answer whose own audit row could not be written, in plain words (the answer itself stands).
-    fn unrecorded(mut r: InstallResult, recorded: bool) -> InstallResult {
+    /// RT-09: sets `audit_recorded` to what really happened to the answer's own audit row, and says it in plain words when the row
+    /// could not be written (the answer itself stands).
+    fn with_row(mut r: InstallResult, recorded: bool) -> InstallResult {
+        r.audit_recorded = recorded;
         if !recorded {
-            r.audit_recorded = false;
             r.message.push_str(" Bu cevabın denetim kaydı YAZILAMADI.");
         }
         r
     }
 
+    /// A refusal. RT-09: it claims NO audit row (`audit_recorded: false`); a caller that writes the row says so through [`Self::with_row`].
     fn refuse(code: &str, action: Option<Action>, entry: Option<&str>) -> InstallResult {
         InstallResult {
             outcome: "refused".to_string(),
-            audit_recorded: true,
+            audit_recorded: false,
             action,
             entry_id: entry.map(str::to_string),
             version: None,
@@ -1213,6 +1352,7 @@ impl InstallService {
             receipt: None,
             rollback: None,
             state: None,
+            mcp_status: None,
         }
     }
 
@@ -1224,7 +1364,16 @@ impl InstallService {
     }
 
     /// Opens an installation (or removal) preview and the offer its confirmation is bound to. It changes nothing.
+    /// [`Self::prepare_with_proposal`] without a proposal (the tests' entry point; the command always goes through the other one).
+    #[cfg(test)]
     pub fn prepare(&self, conn: &Connection, req: &PrepareRequest) -> AppResult<InstallPreview> {
+        self.prepare_with_proposal(conn, req, None)
+    }
+
+    /// [`Self::prepare`], optionally bound to a carried MCP proposal digest (MVP C bridge). A digest that is not the desktop's own
+    /// recomputation for the resolved entry, action, catalog data and platform refuses the preview; a matching one becomes part of the
+    /// preview content and of the consent binding.
+    pub fn prepare_with_proposal(&self, conn: &Connection, req: &PrepareRequest, mcp: Option<&str>) -> AppResult<InstallPreview> {
         if !matches!(req.action, Action::Install | Action::Uninstall) {
             return Err(AppError::new("INSTALL_ACTION_UNSUPPORTED", "Bu sürümde yalnızca kurulum ve kaldırma desteklenir."));
         }
@@ -1235,6 +1384,10 @@ impl InstallService {
                 return Err(AppError::new("INSTALL_NOT_AVAILABLE", format!("{} ({first})", refusal_text("not_available"))));
             }
         };
+        if let Some(d) = mcp {
+            crate::mcp_proposal::check(d, &r.entry.entry_id, &r.entry.kind, &r.platform, req.action)
+                .map_err(|m| AppError::new("INSTALL_MCP_PROPOSAL_MISMATCH", refusal_text(m.code())))?;
+        }
         let rec = r.valid.recipe();
         let probe = self.probe(conn, &r)?;
         if let Some(code) = &probe.attention {
@@ -1269,7 +1422,8 @@ impl InstallService {
             check_artifact_for(&r.refs, &r.platform, &r.valid, &bytes)
                 .map_err(|e| AppError::new("INSTALL_ARTIFACT_REJECTED", refusal_text(txn_code(&e))))?;
         }
-        let content = self.assemble(conn, &r, req.action, &probe)?;
+        let mut content = self.assemble(conn, &r, req.action, &probe)?;
+        content.mcp_proposal_digest = mcp.map(str::to_string);
         let digest = Self::preview_digest(&content);
         let computer = Self::computer_id(conn)?;
         let ticket = self.book.open(
@@ -1286,6 +1440,7 @@ impl InstallService {
                 preview_digest: digest.clone(),
                 // a removal names the version it removes (the adapter records it as the version being replaced)
                 from_version: if req.action == Action::Uninstall { content.installed_version.clone() } else { None },
+                mcp_proposal_digest: content.mcp_proposal_digest.clone(),
             },
             self.now(),
         );
@@ -1335,21 +1490,50 @@ impl InstallService {
                     )
                 })
                 .unwrap_or(false);
-                return Self::unrecorded(Self::refuse(code, None, None), recorded);
+                return Self::with_row(Self::refuse(code, None, None), recorded);
             }
         };
         let b = grant.binding().clone();
+        // T8: the confirmation policy decides first. The offer is already used, so a denial needs a new preview.
+        if let Err(code) = self.policy_gate(&b) {
+            let recorded = Self::with_conn(db, |c| {
+                Self::audit(
+                    c,
+                    NewEvent::plain("approve", "blocked", "install-confirmation", Some(leak(upper(code))), "human-review", "user"),
+                )
+            })
+            .unwrap_or(false);
+            return Self::with_row(Self::refuse(code, Some(b.action), Some(&b.tool_id)), recorded);
+        }
+        let result = self.confirm_granted(db, grant, &b);
+        // RT-07: after the answer is final (and remembered), the MCP status record; it never changes the answer's outcome or audit flag
+        self.report_to_mcp(&b, result)
+    }
+
+    /// Steps 2 to 4 of [`Self::confirm`], for a consumed grant.
+    fn confirm_granted(&self, db: &Mutex<Option<Connection>>, grant: ConsentGrant, b: &Binding) -> InstallResult {
         let tool = b.tool_id.clone();
         // 2. one working request per tool in this process; a second one is refused before it touches anything
+        let busy_refusal = || {
+            // RT-09: the offer is already consumed; the refusal is on record when the database is available
+            let recorded = Self::with_conn(db, |c| {
+                Self::audit(c, NewEvent::plain("approve", "blocked", "install-confirmation", Some("BUSY"), "not-applicable", "adapter"))
+            });
+            match recorded {
+                Some(recorded) => Self::with_row(Self::refuse("busy", Some(b.action), Some(&tool)), recorded),
+                None => Self::refuse("busy", Some(b.action), Some(&tool)),
+            }
+        };
         let _busy = {
-            let Ok(mut set) = self.busy.lock() else { return Self::refuse("busy", Some(b.action), Some(&tool)) };
+            let Ok(mut set) = self.busy.lock() else { return busy_refusal() };
             if !set.insert(tool.clone()) {
-                return Self::refuse("busy", Some(b.action), Some(&tool));
+                drop(set);
+                return busy_refusal();
             }
             BusyGuard { set: &self.busy, tool: tool.clone() }
         };
         // 3. freshness and the Phase 3A approval, with the database (the grant is consumed here whatever the answer)
-        let prepared = Self::with_conn(db, |c| match self.verify_and_approve(c, grant, &b) {
+        let prepared = Self::with_conn(db, |c| match self.verify_and_approve(c, grant, b) {
             Ok(p) => Ok(p),
             Err(code) => {
                 let recorded = Self::audit(
@@ -1361,13 +1545,44 @@ impl InstallService {
         });
         let p = match prepared {
             Some(Ok(p)) => p,
-            Some(Err((code, recorded))) => return Self::unrecorded(Self::refuse(code, Some(b.action), Some(&tool)), recorded),
+            Some(Err((code, recorded))) => return Self::with_row(Self::refuse(code, Some(b.action), Some(&tool)), recorded),
             None => return Self::refuse("database_unavailable", Some(b.action), Some(&tool)),
         };
         // 4. apply (no database lock is held while the adapter works)
-        let result = self.apply(db, p, &b);
+        let result = self.apply(db, p, b);
         self.remember(&result);
         result
+    }
+
+    /// RT-07: the MCP status record of an MCP-bound confirmation (no selector: the answer is returned unchanged).
+    fn report_to_mcp(&self, b: &Binding, mut result: InstallResult) -> InstallResult {
+        if b.mcp_proposal_digest.is_none() {
+            return result;
+        }
+        let operation_id = uuid::Uuid::new_v4().simple().to_string();
+        let write = match self.mcp_status_target() {
+            None => crate::mcp_status::StatusWrite::NotWrittenInThisBuild,
+            Some(target) => match crate::mcp_status::input_for(b, &result, &operation_id)
+                .and_then(|input| crate::mcp_status::build(&input, self.now().timestamp()).ok())
+            {
+                Some(bytes) => crate::mcp_status::publish(Some(target), &bytes),
+                None => crate::mcp_status::StatusWrite::NotWritten,
+            },
+        };
+        result.mcp_status = Some(crate::mcp_status::McpStatusView { write, operation_id });
+        result
+    }
+
+    /// Test builds only can name a target; every other build has none.
+    fn mcp_status_target(&self) -> Option<&crate::mcp_status::Target> {
+        #[cfg(test)]
+        {
+            self.mcp_status_target.as_ref()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
     }
 
     fn remember(&self, r: &InstallResult) {
@@ -1398,10 +1613,17 @@ impl InstallService {
         if let Some(code) = Self::allowance_block(&probe, b.action, false) {
             return fail(code);
         }
-        let content = match self.assemble(conn, &r, b.action, &probe) {
+        let mut content = match self.assemble(conn, &r, b.action, &probe) {
             Ok(c) => c,
             Err(_) => return fail("preview_stale"),
         };
+        // the carried MCP proposal (if any) is recomputed from scratch too: another entry, kind, platform or catalog data is refused
+        if let Some(d) = &b.mcp_proposal_digest {
+            if crate::mcp_proposal::check(d, &r.entry.entry_id, &r.entry.kind, &r.platform, b.action).is_err() {
+                return fail("mcp_proposal_mismatch");
+            }
+        }
+        content.mcp_proposal_digest = b.mcp_proposal_digest.clone();
         // freshness: what would be previewed NOW must be what was confirmed
         if Self::preview_digest(&content) != b.preview_digest
             || r.plan.plan_id != b.plan_id
@@ -1448,9 +1670,16 @@ impl InstallService {
         };
         // MANDATORY: the affirmative confirmation is on record BEFORE the first filesystem change. If it cannot be written, nothing is applied
         // (the grant is spent: the person previews again once the audit trail works).
+        // MVP C bridge: a confirmation bound to an MCP proposal is recorded under its own check id, with the proposal digest in the
+        // (otherwise empty) evidence digest slot of this row, so the binding stays visible after the offer is gone. The closed Phase 0
+        // audit schema is unchanged.
+        let (check_id, evidence_digest) = match &b.mcp_proposal_digest {
+            Some(d) => ("install-confirmation-mcp-proposal", Some(d.clone())),
+            None => ("install-confirmation", None),
+        };
         let recorded = Self::audit(
             conn,
-            NewEvent::plain("approve", "passed", "install-confirmation", None, "human-review", "user").for_tool(
+            NewEvent::plain("approve", "passed", check_id, None, "human-review", "user").for_tool(
                 &rec.tool_id,
                 EventContext {
                     recipe_id: Some(rec.recipe_id.clone()),
@@ -1458,7 +1687,7 @@ impl InstallService {
                     approval_reference: Some(verified.approval().approval_id.clone()),
                     approved_recipe_digest: Some(r.valid.digest().to_string()),
                     artifact_digest: Some(rec.artifact.sha256.clone()),
-                    evidence_digest: None,
+                    evidence_digest,
                 },
             ),
         );
@@ -1468,10 +1697,45 @@ impl InstallService {
         Ok(Prepared { resolved: r, verified, bytes, grant, computer })
     }
 
+    /// RT-09: an exit AFTER the approval row was committed and BEFORE the transaction ran. Writes the terminal `blocked` outcome row
+    /// tied to that approval (when the database is available) and reports exactly whether it was written.
+    fn refuse_after_approval(
+        db: &Mutex<Option<Connection>>,
+        code: &str,
+        action: Action,
+        rec: &recipe::Recipe,
+        approval_id: &str,
+    ) -> InstallResult {
+        let event_type = if action == Action::Install { "install" } else { "uninstall" };
+        let ctx = EventContext {
+            recipe_id: Some(rec.recipe_id.clone()),
+            tool_version: Some(rec.version.clone()),
+            approval_reference: Some(approval_id.to_string()),
+            approved_recipe_digest: None,
+            artifact_digest: Some(rec.artifact.sha256.clone()),
+            evidence_digest: None,
+        };
+        let recorded = Self::with_conn(db, |conn| {
+            Self::audit(
+                conn,
+                NewEvent::plain(event_type, "blocked", "install-apply", Some(leak(upper(code))), "not-applicable", "adapter")
+                    .for_tool(&rec.tool_id, ctx),
+            )
+        })
+        .unwrap_or(false);
+        let mut r = Self::with_row(Self::refuse(code, Some(action), Some(&rec.tool_id)), recorded);
+        if !recorded {
+            r.message
+                .push_str(" Onay kaydı yazılmıştı; bu sonucun kaydı eksik. Kurtarma bunu 'sonucu kaydedilmemiş onay' olarak gösterir.");
+        }
+        r
+    }
+
     fn apply(&self, db: &Mutex<Option<Connection>>, p: Prepared, b: &Binding) -> InstallResult {
         let Prepared { resolved: r, verified, bytes, grant, computer } = p;
         let rec = r.valid.recipe().clone();
         let action = b.action;
+        let approved = verified.approval().approval_id.clone();
         // the manager's folder (created on the first installation)
         let opened = Self::with_conn(db, |conn| {
             if action == Action::Install {
@@ -1482,13 +1746,13 @@ impl InstallService {
         });
         let root = match opened {
             Some(Ok(root)) => root,
-            Some(Err(e)) => return Self::refuse(e.code(), Some(action), Some(&rec.tool_id)),
-            None => return Self::refuse("database_unavailable", Some(action), Some(&rec.tool_id)),
+            Some(Err(e)) => return Self::refuse_after_approval(db, e.code(), action, &rec, &approved),
+            None => return Self::refuse_after_approval(db, "database_unavailable", action, &rec, &approved),
         };
         let clock = &*self.clock;
         let adapter = match self.adapter(&root, &r.refs, &r.platform, clock) {
             Ok(a) => a,
-            Err(code) => return Self::refuse(code, Some(action), Some(&rec.tool_id)),
+            Err(code) => return Self::refuse_after_approval(db, code, action, &rec, &approved),
         };
         // the one-time rule (Phase 3D-5): the ONE installation is reserved, durably and atomically, right before the transaction starts (after the
         // mandatory approval row, after the folder is open): exactly one caller can win, and anything that does not end in a verified result keeps it
@@ -1503,7 +1767,7 @@ impl InstallService {
                     && pilot_allowance::reserve(conn, &sc, &verified.approval().approval_id).is_ok()
             });
             if won != Some(true) {
-                return Self::refuse("pilot_allowance_unavailable", Some(action), Some(&rec.tool_id));
+                return Self::refuse_after_approval(db, "pilot_allowance_unavailable", action, &rec, &approved);
             }
             reserved = true;
         }
@@ -1511,7 +1775,7 @@ impl InstallService {
         let outcome = match action {
             Action::Install => adapter.install_with_consent(&authority, grant, bytes.as_deref().unwrap_or(&[])),
             Action::Uninstall => adapter.uninstall_with_consent(&authority, grant),
-            Action::Update => return Self::refuse("not_available", Some(action), Some(&rec.tool_id)),
+            Action::Update => return Self::refuse_after_approval(db, "not_available", action, &rec, &approved),
         };
         let notices = self.sources.notices_for(&rec.tool_id, &rec.version).map(|n| n.digest());
         let ctx = |approval: &str| EventContext {
@@ -1550,6 +1814,7 @@ impl InstallService {
                 receipt: Some(receipt_view(&o.receipt)),
                 rollback: None,
                 state: None,
+                mcp_status: None,
             },
             Err(TxnError::Failed { code, rollback }) => InstallResult {
                 audit_recorded: true,
@@ -1570,6 +1835,7 @@ impl InstallService {
                 receipt: None,
                 rollback: Some(rollback_outcome(&rollback)),
                 state: None,
+                mcp_status: None,
             },
             Err(TxnError::Refused(code)) => {
                 InstallResult { code: Some(code.to_string()), ..Self::refuse(code, Some(action), Some(&rec.tool_id)) }
@@ -1675,8 +1941,9 @@ impl InstallService {
             }
             _ => {}
         }
+        // RT-09: the flag says what happened to THIS answer's outcome row, for successes and refusals alike
+        result.audit_recorded = recorded;
         if !recorded {
-            result.audit_recorded = false;
             if result.outcome == "completed" {
                 // the operation HAPPENED and is verified; only its audit outcome is missing: say exactly that, never "fully audited"
                 result.outcome = "needs_attention".to_string();
@@ -1871,12 +2138,15 @@ impl InstallService {
             examined: false,
             audit_reconciled: 0,
             audit_unreconciled: 0,
+            approvals_without_outcome: 0,
             rolled_back: 0,
             rolled_forward: 0,
             needs_attention: 0,
             notes: vec![],
         };
+        let pending = Self::approvals_without_outcome(conn);
         if Self::root_row(conn, &computer)?.is_none() {
+            self.note_approvals_without_outcome(&pending, None, &mut s);
             return Ok(s);
         }
         let root = match self.open_root(conn, &computer) {
@@ -1884,6 +2154,7 @@ impl InstallService {
             Err(e) => {
                 s.notes.push(reason_text(e.code()));
                 s.needs_attention += 1;
+                self.note_approvals_without_outcome(&pending, None, &mut s);
                 return Ok(s);
             }
         };
@@ -1892,7 +2163,10 @@ impl InstallService {
         let clock = &*self.clock;
         let adapter = match self.adapter(&root, &refs, &platform, clock) {
             Ok(a) => a,
-            Err(_) => return Ok(s),
+            Err(_) => {
+                self.note_approvals_without_outcome(&pending, None, &mut s);
+                return Ok(s);
+            }
         };
         s.examined = true;
         match adapter.recover() {
@@ -1914,6 +2188,9 @@ impl InstallService {
             }
         }
         self.reconcile_audit(conn, &adapter, &mut s);
+        let with_receipt: Option<HashSet<String>> =
+            adapter.committed_receipts().ok().map(|list| list.iter().map(|(r, _)| r.approval_id.clone()).collect());
+        self.note_approvals_without_outcome(&pending, with_receipt.as_ref(), &mut s);
         self.reconcile_allowance(conn, &adapter, &computer, &mut s);
         // only something that actually happened is a rollback event: an examination that found nothing is not recorded
         if s.rolled_back + s.rolled_forward + s.needs_attention > 0 {

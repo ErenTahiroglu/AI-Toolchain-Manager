@@ -4,7 +4,7 @@
 //! macOS has no "delete exactly this inode" call: `remove_file_verified` confirms `(st_dev, st_ino)` of the name with `fstatat`
 //! right before `unlinkat`; that window of microseconds is documented, not hidden.
 
-use super::{hook, FsError, Identity, Kind, Stat};
+use super::{hook, FsError, Identity, Kind, MoveFailure, MoveState, Stat};
 use std::{
     ffi::CString,
     os::unix::{
@@ -13,6 +13,48 @@ use std::{
     },
     path::{Component, Path},
 };
+
+/// RT-02: true when the object has an extended ACL with any entry that is not a DENY entry.
+#[cfg(target_os = "macos")]
+fn has_allow_acl(fd: libc::c_int) -> Result<bool, FsError> {
+    extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+        fn acl_get_entry(acl: *mut libc::c_void, entry_id: libc::c_int, entry: *mut *mut libc::c_void) -> libc::c_int;
+        fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_int) -> libc::c_int;
+        fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+    }
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_DENY: libc::c_int = 2;
+    // SAFETY: `fd` is a valid open descriptor owned by the caller.
+    let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        return match errno() {
+            0 | libc::ENOENT => Ok(false),
+            e => Err(map_errno(e)),
+        };
+    }
+    let mut found = false;
+    let mut id = ACL_FIRST_ENTRY;
+    loop {
+        let mut entry: *mut libc::c_void = std::ptr::null_mut();
+        // SAFETY: `acl` is a live ACL from acl_get_fd_np; `entry` is a valid out-parameter.
+        if unsafe { acl_get_entry(acl, id, &mut entry) } != 0 {
+            break;
+        }
+        id = ACL_NEXT_ENTRY;
+        let mut tag: libc::c_int = 0;
+        // SAFETY: `entry` was returned for the live `acl`; `tag` is a valid out-parameter.
+        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 || tag != ACL_EXTENDED_DENY {
+            found = true;
+            break;
+        }
+    }
+    // SAFETY: `acl` came from acl_get_fd_np and is freed exactly once.
+    unsafe { acl_free(acl) };
+    Ok(found)
+}
 
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
@@ -223,12 +265,19 @@ impl DirImp {
         Ok(d)
     }
 
-    /// Owner-only: owned by the effective user and no permission bits for group or others.
+    /// Owner-only: owned by the effective user, no permission bits for group or others, and (macOS, RT-02) no ALLOW entry in an
+    /// extended ACL, which could widen access beyond the mode bits. The MCP reader applies the same rule.
     pub fn verify_owner_only(&self) -> Result<(), FsError> {
         let (st, _) = fstat_fd(self.fd)?;
         // SAFETY: geteuid has no preconditions.
         if st.st_uid != unsafe { libc::geteuid() } || (st.st_mode & 0o077) != 0 {
             return Err(FsError::Denied);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if has_allow_acl(self.fd)? {
+                return Err(FsError::Denied);
+            }
         }
         Ok(())
     }
@@ -389,52 +438,110 @@ impl DirImp {
 
     /// Returns whether the displaced destination still exists under the source name (after a swap it does).
     pub fn rename_file(&self, from: &str, to_dir: &DirImp, to: &str, mode: Mode, expect: Option<Identity>) -> Result<bool, FsError> {
-        let (cf, ct) = (cname(from)?, cname(to)?);
-        let src = match self.stat_name(from)? {
-            None => return Err(FsError::NotFound),
-            Some(s) if s.kind == Kind::Link => return Err(FsError::Link),
-            Some(s) if s.kind != Kind::File => return Err(FsError::NotFile),
-            Some(s) if expect.is_some_and(|i| i != s.identity) => return Err(FsError::Changed),
+        self.rename_file_tracked(from, to_dir, to, mode, expect).map_err(|f| f.error)
+    }
+
+    /// The rename with an honest failure state (RT-03). Every check BEFORE the rename and a refused rename are `NotMoved`. After a
+    /// successful rename the result is verified by name; a wrong result is moved back. A failed check after the rename, or a failed
+    /// move back, is `Uncertain`: this function then does not know which file is under which name.
+    pub fn rename_file_tracked(
+        &self,
+        from: &str,
+        to_dir: &DirImp,
+        to: &str,
+        mode: Mode,
+        expect: Option<Identity>,
+    ) -> Result<bool, MoveFailure> {
+        let nm = MoveFailure::not_moved;
+        let uncertain = |error: FsError| MoveFailure { error, state: MoveState::Uncertain };
+        let (cf, ct) = (cname(from).map_err(nm)?, cname(to).map_err(nm)?);
+        let src = match self.stat_name(from).map_err(nm)? {
+            None => return Err(nm(FsError::NotFound)),
+            Some(s) if s.kind == Kind::Link => return Err(nm(FsError::Link)),
+            Some(s) if s.kind != Kind::File => return Err(nm(FsError::NotFile)),
+            Some(s) if expect.is_some_and(|i| i != s.identity) => return Err(nm(FsError::Changed)),
             Some(s) => s,
         };
         #[cfg(target_os = "macos")]
         let (excl, swap) = (libc::RENAME_EXCL, libc::RENAME_SWAP);
         #[cfg(not(target_os = "macos"))]
         let (excl, swap) = (0, 0);
+        // test-only fault points (`hook::fails` is always false in a release build)
+        fn post_stat(dir: &DirImp, name: &str) -> Result<Option<Stat>, FsError> {
+            if hook::fails("post-move-stat") {
+                Err(FsError::Io)
+            } else {
+                dir.stat_name(name)
+            }
+        }
+        fn move_back(a: &DirImp, fa: &CString, b: &DirImp, fb: &CString, flags: libc::c_uint) -> Result<(), FsError> {
+            if hook::fails("move-back") {
+                Err(FsError::Io)
+            } else {
+                a.exchange(fa, b, fb, flags)
+            }
+        }
+        // CR-03: after a rollback exchange succeeds, the two names must hold exactly what they held before the wrong exchange. A second change
+        // between the check and the rollback makes the exchange act on something else; then the state is uncertain, and nothing is exchanged
+        // or deleted again to "fix" it.
+        fn restored(a: &DirImp, fa: &str, want_a: Option<Identity>, b: &DirImp, fb: &str, want_b: Option<Identity>) -> bool {
+            let now_a = a.stat_name(fa).ok().map(|s| s.map(|x| x.identity));
+            let now_b = b.stat_name(fb).ok().map(|s| s.map(|x| x.identity));
+            now_a == Some(want_a) && now_b == Some(want_b)
+        }
         match mode {
             Mode::NoReplace => {
                 // an early, cheap refusal; the atomic authority is the exclusive rename below
-                if to_dir.stat_name(to)?.is_some() {
-                    return Err(FsError::Exists);
+                if to_dir.stat_name(to).map_err(nm)?.is_some() {
+                    return Err(nm(FsError::Exists));
                 }
                 hook::fire("before-rename");
-                self.exchange(&cf, to_dir, &ct, excl)?;
-                // the source was verified by name before the move; verify what actually moved, and put it back if it was swapped
-                match to_dir.stat_name(to)? {
+                self.exchange(&cf, to_dir, &ct, excl).map_err(nm)?;
+                // the source was verified by name before the move; verify what actually moved, and put it back if it was wrong
+                match post_stat(to_dir, to).map_err(uncertain)? {
                     Some(m) if m.identity == src.identity => Ok(false),
-                    _ => {
-                        let _ = to_dir.exchange(&ct, self, &cf, excl);
-                        Err(FsError::Changed)
+                    other => {
+                        hook::fire("before-move-back");
+                        // R2-03: the rollback acts on whatever is under the two names NOW. If they no longer hold what was observed after the
+                        // wrong move (`to` holds `other`, `from` is free), they are not exchanged again: the state is uncertain.
+                        if !restored(self, from, None, to_dir, to, other.map(|m| m.identity)) {
+                            return Err(uncertain(FsError::Changed));
+                        }
+                        // after the rollback the name `from` must hold what had moved (`other`) and `to` must be empty again
+                        match move_back(to_dir, &ct, self, &cf, excl) {
+                            Ok(()) if restored(self, from, other.map(|m| m.identity), to_dir, to, None) => Err(nm(FsError::Changed)),
+                            Ok(()) | Err(_) => Err(uncertain(FsError::Changed)),
+                        }
                     }
                 }
             }
             Mode::Replace { dest } => {
-                match to_dir.stat_name(to)? {
-                    None => return Err(FsError::NotFound),
-                    Some(d) if d.kind == Kind::Link => return Err(FsError::Link),
-                    Some(d) if d.kind != Kind::File || d.links != 1 || d.identity != dest => return Err(FsError::Changed),
+                match to_dir.stat_name(to).map_err(nm)? {
+                    None => return Err(nm(FsError::NotFound)),
+                    Some(d) if d.kind == Kind::Link => return Err(nm(FsError::Link)),
+                    Some(d) if d.kind != Kind::File || d.links != 1 || d.identity != dest => return Err(nm(FsError::Changed)),
                     Some(_) => {}
                 }
                 hook::fire("before-rename");
                 // atomic exchange of the two names; then verify what was displaced and what moved in, and swap back otherwise
-                self.exchange(&cf, to_dir, &ct, swap)?;
-                let displaced = self.stat_name(from)?;
-                let moved_in = to_dir.stat_name(to)?;
+                self.exchange(&cf, to_dir, &ct, swap).map_err(nm)?;
+                let displaced = post_stat(self, from).map_err(uncertain)?;
+                let moved_in = to_dir.stat_name(to).map_err(uncertain)?;
                 let ok = displaced.is_some_and(|d| d.identity == dest && d.kind == Kind::File)
                     && moved_in.is_some_and(|m| m.identity == src.identity);
                 if !ok {
-                    let _ = self.exchange(&cf, to_dir, &ct, swap);
-                    return Err(FsError::Changed);
+                    hook::fire("before-move-back");
+                    // after the rollback `from` must hold what had moved in, and `to` must hold what had been displaced
+                    let (want_from, want_to) = (moved_in.map(|m| m.identity), displaced.map(|d| d.identity));
+                    // R2-03: the two names must STILL hold what was observed after the wrong exchange (`from` the displaced entry, `to` the one
+                    // that moved in). If they do not, a second change happened: nothing is exchanged again, and the state is uncertain.
+                    if !restored(self, from, want_to, to_dir, to, want_from) {
+                        return Err(uncertain(FsError::Changed));
+                    }
+                    return match move_back(self, &cf, to_dir, &ct, swap) {
+                        Ok(()) if restored(self, from, want_from, to_dir, to, want_to) => Err(nm(FsError::Changed)),
+                        Ok(()) | Err(_) => Err(uncertain(FsError::Changed)),
+                    };
                 }
                 Ok(true)
             }

@@ -1,0 +1,382 @@
+# ATM MCP MVP (master order 2026-12-08): review-branch verification for the C1a descendants. Windows x64/MSVC and macOS ARM64.
+# Scope: pushes to review/mcp60-s1-windows-v3 only. It is NOT the permanent .github/workflows/ci.yml and it is not a required check.
+# No artifact, no cache, no secret, no release, no write token, no deployment.
+# A green run is SUPPORTING author-side evidence of what these steps did on these two runners. It is not an independent review or an acceptance.
+name: ATM MCP MVP review-branch verification
+
+on:
+  push:
+    branches:
+      - review/mcp60-s1-windows-v3
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-mvp-review
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/review/mcp60-s1-windows-v3' && github.event.forced == false && github.event.created == false
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64-msvc
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+            arch: X64
+            exe: ai-toolchain-manager.exe
+            permanent_name: windows-x64
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            arch: ARM64
+            exe: ai-toolchain-manager
+            permanent_name: macos-arm64
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      TARGET: ${{ matrix.target }}
+      EXPECT_ARCH: ${{ matrix.arch }}
+      EXE: ${{ matrix.exe }}
+      # CR-06: every shared stage below is tools/ci_verify.sh (the same file the permanent ci.yml runs).
+    steps:
+      - name: Checkout the exact triggering SHA (no persisted credentials)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0, pin already in ATM ci.yml
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Fail-closed provenance, ancestry and protected-path preflight
+        run: |
+          fail() { echo "PREFLIGHT_FAILED: $*"; exit 1; }
+          C1A=9dbf1527f095e7b8c83c34a63a6a86754c8402c4
+          echo "GITHUB_SHA=$GITHUB_SHA GITHUB_REF=$GITHUB_REF RUN_ID=$GITHUB_RUN_ID RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT"
+          echo "RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH IMAGE_OS=${ImageOS:-unknown} IMAGE_VERSION=${ImageVersion:-unknown}"
+          [ "$GITHUB_REPOSITORY" = "ErenTahiroglu/AI-Toolchain-Manager" ] || fail "repository"
+          [ "$GITHUB_REF" = "refs/heads/review/mcp60-s1-windows-v3" ] || fail "ref"
+          [ "$RUNNER_ARCH" = "$EXPECT_ARCH" ] || fail "runner arch $RUNNER_ARCH is not $EXPECT_ARCH"
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || fail "HEAD is not GITHUB_SHA"
+          git merge-base --is-ancestor "$C1A" HEAD || fail "C1a baseline is not an ancestor"
+          echo "---- commits since C1a ----"
+          git log --oneline "$C1A..HEAD"
+          echo "---- paths changed since C1a ----"
+          git -c core.quotePath=true diff --no-renames --name-status "$C1A" HEAD | tee "$RUNNER_TEMP/paths.txt"
+          if grep -E '	(\.github/workflows/(license-check|jq-pilot-[^/]*)\.yml|src-tauri/src/(jq_pilot|pilot_allowance|pilot_allowance_tests|pilot_supply)\.rs|tools/action_pins_allowlist\.json|tools/check_action_pins\.py)$' "$RUNNER_TEMP/paths.txt"; then
+            fail "a protected path changed"
+          fi
+          # Round 3.1 (C1): the owner ordered the development-push trigger and the commit-message marker removed from the gov pilot workflow. That
+          # ONE file may change, and only in that direction: it must keep `workflow_dispatch` and must not regain a push trigger or the marker.
+          gov=.github/workflows/atm-gov-02-ci-pilot.yml
+          if grep -qF "$gov" "$RUNNER_TEMP/paths.txt"; then
+            grep -qE '^  workflow_dispatch:' "$gov" || fail "the gov pilot workflow lost workflow_dispatch"
+            ! grep -qE '^  (push|pull_request|pull_request_target|schedule|workflow_run):' "$gov" || fail "the gov pilot workflow regained an automatic trigger"
+            [ "$(grep -v '^[[:space:]]*#' "$gov" | grep -cF 'pilot-opt-in' || true)" = "0" ] || fail "the gov pilot workflow still uses the commit-message marker"
+          fi
+          # Remediation Phase 8: the two historical one-run workflows may only be DELETED (history keeps them), never edited.
+          if grep -E '^[^D]	\.github/workflows/(mcp60-s1-windows-once|mcp60-c1a-dual-os-once)\.yml$' "$RUNNER_TEMP/paths.txt"; then
+            fail "a historical one-run workflow was edited instead of retired"
+          fi
+          # Phase 8 adds steps to ci.yml; the ECE policy (allow_extra_jobs=false) needs exactly the one job `desktop` with its two names.
+          jobs=$(awk '/^jobs:/{j=1; next} j && /^[^ #]/{j=0} j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/{print $1}' .github/workflows/ci.yml | tr '\n' ' ')
+          [ "$jobs" = "desktop: " ] || fail "ci.yml jobs are not exactly the one desktop job: $jobs"
+          grep -qE '^          - name: windows-x64$' .github/workflows/ci.yml || fail "ci.yml lost the windows-x64 job name"
+          grep -qE '^          - name: macos-arm64$' .github/workflows/ci.yml || fail "ci.yml lost the macos-arm64 job name"
+          [ -z "$(git status --porcelain=v1 --untracked-files=all)" ] || fail "the checkout is not clean"
+          grep -qxF 'source = "git+https://github.com/ErenTahiroglu/Evidence-Checkpoint-Engine?rev=9f4e53e0a944a7681fb49957f0d5e30597c3148a#9f4e53e0a944a7681fb49957f0d5e30597c3148a"' src-tauri/Cargo.lock || fail "ECE lock pin"
+          echo "PREFLIGHT_OK"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify immutable GitHub Actions pins (existing repository tool)
+        run: python tools/check_action_pins.py
+
+      - name: Rust toolchain, compiler host, target and runner architecture
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy --target "$TARGET"
+          rustup default stable
+          rustc -vV
+          cargo -V
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          [ "$host" = "$TARGET" ] || { echo "rustc host $host is not $TARGET"; exit 1; }
+
+      - name: Dependency advisory check (RustSec via cargo-audit 0.23.0, both Rust locks; npm audit on the frontend lock) [shared stage]
+        run: bash tools/ci_verify.sh advisory
+
+      - name: Shared preflight (exact SHA, clean tree)
+        run: bash tools/ci_verify.sh preflight
+
+      - name: Frontend typecheck, tests and build
+        run: |
+          npm ci
+          npm run typecheck
+          npm test 2>&1 | tee "$RUNNER_TEMP/frontend.log"
+          npm run build
+
+      - name: atm-mcp format, strict Clippy and full tests in all four feature sets [shared stage]
+        run: bash tools/ci_verify.sh mcp
+
+      - name: atm-mcp measured evidence markers (reader, known folder, wire sizes) [shared stage]
+        run: bash tools/ci_verify.sh mcp-evidence
+
+      - name: src-tauri format, strict Clippy (locked) and full default-feature test suite [shared stage]
+        run: bash tools/ci_verify.sh desktop
+
+      - name: Desktop-to-MCP end-to-end chain in a disposable root (hosted runner only; the real application folder is never used) [shared stage]
+        if: runner.environment == 'github-hosted'
+        run: bash tools/ci_verify.sh e2e
+
+      - name: MCP release binary identification and excluded-by-construction check (unsigned; not uploaded) [shared stage]
+        run: bash tools/ci_verify.sh mcp-release
+
+      - name: MSRV 1.90 (atm-mcp, atm-mcp with test features, and src-tauri; strict, no continue-on-error) [shared stage]
+        run: bash tools/ci_verify.sh msrv
+
+      - name: Phase 7 MSIX prototype (hosted Windows runner only; throw-away self-signed package; never published)
+        id: msix
+        # Answers only what the documents do not: does an MCP host's stdio pipe reach the packaged server through its execution alias,
+        # and does the packaged server find NO snapshot (nothing writes into a real profile since CR-04).
+        # CR-07: the step continues so that later evidence still runs, but a FAIL or a failed cleanup is a hard failure of the job in the
+        # final step (it reads steps.msix.outcome). Windows delivery stays BLOCKED pending the real client test.
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Native { param([string]$Exe, [string[]]$Arguments) & $Exe @Arguments; if ($LASTEXITCODE -ne 0) { throw "native step failed: $LASTEXITCODE" } }
+          # R31-04: package ownership is decided by .github/msix-prototype/ownership.py (tested on its own), from the identity of the GENERATED package.
+          function Get-PackageFacts { param([string]$Name) @(Get-AppxPackage -Name $Name | ForEach-Object { [ordered]@{ Name = $_.Name; Publisher = $_.Publisher; Version = [string]$_.Version; Architecture = [string]$_.Architecture; ResourceId = [string]$_.ResourceId; PackageFullName = $_.PackageFullName } }) }
+          function Get-OwnershipVerdict {
+            param($Expected, $Pre, [bool]$Attempted, [bool]$InstallOk, $Installed)
+            $req = [ordered]@{ expected = $Expected; preExisting = @($Pre | Where-Object { $_ }); attempted = $Attempted; installSucceeded = $InstallOk; installed = @($Installed | Where-Object { $_ }) } | ConvertTo-Json -Depth 6 -Compress
+            $out = $req | python -I .github/msix-prototype/ownership.py classify
+            if ($LASTEXITCODE -ne 0) { throw 'the package ownership decision failed' }
+            return ($out | ConvertFrom-Json)
+          }
+          Invoke-Native python @('-I', '.github/msix-prototype/probe.py', '--selftest')
+          # Everything this step owns is created below $work or is named here, BEFORE anything is created, so the cleanup covers the whole lifecycle.
+          # R2-10: a fresh folder name for this run (run id plus a random part). A folder that already exists is REFUSED and is never removed:
+          # the cleanup removes the work folder only if this step created it.
+          $work = Join-Path $env:RUNNER_TEMP ("msix-$($env:GITHUB_RUN_ID)-" + [guid]::NewGuid().ToString('N'))
+          $workCreated = $false
+          $preExisting = $false
+          $fullName = $null
+          $addAttempted = $false
+          $installOk = $false
+          $expected = $null
+          $expectedHash = $null
+          $pre = @()
+          $pkg = Join-Path $work 'pkg'
+          $msix = Join-Path $work 'atm-mcp-proto.msix'
+          $pfx = Join-Path $work 'proto.pfx'
+          $cer = Join-Path $work 'proto.cer'
+          $identity = 'ATM.McpPrototype'
+          $subject = 'CN=ATM MCP Prototype'
+          $cert = $null
+          $keyFile = $null
+          $cngKey = $null
+          $imported = $false
+          $probe = 1
+          $cleanupOk = $false
+          try {
+            $makeappx = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\makeappx.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $makeappx) { Write-Output 'MSIX_PROTOTYPE result=NOT_RUN reason=MAKEAPPX_NOT_ON_IMAGE'; throw 'makeappx missing' }
+            $signtool = Join-Path $makeappx.DirectoryName 'signtool.exe'
+            Invoke-Native cargo @('build', '--locked', '--release', '--target', $env:TARGET, '--manifest-path', 'atm-mcp/Cargo.toml')
+            if (Test-Path $work) { throw 'the work folder already exists; refusing to use or remove it' }
+            New-Item -ItemType Directory -Path $work | Out-Null
+            $workCreated = $true
+            New-Item -ItemType Directory -Path $pkg | Out-Null
+            Copy-Item "atm-mcp/target/$env:TARGET/release/atm-mcp.exe" $pkg
+            Copy-Item '.github/msix-prototype/AppxManifest.xml' $pkg
+            Invoke-Native python @('-I', '.github/msix-prototype/probe.py', $pkg)
+            Invoke-Native $makeappx.FullName @('pack', '/d', $pkg, '/p', $msix, '/o')
+            # R31-04: the expected package identity comes from the manifest INSIDE the generated package, before anything is installed
+            $expectedJson = python -I .github/msix-prototype/ownership.py expected $msix
+            if ($LASTEXITCODE -ne 0) { throw 'the identity of the generated package could not be read' }
+            $expected = $expectedJson | ConvertFrom-Json
+            if ($expected.Name -cne $identity -or $expected.Publisher -cne $subject) { throw 'the generated package does not carry the expected identity' }
+            $expectedHash = [ordered]@{ Name = $expected.Name; Publisher = $expected.Publisher; Version = $expected.Version; Architecture = $expected.Architecture }
+            Write-Output "MSIX_PROTOTYPE expected_identity=$($expected.Name)|$($expected.Version)|$($expected.Architecture)"
+            $cert = New-SelfSignedCertificate -Type Custom -Subject $subject -KeyUsage DigitalSignature -FriendlyName 'ATM MCP prototype (CI only)' -CertStoreLocation 'Cert:\CurrentUser\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+            # the key container file that this certificate created (CNG): recorded now so the cleanup can verify that it is gone
+            $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
+            if ($rsa -and $rsa.Key -and $rsa.Key.UniqueName) {
+              $cngKey = $rsa.Key
+              $keyFile = Get-ChildItem -Path (Join-Path $env:APPDATA 'Microsoft\Crypto\Keys') -Filter $rsa.Key.UniqueName -Force -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            }
+            Write-Output "MSIX_PROTOTYPE key_file_recorded=$([bool]$keyFile)"
+            $plain = [guid]::NewGuid().ToString('N')
+            Export-PfxCertificate -Cert $cert -FilePath $pfx -Password (ConvertTo-SecureString $plain -AsPlainText -Force) | Out-Null
+            Invoke-Native $signtool @('sign', '/fd', 'SHA256', '/f', $pfx, '/p', $plain, $msix)
+            Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+            Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
+            $imported = $true
+            # R2-10: refuse a package of this name that exists BEFORE this step installs anything. It is not ours: it is neither used nor removed.
+            $pre = Get-PackageFacts $expected.Name
+            if ((Get-OwnershipVerdict $expectedHash $pre $false $false @()).verdict -eq 'REFUSE_PRE_EXISTING') { $preExisting = $true; throw 'a package with this name already exists; refusing to replace or remove it' }
+            $addAttempted = $true
+            Add-AppxPackage -Path $msix
+            $installOk = $true
+            $installed = Get-PackageFacts $expected.Name
+            $verdict = Get-OwnershipVerdict $expectedHash $pre $true $true $installed
+            Write-Output "MSIX_PROTOTYPE installed_count=$(@($installed).Count) ownership=$($verdict.verdict)"
+            # only an exact identity match is recorded. The cleanup removes THAT full name and nothing else.
+            if ($verdict.verdict -ne 'OURS') { throw "the installed package is not provably the one this step installed: $($verdict.reason)" }
+            $fullName = $verdict.remove
+            Write-Output "MSIX_PROTOTYPE package_full_name_recorded=$([bool]$fullName)"
+            python -I .github/msix-prototype/probe.py --probe
+            $probe = $LASTEXITCODE
+          } catch {
+            Write-Output "MSIX_PROTOTYPE step_error=$($_.Exception.GetType().Name)"
+            $probe = 1
+          } finally {
+            # Remove everything this step owns, even after a failure at any point above. Each removal is checked; a failure is NOT silent.
+            $problems = New-Object System.Collections.Generic.List[string]
+            try {
+              # R2-10: remove only the package whose exact full name this step recorded after its own install. A package that existed before is never removed.
+              if ($addAttempted -and -not $fullName) {
+                # R31-04: ownership was NOT established by an exact identity match. A package that is present now is AMBIGUOUS: it is not removed, it stays on
+                # this disposable runner, and the cleanup gate fails. No late match of name and publisher is ever accepted as ownership.
+                $v2 = Get-OwnershipVerdict $expectedHash $pre $true $installOk (Get-PackageFacts $expected.Name)
+                Write-Output "MSIX_PROTOTYPE late_ownership=$($v2.verdict)"
+                if ($v2.verdict -ne 'NONE') { $problems.Add('package_ambiguous_not_removed') }
+              }
+              if ($fullName) { Remove-AppxPackage -Package $fullName -ErrorAction Stop }
+            } catch { $problems.Add('package_remove') }
+            # the key is deleted through its own key object (the provider's -DeleteKey did not remove it on the hosted runner, run 50519588268)
+            try { if ($cngKey) { $cngKey.Delete() } } catch { $problems.Add("key_delete_$($_.Exception.GetType().Name)") }
+            if ($cert) {
+              try { if (Test-Path "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)") { Remove-Item -Force -ErrorAction Stop "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)" } } catch { $problems.Add('trusted_people_remove') }
+              try { if (Test-Path "Cert:\CurrentUser\My\$($cert.Thumbprint)") { Remove-Item -Force -ErrorAction Stop "Cert:\CurrentUser\My\$($cert.Thumbprint)" } } catch { $problems.Add("my_store_remove_$($_.Exception.GetType().Name)") }
+            }
+            try { if ($workCreated) { if (Test-Path $work) { Remove-Item -Recurse -Force -ErrorAction Stop $work } } } catch { $problems.Add('work_folder_remove') }
+            # verify, do not assume
+            try { if ($fullName -and (Get-AppxPackage -PackageTypeFilter Main | Where-Object { $_.PackageFullName -eq $fullName })) { $problems.Add('package_present_by_full_name') } } catch { $problems.Add('package_verify_failed') }
+            if ($preExisting) { $problems.Add('pre_existing_package_left_untouched') }
+            if ($cert -and (Test-Path "Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)")) { $problems.Add('trusted_people_present') }
+            if ($cert -and (Test-Path "Cert:\CurrentUser\My\$($cert.Thumbprint)")) { $problems.Add('my_store_present') }
+            if ($keyFile -and (Test-Path $keyFile)) { $problems.Add('key_file_present') }
+            if ($workCreated -and ((Test-Path $pfx) -or (Test-Path $cer) -or (Test-Path $msix) -or (Test-Path $pkg) -or (Test-Path $work))) { $problems.Add('owned_file_present') }
+            if ($cert -and -not $keyFile) { $problems.Add('key_file_not_verifiable') }
+            $cleanupOk = ($problems.Count -eq 0)
+            Write-Output "MSIX_PROTOTYPE cleanup_complete=$cleanupOk"
+            foreach ($p in $problems) { Write-Output "MSIX_PROTOTYPE cleanup_problem=$p" }
+          }
+          # a failed cleanup fails the step exactly as a failed probe does
+          if ($probe -ne 0 -or -not $cleanupOk) { exit 1 }
+          exit 0
+
+      - name: Existing Python contract checks
+        run: |
+          python -m pip install -r requirements-test.txt
+          python -m unittest discover -s tests 2>&1 | tee "$RUNNER_TEMP/python.log"
+          grep -E 'skipped' "$RUNNER_TEMP/python.log" || echo "no skipped Python test line"
+
+      # ROUND 3.1 FINAL VERIFICATION: the steps below are the permanent-only stages of ci.yml, copied unchanged (tests/test_ci_permanent_parity.py
+      # compares them with ci.yml). They are EQUIVALENT-STAGE evidence. They are NOT a run of the permanent ci.yml. No upload, no cache, no artifact.
+      # CONFIG-02C (Issue #40): machine-visible evidence per case and per operating system. Every Rust and vitest case prints one
+      # `CONFIG02C_RESULT|<id>|<os>|<status>|<reason>` line; tools/config02c_results_check.py fails this step when an id has no line (NOT RUN),
+      # has FAIL/BLOCKED, or is SKIPPED for a reason the manifest does not allow. A skipped case is listed as SKIPPED and is never counted as a pass.
+      # Fixtures are made by the tests under the runner's temporary directory; no real project file is read.
+      - name: CONFIG-02C evidence (result lines per case; the gate fails on a missing id)
+        run: |
+          OUT="${{ runner.temp }}/config02c-${{ matrix.permanent_name }}"
+          mkdir -p "$OUT"
+          OSNAME=windows
+          if [ "${{ matrix.permanent_name }}" = "macos-arm64" ]; then OSNAME=macos; fi
+          RC=0
+          (cd src-tauri && CONFIG02C_RESULTS="$OUT/rust-results.txt" cargo test --locked --target ${{ matrix.target }} config02c -- --nocapture --test-threads=1) 2>&1 | tee "$OUT/rust.log" || RC=1
+          npx vitest run src/FileSnapshot.test.tsx --reporter=verbose 2>&1 | tee "$OUT/vitest.log" || RC=1
+          python tools/config02c_results_check.py --os "$OSNAME" --manifest tests/config02c_expected_results.json --results "$OUT/rust-results.txt" "$OUT/vitest.log" --summary "$OUT/summary.txt" || RC=1
+          exit $RC
+
+      # Phase 3D-2: the SYNTHETIC pilot supply (made-up tools and bytes, acting adapter constructor) is compiled only with this non-default
+      # feature. This step lints and tests that configuration; the release build below never enables it.
+      - name: Synthetic-pilot feature configuration (lint and tests; never part of the release build)
+        working-directory: src-tauri
+        run: |
+          cargo clippy --locked --target ${{ matrix.target }} --all-targets --features synthetic-pilot -- -D warnings
+          cargo test --locked --target ${{ matrix.target }} --features synthetic-pilot
+
+      # Phase 3D-4 (B2): the jq pilot configuration. The feature is Windows-only (a compile error elsewhere), off by default and never part of the
+      # release build below. Even where it compiles, the real jq bytes stay locked; the tests use synthetic bytes only. CI-generated, SUPPORTING evidence.
+      - name: jq-pilot feature configuration (Windows only; lint and tests; never part of the release build)
+        if: matrix.permanent_name == 'windows-x64'
+        working-directory: src-tauri
+        run: |
+          cargo clippy --locked --target ${{ matrix.target }} --all-targets --features jq-pilot -- -D warnings
+          cargo test --locked --target ${{ matrix.target }} --features jq-pilot
+
+      - name: jq-pilot feature is refused on macOS at compile time (the default build there stays unable to install jq)
+        if: matrix.permanent_name == 'macos-arm64'
+        working-directory: src-tauri
+        run: |
+          if cargo check --locked --target ${{ matrix.target }} --features jq-pilot > "${{ runner.temp }}/jq-pilot-macos.txt" 2>&1; then
+            echo "the jq-pilot feature compiled on macOS: it must not"; exit 1
+          fi
+          grep -q "Windows-only" "${{ runner.temp }}/jq-pilot-macos.txt"
+          echo "refused as intended:"; grep -m1 "Windows-only" "${{ runner.temp }}/jq-pilot-macos.txt"
+
+      - name: B2 staging reproduction (synthetic bytes; supporting evidence)
+        run: python tools/run_staging.py --manifest docs/phase-3d4/b2-staging-manifest.json --skip-frontend --report "${{ runner.temp }}/b2-staging-report-${{ matrix.permanent_name }}.json"
+
+      # Phase 3D-5 (Issue #24): the one-installation allowance, on synthetic bytes only. CI-generated, SUPPORTING evidence of this commit.
+      - name: B3 one-installation staging reproduction (synthetic bytes; supporting evidence)
+        run: python tools/run_staging.py --manifest docs/phase-3d5/b3-staging-manifest.json --skip-frontend --report "${{ runner.temp }}/b3-staging-report-${{ matrix.permanent_name }}.json"
+
+      # Phase 3D-3B: runs EXACTLY the identifiers of docs/phase-3d3b/staging-manifest.json on the synthetic fixture. CI-generated, SUPPORTING evidence of
+      # this commit only (exit status 0 = every named check passed); the developer-authored assertions do not become independent by running here.
+      - name: Staging reproduction of the jq review package (synthetic fixture; supporting evidence)
+        run: python tools/run_staging.py --skip-frontend --report "${{ runner.temp }}/staging-report-${{ matrix.permanent_name }}.json"
+
+      - name: Desktop release build (Tauri, no bundle, no signing)
+        run: |
+          npx tauri build --no-bundle --target "$TARGET" -- --locked
+          ls -l "src-tauri/target/$TARGET/release/$EXE"
+
+      # Permanent-only stages after the build (copied unchanged; the two upload steps of ci.yml are omitted on purpose).
+      - name: Verify the built binary's architecture
+        run: |
+          BIN="src-tauri/target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          ls -l "$BIN"
+          if [ "${{ matrix.permanent_name }}" = "macos-arm64" ]; then file "$BIN" | tee /dev/stderr | grep -q arm64; fi
+
+      - name: Headless self-check of the built binary + cross-language audit contract
+        env:
+          ATM_DATA_DIR: ${{ runner.temp }}/atm-selfcheck-data
+        run: |
+          BIN="src-tauri/target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          OUT="${{ runner.temp }}/selfcheck-${{ matrix.permanent_name }}.json"
+          "$BIN" --self-check "$OUT"
+          head -c 1500 "$OUT"; echo   # no pipe: with pipefail, `cat | head` fails (SIGPIPE) once the file exceeds the pipe buffer
+          ATM_SELFCHECK_JSON="$OUT" python -m unittest discover -s tests -v
+
+      # For real-device acceptance only (docs/phase-3d0/DEVICE-TEST-PLAN.md): the UNSIGNED, un-notarised binary of this exact SHA,
+      # with its SHA-256. In this review workflow the copy stays on the runner and is NOT uploaded. It is run only with --self-check and an isolated ATM_DATA_DIR. It is not a release.
+      - name: Record the SHA-256 of the unsigned device-test binary
+        run: |
+          BIN="src-tauri/target/${{ matrix.target }}/release/${{ matrix.exe }}"
+          mkdir -p "${{ runner.temp }}/device-test"
+          cp "$BIN" "${{ runner.temp }}/device-test/${{ matrix.exe }}"
+          (cd "${{ runner.temp }}/device-test" && (sha256sum "${{ matrix.exe }}" 2>/dev/null || shasum -a 256 "${{ matrix.exe }}") > SHA256.txt && echo "commit ${{ github.sha }}" >> SHA256.txt && cat SHA256.txt)
+
+      - name: Whole-tree integrity and final verdict [shared stage]
+        run: |
+          if [ "${{ steps.msix.outcome }}" = "failure" ]; then echo "MSIX_PROTOTYPE_STEP_FAILED: a failed probe or a failed cleanup fails the job (CR-07)"; exit 1; fi
+          bash tools/ci_verify.sh integrity
+          echo "MCP_MVP_REVIEW_SUPPORTING_EVIDENCE_ONLY_NOT_INDEPENDENT_ACCEPTANCE target=$TARGET sha=$GITHUB_SHA"

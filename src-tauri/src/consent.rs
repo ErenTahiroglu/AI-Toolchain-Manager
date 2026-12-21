@@ -53,6 +53,8 @@ pub struct Binding {
     pub preview_digest: String,
     /// For an update: the installed version being replaced. `None` for install and removal.
     pub from_version: Option<String>,
+    /// The MCP install proposal digest the preview was opened from, if any (MVP C bridge). Re-checked at confirmation.
+    pub mcp_proposal_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

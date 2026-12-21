@@ -693,7 +693,7 @@ fn nothing_but_the_one_command_reaches_the_live_provider_so_nothing_runs_at_star
 fn the_capability_gains_exactly_one_permission_and_it_is_the_named_command() {
     let caps: serde_json::Value = serde_json::from_str(&repo_file("capabilities/default.json")).unwrap();
     let permissions: Vec<&str> = caps["permissions"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
-    assert_eq!(permissions.len(), 38, "37 earlier permissions plus exactly one");
+    assert_eq!(permissions.len(), 39, "37 earlier permissions plus this one plus the S2-C1b export permission");
     let new: Vec<&&str> = permissions.iter().filter(|p| p.contains("assess")).collect();
     assert_eq!(new, [&"allow-assess-atm-checkpoint"]);
     for p in &permissions {
@@ -701,8 +701,8 @@ fn the_capability_gains_exactly_one_permission_and_it_is_the_named_command() {
     }
     let build = repo_file("build.rs");
     assert_eq!(build.matches("\"assess_atm_checkpoint\"").count(), 1);
-    assert_eq!(repo_file("src/commands.rs").matches("#[tauri::command]").count(), 38);
-    // No network permission for the WebView: the policy stays "ipc only".
+    assert_eq!(repo_file("src/commands.rs").matches("#[tauri::command]").count(), 39); // + S2-C1b export_atm_checkpoint_snapshot
+                                                                                       // No network permission for the WebView: the policy stays "ipc only".
     let conf = repo_file("tauri.conf.json");
     assert!(conf.contains("connect-src ipc: http://ipc.localhost;"));
 }

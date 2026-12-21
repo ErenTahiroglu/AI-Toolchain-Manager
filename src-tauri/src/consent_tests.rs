@@ -21,6 +21,7 @@ fn binding(tool: &str, preview: &str) -> Binding {
         plan_id: "d".repeat(64),
         preview_digest: preview.to_string(),
         from_version: None,
+        mcp_proposal_digest: None,
     }
 }
 

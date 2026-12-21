@@ -99,6 +99,29 @@ impl FsError {
     }
 }
 
+/// RT-03: what a FAILED move or replace may have done to the names. The plain [`Dir::move_file`] / [`Dir::replace_owned_file`] keep
+/// their old error-only results for the existing callers; the `_tracked` forms return this, so that a caller that must report
+/// publication honestly can tell "nothing moved" from "it may have moved".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveState {
+    /// The operating system refused the rename, or this call verified a wrong result and moved it back exactly.
+    NotMoved,
+    /// The rename happened (or may have happened) and could not be verified or undone. The final names are not known.
+    Uncertain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveFailure {
+    pub error: FsError,
+    pub state: MoveState,
+}
+
+impl MoveFailure {
+    pub(crate) fn not_moved(error: FsError) -> MoveFailure {
+        MoveFailure { error, state: MoveState::NotMoved }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplaceOutcome {
     Done,
@@ -184,6 +207,34 @@ pub(crate) mod hook {
             HOOK.with(|h| *h.borrow_mut() = Some(f));
         }
     }
+
+    thread_local! {
+        static FAIL: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// RT-03 fault points (test builds only): the named step fails ONCE with `FsError::Io`. Names: `post-move-stat` (the check
+    /// after a successful rename on macOS), `move-back` (the undo of a wrong rename on macOS), `remove-displaced` (the deletion of
+    /// the displaced old file after a replacement).
+    pub fn fail_once(point: &'static str) {
+        FAIL.with(|f| f.borrow_mut().push(point));
+    }
+
+    pub fn clear_failures() {
+        FAIL.with(|f| f.borrow_mut().clear());
+    }
+
+    pub fn fails(point: &str) -> bool {
+        FAIL.with(|f| {
+            let mut v = f.borrow_mut();
+            match v.iter().position(|p| *p == point) {
+                Some(i) => {
+                    v.remove(i);
+                    true
+                }
+                None => false,
+            }
+        })
+    }
 }
 
 #[cfg(not(test))]
@@ -200,6 +251,11 @@ pub(crate) mod hook {
 
     #[inline(always)]
     pub fn unsupported() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn fails(_point: &str) -> bool {
         false
     }
 }
@@ -247,6 +303,17 @@ impl FileH {
     /// The last-write time the operating system reports for this open handle. Only ever compared with a later reading of the same handle.
     pub fn modified(&self) -> Result<std::time::SystemTime, FsError> {
         self.file.metadata().and_then(|m| m.modified()).map_err(|e| imp::map_io(&e))
+    }
+
+    /// R3.1 (N1/N5, Windows): the kind, the link count, the owner and the DACL of the file behind THIS handle. The handle must have been
+    /// opened with READ_CONTROL (`Dir::create_file` and the verified open do that). No name is looked up again.
+    #[cfg(windows)]
+    pub fn verify_owner_only(&self) -> Result<(), FsError> {
+        let s = self.stat()?;
+        if s.kind != Kind::File || s.links != 1 {
+            return Err(FsError::Changed);
+        }
+        imp::verify_file_handle_owner_only(&self.file)
     }
 
     /// Full flush to stable storage (`FlushFileBuffers` / `F_FULLFSYNC`).
@@ -339,6 +406,41 @@ impl Dir {
     /// Re-reads the permissions of this folder and confirms they are owner-only.
     pub fn is_owner_only(&self) -> bool {
         self.imp.verify_owner_only().is_ok()
+    }
+
+    /// R2-08 (Windows): confirms that the file `name` below this folder is owned by this process's user and has exactly the owner-only
+    /// file DACL, read from the file as it is NOW. On macOS no equivalent contract is claimed for files: the folder is owner-only, and
+    /// the reader checks the file's owner (see `docs/mcp60/LOCATION_AND_PRINCIPAL_RULES.md`).
+    #[cfg(windows)]
+    #[cfg_attr(not(test), allow(dead_code))] // R3.1: the writer now judges the final file through `read_published_verified`; tests still use this
+    pub fn verify_file_owner_only(&self, name: &str) -> Result<(), FsError> {
+        if !valid_name(name) {
+            return Err(FsError::InvalidName);
+        }
+        self.imp.verify_file_owner_only(name)
+    }
+
+    /// R3.1 (N5, Windows): the FINAL check of a published file through ONE handle. It opens `name` once (no link followed), then judges on that
+    /// handle: kind is a plain file, link count 1, identity is exactly `expect` (the file this call published), owner and DACL are owner-only.
+    /// Only then does it read the content, through the same handle. A wrong identity or kind is [`FsError::Changed`] / [`FsError::Link`] /
+    /// [`FsError::NotFile`]; an owner or DACL that is not owner-only is [`FsError::Denied`].
+    #[cfg(windows)]
+    pub fn read_published_verified(&self, name: &str, expect: Identity, limit: u64) -> Result<Vec<u8>, FsError> {
+        if !valid_name(name) {
+            return Err(FsError::InvalidName);
+        }
+        let mut f = FileH { file: self.imp.open_file_for_verification(name)? };
+        let s = f.stat()?;
+        match s.kind {
+            Kind::File => {}
+            Kind::Link => return Err(FsError::Link),
+            _ => return Err(FsError::NotFile),
+        }
+        if s.identity != expect || s.links != 1 {
+            return Err(FsError::Changed);
+        }
+        f.verify_owner_only()?;
+        f.read_bounded(limit)
     }
 
     pub fn create_file(&self, name: &str) -> Result<FileH, FsError> {
@@ -444,23 +546,74 @@ impl Dir {
     /// names atomically (`RENAME_SWAP`), verifies what was displaced and, if it is not `dest`, swaps back. The displaced old file is
     /// then removed with a verified deletion; if that fails it stays where it is and [`ReplaceOutcome::DisplacedKept`] says so.
     pub fn replace_owned_file(&self, from: &str, to_dir: &Dir, to: &str, src: Identity, dest: Identity) -> Result<ReplaceOutcome, FsError> {
+        self.replace_owned_file_tracked(from, to_dir, to, src, dest).map_err(|f| f.error)
+    }
+
+    /// [`Dir::move_file`] with an honest failure state (RT-03). On Windows the rename is ONE system call bound to the handle whose
+    /// identity was checked, so every failure is [`MoveState::NotMoved`]. On macOS a failure after the rename is
+    /// [`MoveState::Uncertain`] unless this call verified the wrong result and moved it back.
+    pub fn move_file_tracked(&self, from: &str, to_dir: &Dir, to: &str, expect: Option<Identity>) -> Result<(), MoveFailure> {
         if !valid_name(from) || !valid_name(to) {
-            return Err(FsError::InvalidName);
+            return Err(MoveFailure::not_moved(FsError::InvalidName));
         }
         if hook::unsupported() {
-            return Err(FsError::Unsupported);
+            return Err(MoveFailure::not_moved(FsError::Unsupported));
         }
         if hook::volume_of(self.imp.identity) != hook::volume_of(to_dir.imp.identity) {
-            return Err(FsError::CrossDevice);
+            return Err(MoveFailure::not_moved(FsError::CrossDevice));
         }
-        let remains = self.imp.rename_file(from, &to_dir.imp, to, imp::Mode::Replace { dest }, Some(src))?;
+        self.imp.rename_file_tracked(from, &to_dir.imp, to, imp::Mode::NoReplace, expect).map(|_| ())
+    }
+
+    /// [`Dir::replace_owned_file`] with an honest failure state (RT-03); the same rules and the same success values.
+    pub fn replace_owned_file_tracked(
+        &self,
+        from: &str,
+        to_dir: &Dir,
+        to: &str,
+        src: Identity,
+        dest: Identity,
+    ) -> Result<ReplaceOutcome, MoveFailure> {
+        let remains = self.replace_owned_file_exchange(from, to_dir, to, src, dest)?;
         if !remains {
             return Ok(ReplaceOutcome::Done);
+        }
+        if hook::fails("remove-displaced") {
+            return Ok(ReplaceOutcome::DisplacedKept);
         }
         match self.remove_file_verified(from, &Expect { identity: Some(dest), size: None, sha256: None }) {
             Ok(()) => Ok(ReplaceOutcome::Done),
             Err(_) => Ok(ReplaceOutcome::DisplacedKept),
         }
+    }
+
+    /// The replacement of [`Dir::replace_owned_file_tracked`] WITHOUT the deletion of the displaced file (R2-03). Returns whether a
+    /// displaced file REMAINS under the name `from`. The caller keeps it. A deletion by name after a check is not bound to the checked
+    /// object on every platform (another program can replace the entry between the two steps), so a caller that must not delete by
+    /// guess uses this method and leaves the displaced entry where it is.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn replace_owned_file_retaining(
+        &self,
+        from: &str,
+        to_dir: &Dir,
+        to: &str,
+        src: Identity,
+        dest: Identity,
+    ) -> Result<bool, MoveFailure> {
+        self.replace_owned_file_exchange(from, to_dir, to, src, dest)
+    }
+
+    fn replace_owned_file_exchange(&self, from: &str, to_dir: &Dir, to: &str, src: Identity, dest: Identity) -> Result<bool, MoveFailure> {
+        if !valid_name(from) || !valid_name(to) {
+            return Err(MoveFailure::not_moved(FsError::InvalidName));
+        }
+        if hook::unsupported() {
+            return Err(MoveFailure::not_moved(FsError::Unsupported));
+        }
+        if hook::volume_of(self.imp.identity) != hook::volume_of(to_dir.imp.identity) {
+            return Err(MoveFailure::not_moved(FsError::CrossDevice));
+        }
+        self.imp.rename_file_tracked(from, &to_dir.imp, to, imp::Mode::Replace { dest }, Some(src))
     }
 
     /// Proves, with scratch files in a new uniquely named folder below this one, that THIS volume supports everything the adapter

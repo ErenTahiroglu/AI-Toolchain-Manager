@@ -26,6 +26,25 @@ const CATALOG03_JSON: &str = include_str!("../../data/catalog-candidates-c03.jso
 const CATALOG04_JSON: &str = include_str!("../../data/catalog-candidates-c04.json");
 /// CATALOG-05 candidate (one entry, Issue #56: Unslop, metadata only, blocked-until-scoped-authorization) — an additive file in the same wrapper shape; the files above are untouched.
 const CATALOG05_JSON: &str = include_str!("../../data/catalog-candidates-c05.json");
+/// The seven catalog data files by file name, in the order of the MCP catalog data digest (`atm-mcp/src/catalog.rs`). Used only to
+/// recompute an MCP install proposal digest (`crate::mcp_proposal`).
+pub fn data_files() -> [(&'static str, &'static str); 7] {
+    [
+        ("catalog-seed.json", SEED_JSON),
+        ("catalog-candidates-1b.json", CANDIDATES_JSON),
+        ("catalog-candidates-c01.json", CATALOG01_JSON),
+        ("catalog-candidates-c02.json", CATALOG02_JSON),
+        ("catalog-candidates-c03.json", CATALOG03_JSON),
+        ("catalog-candidates-c04.json", CATALOG04_JSON),
+        ("catalog-candidates-c05.json", CATALOG05_JSON),
+    ]
+}
+/// The kind of an entry of the embedded public catalog data, or `None` when the id is not in it (user entries, pilot entries).
+/// Used only by `crate::mcp_proposal`: an MCP proposal can only name an id that the MCP server's embedded catalog also contains.
+pub fn embedded_kind(entry_id: &str) -> Option<&'static str> {
+    all_seed_entries().ok()?.into_iter().find(|e| e.entry_id == entry_id).map(|e| e.kind)
+}
+
 pub const PHASE0_TOOL_COUNT: usize = 9;
 pub const CANDIDATE_COUNT: usize = 4;
 pub const CATALOG01_COUNT: usize = 3;

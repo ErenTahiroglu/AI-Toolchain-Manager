@@ -600,9 +600,11 @@ export interface PreviewContent {
   recipeDigest: string;
   effectsDigest: string;
   consentStatement: string;
+  /** MVP C bridge: the MCP install proposal this preview was opened from (absent otherwise). Bound into the preview digest. */
+  mcpProposalDigest?: string;
 }
 export interface InstallPreview { offerId: string; createdAt: string; expiresAt: string; previewDigest: string; content: PreviewContent }
-export interface ReceiptView { txnId: string; action: "install" | "update" | "uninstall"; version: string | null; completedAt: string; artifactSha256: string | null; kept: string[] }
+export interface ReceiptView { txnId: string; action: "install" | "update" | "uninstall"; version: string | null; completedAt: string; artifactSha256: string | null; kept: string[]; receiptDigest: string }
 export interface RollbackOutcome { status: string; undone: string[]; notUndone: string[]; notCovered: string[] }
 export interface InstallResult {
   /** needs_attention: the operation happened (and is true on disk) but its audit outcome could not be persisted or the state could not be read back. */
@@ -616,6 +618,13 @@ export interface InstallResult {
   receipt: ReceiptView | null;
   rollback: RollbackOutcome | null;
   state: ToolState | null;
+  /** RT-07: only after confirming a preview that carried an MCP proposal; null otherwise. */
+  mcpStatus: McpStatusView | null;
+}
+/** RT-07: what happened to the MCP status record (a same-user-writable, unattested desktop report). */
+export interface McpStatusView {
+  write: "WRITTEN" | "NOT_WRITTEN" | "STATE_UNCERTAIN" | "PREVIOUS_DISPLACED" | "NOT_WRITTEN_IN_THIS_BUILD";
+  operationId: string;
 }
 export interface InstalledDetails {
   entryId: string;
@@ -663,6 +672,25 @@ export interface CiAssessmentReport {
   error: string | null;
   providerFailure: string | null;
 }
+/** RT-01: the answer of the assessment: the report the page displays and the opaque id (32 lowercase hex) that names exactly that result. */
+export interface AssessedCheckpoint {
+  assessmentId: string;
+  report: CiAssessmentReport;
+}
+/** RT-01: the export names the displayed assessment by its id; the three checkpoint values are checked too. No report is ever sent. */
+export interface ExportCheckpointRequest extends AssessAtmCheckpointRequest {
+  assessmentId: string;
+}
+/** MCP #60 S2-C1b: the closed answer of the explicit export. No path is ever part of it. */
+export interface ExportCheckpointResult {
+  schema: string;
+  outcome: string;
+  directoryFlushed: boolean;
+  recordedAt: string;
+  validUntil: string;
+  /** CR-08: where the record was written. `ISOLATED_NOT_VISIBLE_TO_MCP`: a launch-time isolation folder; the local MCP server cannot see it. */
+  locationMode: "NATIVE" | "ISOLATED_NOT_VISIBLE_TO_MCP";
+}
 export interface RecoverySummary {
-  examined: boolean; auditReconciled: number; auditUnreconciled: number; rolledBack: number; rolledForward: number; needsAttention: number; notes: string[];
+  examined: boolean; auditReconciled: number; auditUnreconciled: number; approvalsWithoutOutcome: number; rolledBack: number; rolledForward: number; needsAttention: number; notes: string[];
 }

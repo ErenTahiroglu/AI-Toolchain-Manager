@@ -265,12 +265,12 @@ class Reach(unittest.TestCase):
 
     def test_exactly_one_new_command_and_one_new_permission_registered_in_every_place(self):
         commands = read("src-tauri/src/commands.rs")
-        self.assertEqual(commands.count("#[tauri::command]"), 38)  # 37 + ATM-GOV-02 P2B `assess_atm_checkpoint` (owner-authorized)
+        self.assertEqual(commands.count("#[tauri::command]"), 39)  # 37 + ATM-GOV-02 P2B `assess_atm_checkpoint` + MCP #60 S2-C1b `export_atm_checkpoint_snapshot`
         self.assertEqual(len(re.findall(r"\bfn read_project_mcp_config\b", commands)), 1)
         for rel in ("src-tauri/src/lib.rs", "src-tauri/build.rs", "src-tauri/src/health.rs", "src-tauri/capabilities/default.json"):
             self.assertEqual(len(re.findall(r"read[_-]project[_-]mcp[_-]config", read(rel))), 1, rel)
         permissions = json.loads(read("src-tauri/capabilities/default.json"))["permissions"]
-        self.assertEqual(len(permissions), 38)  # 37 + allow-assess-atm-checkpoint
+        self.assertEqual(len(permissions), 39)  # 37 + allow-assess-atm-checkpoint + allow-export-atm-checkpoint-snapshot
         self.assertEqual([p for p in permissions if "mcp" in p or "config" in p], [PERMISSION])
         for p in permissions:
             self.assertIsNone(re.search(r"fs|shell|http|opener|dialog|clipboard|process|os:|path", p, re.I), p)
@@ -392,12 +392,14 @@ class Evidence(unittest.TestCase):
     def test_the_ci_step_runs_the_gate_for_both_operating_systems_and_uploads_the_lines(self):
         ci = read(".github/workflows/ci.yml")
         for needle in (
-            "CONFIG02C_RESULTS=", "cargo test --target ${{ matrix.target }} config02c -- --nocapture --test-threads=1", "npx vitest run src/FileSnapshot.test.tsx --reporter=verbose",
+            "CONFIG02C_RESULTS=", "cargo test --locked --target ${{ matrix.target }} config02c -- --nocapture --test-threads=1", "npx vitest run src/FileSnapshot.test.tsx --reporter=verbose",
             "tools/config02c_results_check.py", "tests/config02c_expected_results.json", "config02c-results-${{ matrix.name }}", "OSNAME=windows", "OSNAME=macos",
         ):
             self.assertIn(needle, ci, needle)
         self.assertIn("exit $RC", ci)
-        self.assertIn("if: always()", ci[ci.index("config02c-results-${{ matrix.name }}") - 120: ci.index("config02c-results-${{ matrix.name }}")])
+        self.assertIn("if: always()", ci[ci.index("config02c-results-${{ matrix.name }}") - 220: ci.index("config02c-results-${{ matrix.name }}")])
+        # R2-05: the upload runs only for a manual dispatch with publish_artifacts=true; the gate itself runs in every event
+        self.assertIn("inputs.publish_artifacts == true", ci[ci.index("config02c-results-${{ matrix.name }}") - 200: ci.index("config02c-results-${{ matrix.name }}")])
 
     def test_blocked_and_skipped_are_never_counted_as_pass_by_the_gate_documentation(self):
         checker = read("tools/config02c_results_check.py")
